@@ -23,6 +23,7 @@ import { doc, getDoc } from 'firebase/firestore';
 import { motion } from 'motion/react';
 import TurnstileWidget from '../components/common/TurnstileWidget';
 import { useAuth } from '../contexts/AuthContext';
+import { resolveLoginUsernameToAuthEmail } from '../lib/siblingFamilyAccountEngine';
 
 const LOCK_STORAGE_KEY = 'shikshantar_login_lock_until';
 
@@ -196,7 +197,7 @@ export default function Login({ setIsAuthenticated }: { setIsAuthenticated?: (va
       let emailToAuth = emailInput;
 
       if (!emailToAuth.includes('@')) {
-        emailToAuth = `${emailToAuth.toLowerCase()}@shikshantar.edu.np`;
+        emailToAuth = await resolveLoginUsernameToAuthEmail(emailInput);
       }
 
       const cleanEmail = emailToAuth.trim().toLowerCase();
@@ -446,7 +447,7 @@ export default function Login({ setIsAuthenticated }: { setIsAuthenticated?: (va
     try {
       let emailToSend = inputIdentifier;
       if (!emailToSend.includes('@')) {
-        emailToSend = `${emailToSend.toLowerCase()}@shikshantar.edu.np`;
+        emailToSend = await resolveLoginUsernameToAuthEmail(inputIdentifier);
       }
 
       const resetCheckRes = await fetch('/api/auth/password-reset', {
@@ -471,15 +472,22 @@ export default function Login({ setIsAuthenticated }: { setIsAuthenticated?: (va
         return;
       }
 
-      await sendPasswordResetEmail(auth, emailToSend).catch(() => {});
-      setMessage('If an authorized account exists for this identifier, password reset instructions have been sent.');
+      const isSyntheticStudent = !inputIdentifier.includes('@') || emailToSend.toLowerCase().endsWith('@shikshantar.edu.np');
+      if (resetCheckData?.allowClientFallback === true && !isSyntheticStudent) {
+        await sendPasswordResetEmail(auth, emailToSend).catch(() => {});
+      }
+
+      setMessage(
+        resetCheckData?.message ||
+          'If an account is registered with those details, password reset instructions have been sent. Student accounts without a linked guardian recovery email should contact the school administration office for assistance.'
+      );
     } catch (err: any) {
       setTurnstileToken('');
       setForgotTurnstileResetKey(k => k + 1);
       if (err.code === 'auth/too-many-requests') {
         setError('Too many requests. Please try again later.');
       } else {
-        setMessage('If an authorized account exists for this identifier, password reset instructions have been sent.');
+        setMessage('If an account is registered with those details, password reset instructions have been sent.');
       }
     } finally {
       setLoading(false);
@@ -535,7 +543,43 @@ export default function Login({ setIsAuthenticated }: { setIsAuthenticated?: (va
 
   return (
     <div className="min-h-screen w-full bg-[#06152b] text-slate-100 flex flex-col justify-center items-center relative overflow-x-hidden font-sans selection:bg-amber-500 selection:text-slate-900 py-8 px-4 sm:px-6">
-      
+      {loading && view === 'login' && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed inset-0 z-50 bg-[#F8FAFC] flex items-center justify-center px-6"
+        >
+          <div className="w-full max-w-xs flex flex-col items-center text-center">
+            <div className="w-16 h-16 rounded-2xl bg-white border border-slate-200/90 shadow-sm flex items-center justify-center p-2 mb-4">
+              <img
+                src={logoUrl}
+                alt="Shikshantar Academy"
+                referrerPolicy="no-referrer"
+                className="w-full h-full object-contain"
+                onError={(e) => {
+                  const target = e.currentTarget;
+                  if (target.src !== logoFallback) {
+                    target.src = logoFallback;
+                  }
+                }}
+              />
+            </div>
+            <h1 className="font-display text-lg font-bold text-[#0A2540] tracking-tight">
+              Shikshantar Academy
+            </h1>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Karjanha Municipality, Bastipur-05, Siraha
+            </p>
+            <div className="w-44 h-1 bg-slate-200 rounded-full overflow-hidden mt-6">
+              <div className="h-full w-1/3 bg-[#0A2540] rounded-full animate-indeterminate-progress" />
+            </div>
+            <p className="text-xs font-medium text-slate-500 mt-3">
+              Signing in securely...
+            </p>
+          </div>
+        </div>
+      )}
+
       {/* ========================================================================= */}
       {/* LAYER 1: DEEP NAVY MATRIX BACKGROUND                                      */}
       {/* ========================================================================= */}
@@ -558,14 +602,14 @@ export default function Login({ setIsAuthenticated }: { setIsAuthenticated?: (va
       {/* LAYER 2: SHIKSHANTAR ACADEMY EMBLEM AS PROMINENT WATERMARK BACKGROUND      */}
       {/* ========================================================================= */}
       <div className="absolute inset-0 z-0 flex items-center justify-center pointer-events-none select-none overflow-hidden">
-        <div className="relative w-[560px] h-[560px] sm:w-[680px] sm:h-[680px] lg:w-[760px] lg:h-[760px] flex items-center justify-center">
+        <div className="relative w-[700px] h-[700px] sm:w-[860px] sm:h-[860px] lg:w-[980px] lg:h-[980px] flex items-center justify-center">
           {/* Subtle Ambient Halo behind Background Logo */}
-          <div className="absolute inset-6 rounded-full bg-gradient-to-tr from-blue-600/20 via-amber-400/15 to-sky-400/20 blur-2xl pointer-events-none" />
+          <div className="absolute inset-6 rounded-full bg-gradient-to-tr from-blue-600/25 via-amber-400/20 to-sky-400/25 blur-2xl pointer-events-none" />
           
           <img 
             src={logoUrl} 
             alt="Shikshantar Academy Background Crest" 
-            className="w-full h-full object-contain filter drop-shadow-[0_0_80px_rgba(30,58,138,0.45)] opacity-[0.25]"
+            className="w-full h-full object-contain filter contrast-110 saturate-110 drop-shadow-[0_0_90px_rgba(30,58,138,0.55)] opacity-[0.42]"
             onError={(e) => {
               const target = e.currentTarget;
               if (target.src !== logoFallback) {
@@ -581,9 +625,9 @@ export default function Login({ setIsAuthenticated }: { setIsAuthenticated?: (va
       {/* ========================================================================= */}
       <div className="relative z-10 w-full max-w-[460px] sm:max-w-[490px] my-auto">
         
-        {/* Outer Aura Glow Ring (Emerald / Sky / Amber Glow) */}
+        {/* Outer Aura Glow Ring (Royal Blue / Sky / Academic Gold Glow) */}
         <div 
-          className="absolute -inset-1.5 rounded-[42px] bg-gradient-to-tr from-amber-400/40 via-sky-400/35 to-emerald-400/40 opacity-80 blur-xl pointer-events-none"
+          className="absolute -inset-2 rounded-[42px] bg-gradient-to-tr from-blue-500/45 via-sky-400/45 to-amber-400/45 opacity-90 blur-xl pointer-events-none"
           aria-hidden="true"
         />
 
@@ -591,18 +635,24 @@ export default function Login({ setIsAuthenticated }: { setIsAuthenticated?: (va
           initial={{ opacity: 0, y: 15 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.45, ease: "easeOut" }}
-          className="relative w-full rounded-[34px] sm:rounded-[38px] bg-white/95 backdrop-blur-2xl text-[#092b4c] p-7 sm:p-9 shadow-[0_30px_80px_rgba(0,0,0,0.65),0_0_60px_rgba(30,58,138,0.2)] border border-white overflow-hidden"
+          className="relative w-full rounded-[34px] sm:rounded-[38px] p-[5px] sm:p-[6px] shadow-[0_30px_80px_rgba(0,0,0,0.7),0_0_60px_rgba(37,99,235,0.28)] overflow-hidden bg-[#040d1d] ring-1 ring-white/15"
         >
+          {/* Rotating High-Visibility Blue & Gold Outer Box Border Line */}
+          <div
+            className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[1150px] h-[1150px] animate-login-border-spin pointer-events-none z-0"
+            aria-hidden="true"
+          />
+
           {/* Form Content */}
-          <div className="relative z-10 flex flex-col">
+          <div className="relative z-10 flex flex-col w-full rounded-[29px] sm:rounded-[32px] bg-white/95 backdrop-blur-2xl text-[#092b4c] p-7 sm:p-9 overflow-hidden shadow-inner">
             
             {/* Header School Logo & Identity Row */}
-            <div className="flex items-center gap-3.5 mb-5">
-              <div className="w-13 h-13 sm:w-14 sm:h-14 rounded-2xl bg-white p-1.5 shadow-md border border-slate-200/90 shrink-0 flex items-center justify-center">
+            <div className="flex items-center gap-4 mb-5">
+              <div className="w-20 h-20 sm:w-24 sm:h-24 rounded-2xl bg-white p-2 border-2 border-blue-600/90 ring-4 ring-sky-400/25 shadow-[0_8px_24px_rgba(29,78,216,0.22)] shrink-0 flex items-center justify-center">
                 <img 
                   src={logoUrl} 
                   alt="Shikshantar Academy Crest" 
-                  className="w-full h-full object-contain"
+                  className="w-full h-full object-contain filter contrast-105"
                   onError={(e) => {
                     const target = e.currentTarget;
                     if (target.src !== logoFallback) {
@@ -612,25 +662,32 @@ export default function Login({ setIsAuthenticated }: { setIsAuthenticated?: (va
                 />
               </div>
               <div className="flex flex-col">
-                <h1 className="text-base sm:text-[17px] font-serif font-black tracking-wide text-[#092b4c] leading-[1.15]">
-                  SHIKSHANTAR
+                <h1 className="text-lg sm:text-[21px] font-serif font-black tracking-wide leading-[1.15]">
+                  <span className="bg-gradient-to-r from-[#092b4c] via-[#1d4ed8] to-[#0284c7] bg-clip-text text-transparent drop-shadow-[0_1px_1px_rgba(29,78,216,0.18)]">
+                    SHIKSHANTAR
+                  </span>
                   <br />
-                  ACADEMY
+                  <span className="bg-gradient-to-r from-[#b45309] via-[#eab308] to-[#ca8a04] bg-clip-text text-transparent drop-shadow-[0_1px_1px_rgba(9,43,76,0.22)]">
+                    ACADEMY
+                  </span>
                 </h1>
-                <p className="text-[9px] sm:text-[10px] font-bold text-slate-500 tracking-wider uppercase mt-0.5">
-                  KARJANHA MUNICIPALITY, BASTIPUR -05, SIRAHA
+                <div className="h-1 w-24 rounded-full bg-gradient-to-r from-[#1d4ed8] via-[#38bdf8] to-[#facc15] my-1.5" />
+                <p className="text-sm sm:text-[15px] font-extrabold text-[#092b4c] tracking-tight flex items-center gap-1.5">
+                  <span>Welcome Back</span>
+                  <span className="text-base sm:text-lg leading-none" role="img" aria-label="Waving hand">👋</span>
                 </p>
               </div>
             </div>
 
             {/* Title Section */}
             <div className="mb-5 text-left">
-              <h2 className="text-2xl sm:text-[28px] font-serif font-black text-[#092b4c] tracking-tight leading-tight">
-                {view === 'forgot' && 'Reset Password'}
-                {view === 'reset' && 'Create New Password'}
-                {view === 'login' && 'Welcome Back'}
-              </h2>
-              <p className="text-xs sm:text-sm text-slate-500 font-normal mt-1">
+              {view !== 'login' && (
+                <h2 className="text-2xl sm:text-[28px] font-serif font-black text-[#092b4c] tracking-tight leading-tight mb-1">
+                  {view === 'forgot' && 'Reset Password'}
+                  {view === 'reset' && 'Create New Password'}
+                </h2>
+              )}
+              <p className="text-xs sm:text-sm text-slate-500 font-normal">
                 {view === 'login' && 'Sign in to access your academy portal securely'}
                 {view === 'forgot' && 'Enter your username or email to receive password reset instructions.'}
                 {view === 'reset' && 'Enter your new secure password below.'}
@@ -707,7 +764,7 @@ export default function Login({ setIsAuthenticated }: { setIsAuthenticated?: (va
                         onBlur={() => setFocusedField(null)}
                         onChange={(e) => setEmail(e.target.value)}
                         className="w-full py-3.5 pr-4 pl-2 text-sm text-slate-800 font-medium bg-transparent border-0 focus:outline-none placeholder:text-slate-400"
-                        placeholder="Enter Username"
+                        placeholder="Enter User ID (e.g. STU000001) or Email"
                       />
                     </div>
                   </div>
@@ -793,9 +850,10 @@ export default function Login({ setIsAuthenticated }: { setIsAuthenticated?: (va
                 <button
                   type="submit"
                   disabled={loading || lockRemainingSeconds > 0}
-                  className="w-full mt-2 py-3.5 px-6 rounded-2xl bg-gradient-to-b from-[#1c4b78] via-[#13375b] to-[#0d2847] hover:from-[#173e63] hover:to-[#0a1f38] text-white font-black text-sm tracking-wider uppercase flex items-center justify-center gap-2.5 shadow-lg shadow-[#0d2847]/35 hover:shadow-[#0d2847]/50 transition-all duration-200 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed active:scale-[0.99] relative overflow-hidden"
+                  aria-busy={loading}
+                  data-btn-variant="primary"
+                  className="erp-btn erp-btn-primary w-full mt-2 py-3.5 px-6 rounded-2xl font-black text-sm tracking-wider uppercase flex items-center justify-center gap-2.5 relative overflow-hidden"
                 >
-                  <div className="absolute top-0 inset-x-0 h-1/2 bg-gradient-to-b from-white/15 to-transparent pointer-events-none" />
                   <span>
                     {lockRemainingSeconds > 0
                       ? `LOCKED (${formatCountdown(lockRemainingSeconds)})`
@@ -807,9 +865,10 @@ export default function Login({ setIsAuthenticated }: { setIsAuthenticated?: (va
                 <button
                   type="button"
                   onClick={handleContinueAsGuest}
-                  className="w-full py-3.5 px-6 rounded-2xl bg-white hover:bg-slate-50 border border-slate-200 text-[#092b4c] text-xs sm:text-sm font-black uppercase tracking-wider flex items-center justify-center gap-2 transition-all duration-200 shadow-sm hover:shadow-md cursor-pointer active:scale-[0.99]"
+                  data-btn-variant="secondary"
+                  className="erp-btn erp-btn-secondary w-full py-3.5 px-6 rounded-2xl text-xs sm:text-sm font-black uppercase tracking-wider flex items-center justify-center gap-2 shadow-sm"
                 >
-                  <User className="w-4 h-4 text-[#092b4c]" />
+                  <User className="w-4 h-4" />
                   <span>CONTINUE AS GUEST USER</span>
                 </button>
 
@@ -846,9 +905,15 @@ export default function Login({ setIsAuthenticated }: { setIsAuthenticated?: (va
                         onBlur={() => setFocusedField(null)}
                         onChange={(e) => setEmail(e.target.value)}
                         className="w-full py-3.5 pr-4 pl-2 text-sm text-slate-800 font-medium bg-transparent border-0 focus:outline-none placeholder:text-slate-400"
-                        placeholder="Enter your username or email"
+                        placeholder="Enter User ID (e.g. STU000001) or Email"
                       />
                     </div>
+                  </div>
+                  <div className="mt-2.5 p-3 rounded-xl bg-blue-50/90 border border-blue-200 text-[11px] text-blue-900 font-semibold leading-relaxed">
+                    <span className="font-black uppercase tracking-wider text-blue-700 block mb-0.5">
+                      Institute / School Administrator Assistance
+                    </span>
+                    If you can reset your password via your registered recovery email, enter your User ID or Email above. Otherwise, please <strong>contact your Institute / School Administrator Office</strong> to generate a new secure password for your User ID.
                   </div>
                 </div>
 
@@ -863,7 +928,9 @@ export default function Login({ setIsAuthenticated }: { setIsAuthenticated?: (va
                 <button
                   type="submit"
                   disabled={loading}
-                  className="w-full py-3.5 px-6 rounded-2xl bg-gradient-to-b from-[#1c4b78] to-[#0d2847] hover:from-[#173e63] hover:to-[#0a1f38] text-white font-bold text-sm tracking-wider uppercase flex items-center justify-center gap-2 shadow-md transition-all cursor-pointer"
+                  aria-busy={loading}
+                  data-btn-variant="primary"
+                  className="erp-btn erp-btn-primary w-full py-3.5 px-6 rounded-2xl font-bold text-sm tracking-wider uppercase flex items-center justify-center gap-2"
                 >
                   <span>{loading ? 'SENDING INSTRUCTIONS...' : 'SEND RESET INSTRUCTIONS'}</span>
                 </button>

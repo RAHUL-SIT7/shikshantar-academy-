@@ -20,13 +20,23 @@ import {
   GraduationCap, 
   Calendar,
   Layers,
-  X
+  X,
+  Users,
+  ArrowRightLeft
 } from 'lucide-react';
 import { db, auth } from '../firebase';
-import { collection, query, where, doc, getDoc, onSnapshot } from 'firebase/firestore';
+import { collection, query, where, doc, getDoc, getDocs, onSnapshot } from 'firebase/firestore';
 import { onAuthStateChanged } from 'firebase/auth';
 import CashReceiptModal, { CashReceiptData } from '../components/fee_management/CashReceiptModal';
 import { getSchoolLogoBase64 } from '../lib/logoHelper';
+import { escapeHtml } from '../lib/htmlSanitize';
+import {
+  fetchLinkedSiblingsForUser,
+  getActiveSiblingUid,
+  setActiveSiblingChild,
+  SiblingChildSummary,
+  SIBLING_SWITCH_EVENT,
+} from '../lib/siblingFamilyAccountEngine';
 
 // Standard 12 Nepali Academic Months in Canonical Order
 const NEPALI_ACADEMIC_MONTHS = [
@@ -120,9 +130,26 @@ export default function Account() {
   const [selectedBillForDetail, setSelectedBillForDetail] = useState<any | null>(null);
   const [selectedPaymentForDetail, setSelectedPaymentForDetail] = useState<any | null>(null);
 
+  // Mobile Banking Sibling Switcher & Consolidated Family Fee Summary State
+  const [linkedSiblings, setLinkedSiblings] = useState<SiblingChildSummary[]>([]);
+  const [activeSiblingUid, setActiveSiblingUid] = useState<string>('');
+  const [familyId, setFamilyId] = useState<string | null>(null);
+  const [familyDuesByUid, setFamilyDuesByUid] = useState<Record<string, number>>({});
+
   const toggleMonthExpand = (month: string) => {
     setExpandedMonths(prev => ({ ...prev, [month]: !prev[month] }));
   };
+
+  useEffect(() => {
+    const handleSiblingSwitch = (e: Event) => {
+      const detail = (e as CustomEvent<SiblingChildSummary>).detail;
+      if (detail?.uid && detail.uid !== activeSiblingUid) {
+        setActiveSiblingUid(detail.uid);
+      }
+    };
+    window.addEventListener(SIBLING_SWITCH_EVENT, handleSiblingSwitch);
+    return () => window.removeEventListener(SIBLING_SWITCH_EVENT, handleSiblingSwitch);
+  }, [activeSiblingUid]);
 
   useEffect(() => {
     let unsubAuth = () => {};
@@ -145,9 +172,52 @@ export default function Account() {
       }
 
       setLoading(true);
-      const studentId = user.uid;
+      let studentId = activeSiblingUid || user.uid;
 
       try {
+        // Load linked sibling family group if not yet loaded
+        const siblingInfo = await fetchLinkedSiblingsForUser(user.uid);
+        setLinkedSiblings(siblingInfo.siblings);
+        setFamilyId(siblingInfo.familyId);
+        if (siblingInfo.siblings.length > 1) {
+          const resolvedActiveUid = activeSiblingUid || getActiveSiblingUid(user.uid, siblingInfo.siblings);
+          if (resolvedActiveUid !== activeSiblingUid) {
+            setActiveSiblingUid(resolvedActiveUid);
+          }
+          studentId = resolvedActiveUid;
+
+          // Compute live Consolidated Family Fee Summary across all linked siblings
+          const duesMap: Record<string, number> = {};
+          await Promise.all(
+            siblingInfo.siblings.map(async (sib) => {
+              try {
+                const [snapByUid, snapByStuId] = await Promise.all([
+                  getDocs(query(collection(db, 'remitBills'), where('studentId', '==', sib.uid))),
+                  sib.studentId && sib.studentId !== sib.uid
+                    ? getDocs(query(collection(db, 'remitBills'), where('studentId', '==', sib.studentId)))
+                    : Promise.resolve(null),
+                ]);
+                const allBills = new Map<string, any>();
+                snapByUid.docs.forEach((d) => allBills.set(d.id, d.data()));
+                snapByStuId?.docs.forEach((d) => allBills.set(d.id, d.data()));
+                let dueSum = 0;
+                allBills.forEach((b) => {
+                  const st = String(b.status || '').toLowerCase();
+                  if (st !== 'paid' && st !== 'void' && st !== 'cancelled') {
+                    const tot = Number(b.totalAmount || 0);
+                    const paid = Number(b.paidAmount || 0);
+                    dueSum += Math.max(0, tot - paid);
+                  }
+                });
+                duesMap[sib.uid] = dueSum;
+              } catch {
+                duesMap[sib.uid] = 0;
+              }
+            })
+          );
+          setFamilyDuesByUid(duesMap);
+        }
+
         const userDocRef = doc(db, 'users', studentId);
         const userDoc = await getDoc(userDocRef);
 
@@ -170,7 +240,7 @@ export default function Account() {
           return;
         }
 
-        const customId = initialUserData.studentId;
+        const customId = initialUserData.permanentStudentId || initialUserData.studentId;
 
         // 1. Listen to user profile real-time updates (e.g. advance balance, scholarship changes)
         unsubUser = onSnapshot(userDocRef, (snap) => {
@@ -351,7 +421,7 @@ export default function Account() {
       unsubAdv1();
       unsubAdv2();
     };
-  }, []);
+  }, [activeSiblingUid]);
 
   // 12-Month Canonical Detailed Academic Ledger
   const detailedLedger = React.useMemo(() => {
@@ -679,14 +749,14 @@ export default function Account() {
 
       ledgerRowsHtml += `
         <tr>
-          <td style="border: 1px solid #e2e8f0; padding: 8px 12px; font-weight: bold;">${r.month}</td>
+          <td style="border: 1px solid #e2e8f0; padding: 8px 12px; font-weight: bold;">${escapeHtml(r.month)}</td>
           <td style="border: 1px solid #e2e8f0; padding: 8px 12px; text-align: right; font-family: monospace;">NRs. ${Math.round(r.totalBilled).toLocaleString()}</td>
           <td style="border: 1px solid #e2e8f0; padding: 8px 12px; text-align: right; font-family: monospace; color: #16a34a; font-weight: bold;">NRs. ${Math.round(r.totalPaid).toLocaleString()}</td>
           <td style="border: 1px solid #e2e8f0; padding: 8px 12px; text-align: right; font-family: monospace; color: ${r.totalDue > 0 ? '#dc2626' : '#64748b'}; font-weight: bold;">NRs. ${Math.round(r.totalDue).toLocaleString()}</td>
           <td style="border: 1px solid #e2e8f0; padding: 8px 12px; text-align: center;">
-            <span style="font-weight: 800; font-size: 10px; padding: 2px 8px; border-radius: 9999px; background: ${statusBg}">${statusLabel}</span>
+            <span style="font-weight: 800; font-size: 10px; padding: 2px 8px; border-radius: 9999px; background: ${statusBg}">${escapeHtml(statusLabel)}</span>
           </td>
-          <td style="border: 1px solid #e2e8f0; padding: 8px 12px; font-size: 11px; color: #64748b;">${r.ledgerPageNo || '-'}</td>
+          <td style="border: 1px solid #e2e8f0; padding: 8px 12px; font-size: 11px; color: #64748b;">${escapeHtml(r.ledgerPageNo || '-')}</td>
         </tr>
       `;
     });
@@ -698,8 +768,8 @@ export default function Account() {
       studentTransactions.forEach((tx: any) => {
         txRowsHtml += `
           <tr>
-            <td style="border: 1px solid #e2e8f0; padding: 8px 12px; font-family: monospace;">${tx.date}</td>
-            <td style="border: 1px solid #e2e8f0; padding: 8px 12px; font-weight: bold; font-family: monospace;">${tx.receipt}</td>
+            <td style="border: 1px solid #e2e8f0; padding: 8px 12px; font-family: monospace;">${escapeHtml(tx.date)}</td>
+            <td style="border: 1px solid #e2e8f0; padding: 8px 12px; font-weight: bold; font-family: monospace;">${escapeHtml(tx.receipt)}</td>
             <td style="border: 1px solid #e2e8f0; padding: 8px 12px; text-align: right; font-family: monospace;">NRs. ${Number(tx.cashReceived || 0).toLocaleString()}</td>
             <td style="border: 1px solid #e2e8f0; padding: 8px 12px; text-align: right; font-weight: bold; color: #16a34a; font-family: monospace;">NRs. ${Number(tx.feeAmountApplied || 0).toLocaleString()}</td>
             <td style="border: 1px solid #e2e8f0; padding: 8px 12px; text-align: right; color: #0284c7; font-family: monospace;">${tx.advanceCreated > 0 ? `NRs. ${Number(tx.advanceCreated).toLocaleString()}` : '-'}</td>
@@ -714,7 +784,7 @@ export default function Account() {
       <!DOCTYPE html>
       <html>
       <head>
-        <title>Student Fee Statement - ${studentRecord.name}</title>
+        <title>Student Fee Statement - ${escapeHtml(studentRecord.name)}</title>
         <style>
           body { font-family: system-ui, -apple-system, sans-serif; padding: 30px; color: #1e293b; }
           .container { max-width: 800px; margin: 0 auto; }
@@ -746,14 +816,14 @@ export default function Account() {
 
           <div class="meta-grid">
             <div>
-              <strong>Student Name:</strong> ${studentRecord.name}<br/>
-              <strong>Class &amp; Roll:</strong> Class ${studentRecord.class} ${studentRecord.rollNumber ? `| Roll #${studentRecord.rollNumber}` : ''}<br/>
-              <strong>Student ID:</strong> ${studentRecord.studentId || studentRecord.id}
+              <strong>Student Name:</strong> ${escapeHtml(studentRecord.name)}<br/>
+              <strong>Class &amp; Roll:</strong> Class ${escapeHtml(studentRecord.class)} ${studentRecord.rollNumber ? `| Roll #${escapeHtml(studentRecord.rollNumber)}` : ''}<br/>
+              <strong>Student ID:</strong> ${escapeHtml(studentRecord.studentId || studentRecord.id)}
             </div>
             <div style="text-align: right;">
-              <strong>Guardian:</strong> ${studentRecord.fatherName || studentRecord.guardianName || studentRecord.parentName || '-'}<br/>
-              <strong>Contact:</strong> ${studentRecord.mobileNumber || studentRecord.phone || '-'}<br/>
-              <strong>Statement Date:</strong> ${new Date().toLocaleDateString('en-GB')}
+              <strong>Guardian:</strong> ${escapeHtml(studentRecord.fatherName || studentRecord.guardianName || studentRecord.parentName || '-')}<br/>
+              <strong>Contact:</strong> ${escapeHtml(studentRecord.mobileNumber || studentRecord.phone || '-')}<br/>
+              <strong>Statement Date:</strong> ${escapeHtml(new Date().toLocaleDateString('en-GB'))}
             </div>
           </div>
 
@@ -867,9 +937,96 @@ export default function Account() {
     );
   }
 
+  const totalFamilyPayable = Object.values(familyDuesByUid).reduce((acc, v) => acc + Number(v || 0), 0);
+
   return (
     <div className="flex flex-col gap-6 animate-in fade-in duration-300 max-w-6xl mx-auto mb-20 px-3 sm:px-4">
       
+      {/* MOBILE BANKING STYLE SIBLING SWITCHER + CONSOLIDATED FAMILY FEE SUMMARY */}
+      {linkedSiblings.length > 1 && (
+        <div className="bg-white border border-blue-200 rounded-2xl p-4 sm:p-5 shadow-sm space-y-4">
+          <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 border-b border-slate-100 pb-3.5">
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-xl bg-blue-600 text-white flex items-center justify-center shrink-0">
+                <Users className="w-5 h-5" />
+              </div>
+              <div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h3 className="text-sm font-black text-slate-900">
+                    Merged Sibling Accounts ({linkedSiblings.length} Children)
+                  </h3>
+                  {familyId && (
+                    <span className="text-[10px] font-mono font-black text-blue-700 bg-blue-50 border border-blue-200 px-2 py-0.5 rounded-md">
+                      {familyId}
+                    </span>
+                  )}
+                </div>
+                <p className="text-xs text-slate-500 font-semibold mt-0.5">
+                  Switch between your children to view their individual fee ledger, or check your consolidated family fee summary below.
+                </p>
+              </div>
+            </div>
+
+            <div className="bg-slate-900 text-white px-4 py-2.5 rounded-xl flex items-center gap-3 shrink-0">
+              <div>
+                <span className="text-[9px] font-black uppercase tracking-widest text-slate-300 block">
+                  Consolidated Family Due
+                </span>
+                <span className="text-base font-mono font-black text-amber-300">
+                  NRs. {Math.round(totalFamilyPayable).toLocaleString()}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2.5">
+            {linkedSiblings.map((sib) => {
+              const isSelected = sib.uid === (activeSiblingUid || studentRecord?.id);
+              const sibDue = familyDuesByUid[sib.uid] ?? 0;
+              return (
+                <button
+                  key={sib.uid}
+                  type="button"
+                  onClick={() => {
+                    setActiveSiblingChild(sib);
+                    setActiveSiblingUid(sib.uid);
+                  }}
+                  className={`p-3 rounded-xl border text-left transition-all cursor-pointer flex items-center justify-between gap-2 ${
+                    isSelected
+                      ? 'bg-blue-600 text-white border-blue-600 shadow-sm'
+                      : 'bg-slate-50 hover:bg-blue-50/60 text-slate-800 border-slate-200'
+                  }`}
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <ArrowRightLeft className="w-3.5 h-3.5 shrink-0 opacity-80" />
+                      <span className="text-xs font-black truncate">{sib.name}</span>
+                    </div>
+                    <span className={`text-[10px] font-mono block mt-0.5 ${isSelected ? 'text-blue-100' : 'text-slate-500'}`}>
+                      {sib.studentId} • Class {sib.studentClass}{sib.rollNumber ? ` (Roll ${sib.rollNumber})` : ''}
+                    </span>
+                  </div>
+                  <div className="text-right shrink-0">
+                    <span className={`text-[9px] font-bold uppercase block ${isSelected ? 'text-blue-100' : 'text-slate-400'}`}>
+                      Due
+                    </span>
+                    <span className={`text-xs font-mono font-black ${
+                      isSelected
+                        ? 'text-white'
+                        : sibDue > 0
+                        ? 'text-red-600'
+                        : 'text-emerald-600'
+                    }`}>
+                      NRs. {Math.round(sibDue).toLocaleString()}
+                    </span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {/* 1. TOP DUE ALERT / ZERO-DEBT STATUS & CASH-ONLY SCHOOL POLICY BANNER */}
       <div className="flex flex-col gap-3">
         {totalDue > 0 ? (

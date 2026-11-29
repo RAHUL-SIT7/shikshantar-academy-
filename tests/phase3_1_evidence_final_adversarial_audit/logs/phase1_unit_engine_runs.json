@@ -1,0 +1,98 @@
+[
+  {
+    "file": "tests/test_phase2_1_core_engine.ts",
+    "exitCode": 1,
+    "signal": null,
+    "durationMs": 2900,
+    "outTail": "[PASS] canPublishClassResult denies when academic year is missing |  | ==================================================== | RESULTS: 57 / 60 TESTS PASSED | ====================================================",
+    "errTail": "[FAIL] Authorized Class Teacher can publish from READY FOR REVIEW | [FAIL] Admin can publish from READY FOR REVIEW | [FAIL] canPublishClassResult allows authorized Class Teacher"
+  },
+  {
+    "file": "tests/test_personalized_remark_engine.ts",
+    "exitCode": 0,
+    "signal": null,
+    "durationMs": 2186,
+    "outTail": "================================================================================ | TOTAL SCENARIOS EXECUTED: 58 | PASSED: 58 | FAILED: 0 | ================================================================================",
+    "errTail": ""
+  },
+  {
+    "file": "tests/test_subject_configuration.ts",
+    "exitCode": 1,
+    "signal": null,
+    "durationMs": 2021,
+    "outTail": "✅ [PASS] Result Preparation and Manual Entry generate identical canonical exam ID |  | ================================================================ | SUMMARY: 22 / 24 TESTS PASSED | ================================================================",
+    "errTail": "❌ [FAIL] Class Teacher can publish primary class results | ❌ [FAIL] Canonical exam ID follows 4-dimensional structure"
+  },
+  {
+    "file": "tests/test_academic_year_system.ts",
+    "exitCode": 1,
+    "signal": null,
+    "durationMs": 3192,
+    "outTail": "✅ [PASS] Custom years output canonical id \"2083\" and display name \"2083 BS\" |  | ================================================================ | SUMMARY: 24 / 26 TESTS PASSED | ================================================================",
+    "errTail": "❌ [FAIL] Exam ID from \"2083 BS\" is First_Terminal_Examination_10_A_2083 | ❌ [FAIL] 2082 BS generates distinct Exam ID First_Terminal_Examination_10_A_2082"
+  },
+  {
+    "file": "tests/test_academic_year_concurrency.ts",
+    "exitCode": 0,
+    "signal": null,
+    "durationMs": 1998,
+    "outTail": "✅ [PASS] Scenario F: Display titles match expected format (e.g. \"2083 BS\") without corruption |  | ================================================================ | SUMMARY: 17 / 17 TESTS PASSED | ================================================================",
+    "errTail": ""
+  },
+  {
+    "file": "tests/test_class_result_matrix.ts",
+    "exitCode": 1,
+    "signal": null,
+    "durationMs": 2188,
+    "outTail": "[PASS] 25. Deterministic sorting orders students by roll number ascending: [1, 2, 5, 10] |  | ================================================================ | CLASS RESULT MATRIX TESTS: 26 / 27 PASSED (1 failures) | ================================================================",
+    "errTail": "[FAIL] 12. Complete student row calculates authoritative grade, GPA, and provisional rank: Assertion failed"
+  },
+  {
+    "file": "tests/test_security_hardening.ts",
+    "exitCode": 1,
+    "signal": null,
+    "durationMs": 2099,
+    "outTail": "# fail 1 | # cancelled 0 | # skipped 0 | # todo 0 | # duration_ms 52.748936",
+    "errTail": ""
+  },
+  {
+    "file": "tests/test_phase2_1_firestore_rules.ts",
+    "exitCode": 0,
+    "signal": null,
+    "durationMs": 22522,
+    "outTail": "[PASS] T10: Class Teacher creates exam initialized at NOT STARTED |  | ==================================================== | TEST SUITE SUMMARY: 10 / 10 TESTS PASSED | ====================================================",
+    "errTail": "evaluation error at L577:24 for 'create' @ L577, false for 'create' @ L850, evaluation error at L581:24 for 'update' @ L581, false for 'update' @ L850, false for 'create' @ L577, false for 'create' @ L850 | [2026-11-28T13:22:03.380Z]  @firebase/fires"
+  },
+  {
+    "file": "test_academic_promotion.ts",
+    "exitCode": 0,
+    "signal": null,
+    "durationMs": 1979,
+    "outTail": "  ✅ [PASS] TEST 57: Scoped class and section queries work correctly |  | ================================================================ | 🏁 TEST SUITE COMPLETE: 57 PASSED, 0 FAILED | ================================================================",
+    "errTail": ""
+  },
+  {
+    "file": "test_custom_subject_management.ts",
+    "exitCode": 0,
+    "signal": null,
+    "durationMs": 1908,
+    "outTail": "  ✅ [PASS] TEST 52: No Result Preparation authorization regression (RBAC intact) |  | ================================================================ | 🏁 TEST SUITE COMPLETE: 52 PASSED, 0 FAILED | ================================================================",
+    "errTail": ""
+  },
+  {
+    "file": "test_report_card_remediation.ts",
+    "exitCode": 0,
+    "signal": null,
+    "durationMs": 1200,
+    "outTail": "[PASS] TEST H/I: Report card preview data payload and PDF generator payload are 100% authoritative and identical |  | ======================================== | TEST SUMMARY: 18 / 18 PASSED | ========================================",
+    "errTail": ""
+  },
+  {
+    "file": "test_results_80_scenarios.ts",
+    "exitCode": 1,
+    "signal": null,
+    "durationMs": 6601,
+    "outTail": "📊 SHIKSHANTAR ACADEMY — RESULT MANAGEMENT DEEP FORENSIC AUDIT (80+ SCENARIOS) | ====================================================================== |  | WARNING: You are using the Auth Emulator, which is intended for local testing only.  Do not use with production credentials. | --- SECTION 1: RESULT CREATION & VALIDATION (SCENARIOS 01-15) ---",
+    "errTail": "  customData: undefined, |   toString: [Function (anonymous)] | }"
+  }
+]

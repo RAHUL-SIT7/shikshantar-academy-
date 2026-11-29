@@ -30,6 +30,7 @@ import {
   ArrowRight,
   Sparkles,
   Calendar,
+  Send,
 } from "lucide-react";
 import {
   BarChart,
@@ -54,8 +55,10 @@ import { CustomSubjectsTab } from "../components/admin/CustomSubjectsTab";
 import { AcademicPromotionTab } from "../components/admin/AcademicPromotionTab";
 import { ResultTemplateDesigner } from "../components/admin/ResultTemplateDesigner";
 import { AcademicYearManagementTab } from "../components/admin/AcademicYearManagementTab";
+import { BulkPublicationCenterTab } from "../components/admin/BulkPublicationCenterTab";
 
 import { StudentResult } from "../data/resultsState";
+import { hydrateAdminStudentResult } from "../lib/canonicalResultEvaluator";
 import { SharedExamSetup, SharedExamSetupContext } from "../components/admin/SharedExamSetup";
 import { WorkflowExitConfirmModal } from "../components/admin/WorkflowExitConfirmModal";
 
@@ -108,7 +111,10 @@ export default function Admin() {
     }
   }, [searchParams]);
 
+  const deepLinkExamId = searchParams.get("examId");
   const [data, setData] = useState<StudentResult[]>([]);
+  const [dashboardError, setDashboardError] = useState<string | null>(null);
+  const [dashboardRetryCount, setDashboardRetryCount] = useState(0);
   const [status, setStatus] = useState<{
     type: "success" | "error" | "info";
     message: string;
@@ -255,70 +261,95 @@ export default function Admin() {
     let unsubExams: any;
     let unsubSummary: any;
     let unsubResults: any;
+    let cancelled = false;
 
-    const subscribeToResults = () => {
+    const hydrateRows = (
+      examsMap: Record<string, any>,
+      summaryList: any[],
+      resultsList: any[]
+    ): StudentResult[] => {
+      const resultsBySummaryId: Record<string, any> = {};
+      resultsList.forEach((sub) => {
+        const subjectData = {
+          fullMarks: sub.fullMarks,
+          obtained: sub.marks,
+          thMarks: sub.thMarks,
+          prMarks: sub.prMarks,
+          thFull: sub.thFull,
+          prFull: sub.prFull,
+          thPass: sub.thPass,
+          prPass: sub.prPass,
+        };
+
+        const addMapping = (id?: string) => {
+          if (!id) return;
+          const mapId = `${sub.examId}_${id}`;
+          if (!resultsBySummaryId[mapId]) resultsBySummaryId[mapId] = {};
+          resultsBySummaryId[mapId][sub.subject] = subjectData;
+        };
+
+        addMapping(sub.studentId);
+        addMapping(sub.studentUid);
+        addMapping(sub.permanentStudentId);
+      });
+
+      return summaryList.map((sum) => {
+        const exm = examsMap[sum.examId];
+        const matchedSubjects =
+          resultsBySummaryId[`${sum.examId}_${sum.studentId}`] ||
+          (sum.permanentStudentId ? resultsBySummaryId[`${sum.examId}_${sum.permanentStudentId}`] : undefined) ||
+          (sum.studentUid ? resultsBySummaryId[`${sum.examId}_${sum.studentUid}`] : undefined) ||
+          {};
+        return hydrateAdminStudentResult(sum, matchedSubjects, exm);
+      });
+    };
+
+    const loadScopedTeacherDashboard = async () => {
       setLoading(true);
+      setDashboardError(null);
+      try {
+        const idToken = await user!.getIdToken();
+        const res = await fetch("/api/teacher/dashboard-results", {
+          headers: { Authorization: `Bearer ${idToken}` },
+        });
+        const json = await res.json().catch(() => ({}));
+        if (!res.ok || !json.success) {
+          throw new Error(json.error || `Failed to load teacher dashboard (${res.status}).`);
+        }
+        if (cancelled) return;
+
+        const examsMap: Record<string, any> = {};
+        (Array.isArray(json.exams) ? json.exams : []).forEach((ex: any) => {
+          examsMap[ex.id || ex.examId] = ex;
+        });
+        const summaryList = Array.isArray(json.summaries) ? json.summaries : [];
+        const resultsList = Array.isArray(json.results) ? json.results : [];
+
+        if (Array.isArray(json.allowedClasses) && json.allowedClasses.length > 0) {
+          setAssignedClasses(json.allowedClasses);
+        }
+
+        setData(hydrateRows(examsMap, summaryList, resultsList));
+        setLoading(false);
+      } catch (err: any) {
+        if (cancelled) return;
+        console.error("Teacher dashboard fetch error:", err);
+        setDashboardError(err?.message || "Unable to load teacher result dashboard.");
+        setData([]);
+        setLoading(false);
+      }
+    };
+
+    const subscribeAdminResults = () => {
+      setLoading(true);
+      setDashboardError(null);
       let examsMap: Record<string, any> = {};
       let summaryList: any[] = [];
       let resultsList: any[] = [];
 
       const updateState = () => {
-        const resultsBySummaryId: Record<string, any> = {};
-        resultsList.forEach((sub) => {
-          const subjectData = {
-            fullMarks: sub.fullMarks,
-            obtained: sub.marks,
-            thMarks: sub.thMarks,
-            prMarks: sub.prMarks,
-            thFull: sub.thFull,
-            prFull: sub.prFull,
-            thPass: sub.thPass,
-            prPass: sub.prPass,
-          };
-
-          const addMapping = (id?: string) => {
-            if (!id) return;
-            const mapId = `${sub.examId}_${id}`;
-            if (!resultsBySummaryId[mapId]) resultsBySummaryId[mapId] = {};
-            resultsBySummaryId[mapId][sub.subject] = subjectData;
-          };
-
-          addMapping(sub.studentId);
-          addMapping(sub.studentUid);
-          addMapping(sub.permanentStudentId);
-        });
-
-        const parsedData: StudentResult[] = summaryList.map((sum) => {
-          const exm = examsMap[sum.examId];
-          const matchedSubjects =
-            resultsBySummaryId[`${sum.examId}_${sum.studentId}`] ||
-            (sum.permanentStudentId ? resultsBySummaryId[`${sum.examId}_${sum.permanentStudentId}`] : undefined) ||
-            (sum.studentUid ? resultsBySummaryId[`${sum.examId}_${sum.studentUid}`] : undefined) ||
-            {};
-          return {
-            studentUid: sum.studentUid || sum.studentId,
-            studentId: sum.studentId,
-            permanentStudentId: sum.permanentStudentId || sum.studentId,
-            studentEmis: sum.studentEmis || sum.emisNumber || "",
-            studentName: sum.studentName,
-            academicYear: sum.academicYear || "",
-            class: sum.class,
-            section: sum.section || "A",
-            rollNo: sum.rollNo || "",
-            examType: sum.examType,
-            examId: sum.examId,
-            subjects: matchedSubjects,
-            total: sum.total,
-            fullTotal: sum.fullTotal,
-            percentage: sum.percentage,
-            grade: sum.grade,
-            gpa: sum.gpa || 0,
-            rank: sum.rank || 0,
-            published: exm ? exm.published : false,
-            classTeacherRemark: sum.classTeacherRemark || "",
-          };
-        });
-        setData(parsedData);
+        if (cancelled) return;
+        setData(hydrateRows(examsMap, summaryList, resultsList));
         setLoading(false);
       };
 
@@ -332,7 +363,10 @@ export default function Admin() {
           },
           (e) => {
             console.warn("Snapshot error (exams):", e);
-            setLoading(false);
+            if (!cancelled) {
+              setDashboardError(e?.message || "Unable to subscribe to examinations.");
+              setLoading(false);
+            }
             handleFirestoreError(e, OperationType.LIST, "exams");
           },
         );
@@ -348,7 +382,10 @@ export default function Admin() {
           },
           (e) => {
             console.warn("Snapshot error (resultSummary):", e);
-            setLoading(false);
+            if (!cancelled) {
+              setDashboardError(e?.message || "Unable to subscribe to result summaries.");
+              setLoading(false);
+            }
             handleFirestoreError(e, OperationType.LIST, "resultSummary");
           },
         );
@@ -364,12 +401,18 @@ export default function Admin() {
           },
           (e) => {
             console.warn("Snapshot error (results):", e);
-            setLoading(false);
+            if (!cancelled) {
+              setDashboardError(e?.message || "Unable to subscribe to results.");
+              setLoading(false);
+            }
             handleFirestoreError(e, OperationType.LIST, "results");
           },
         );
       } catch (err: any) {
-        setLoading(false);
+        if (!cancelled) {
+          setDashboardError(err?.message || "Unable to load admin result dashboard.");
+          setLoading(false);
+        }
       }
     };
 
@@ -388,11 +431,20 @@ export default function Admin() {
     if (userRole === "teacher") {
       if (userProfile) {
         setTeacherProfile(userProfile);
-        const classes =
-          userProfile.assignedClasses && Array.isArray(userProfile.assignedClasses) && userProfile.assignedClasses.length > 0
-            ? userProfile.assignedClasses
-            : (userProfile.class ? [userProfile.class] : []);
-        setAssignedClasses(classes);
+        const classSet = new Set<string>();
+        if (userProfile.primaryClassTeacher) {
+          classSet.add(String(userProfile.primaryClassTeacher).trim());
+        }
+        if (Array.isArray(userProfile.assignedClasses)) {
+          userProfile.assignedClasses.forEach((c: any) => c && classSet.add(String(c).trim()));
+        }
+        if (Array.isArray(userProfile.teachingAssignments)) {
+          userProfile.teachingAssignments.forEach((a: any) => a?.class && classSet.add(String(a.class).trim()));
+        }
+        if (userProfile.class) {
+          classSet.add(String(userProfile.class).trim());
+        }
+        setAssignedClasses(Array.from(classSet));
 
         const subjects =
           userProfile.assignedSubjects && Array.isArray(userProfile.assignedSubjects) && userProfile.assignedSubjects.length > 0
@@ -401,18 +453,19 @@ export default function Admin() {
         setAssignedSubjects(subjects);
       }
       setIsTeacherSetupDone(true);
+      void loadScopedTeacherDashboard();
     } else {
       setIsTeacherSetupDone(true);
+      subscribeAdminResults();
     }
 
-    subscribeToResults();
-
     return () => {
+      cancelled = true;
       if (unsubExams) unsubExams();
       if (unsubSummary) unsubSummary();
       if (unsubResults) unsubResults();
     };
-  }, [user, userRole, userProfile, isAuthenticated, authLoading]);
+  }, [user?.uid, userRole, isAuthenticated, authLoading, dashboardRetryCount]);
 
   useEffect(() => {
     if (status) {
@@ -430,16 +483,16 @@ export default function Admin() {
     const studentIds = new Set(data.map((r) => r.studentId));
     const exams = new Set(data.map((r) => r.examType));
     const activeClasses = new Set(data.map((r) => String(r.class)));
-
-    const pendingClasses = DEFAULT_CLASSES.length - activeClasses.size;
+    const expectedClassTotal = userRole === "admin" ? DEFAULT_CLASSES.length : allowedClasses.length;
+    const pendingClasses = Math.max(0, expectedClassTotal - activeClasses.size);
 
     return {
       totalStudents: studentIds.size,
       examsUploaded: exams.size,
       classesWithResults: activeClasses.size,
-      pendingClasses: pendingClasses > 0 ? pendingClasses : 0,
+      pendingClasses,
     };
-  }, [data]);
+  }, [data, userRole, allowedClasses]);
 
   return (
     <div className="flex flex-col gap-6">
@@ -455,6 +508,21 @@ export default function Admin() {
             )}
             {status.message}
           </div>
+        </div>
+      )}
+      {dashboardError && (
+        <div className="p-4 rounded-xl flex flex-wrap items-center justify-between gap-3 text-sm font-bold shadow-sm bg-red-50 text-red-800 border border-red-200">
+          <div className="flex items-center gap-2">
+            <AlertCircle className="w-5 h-5 text-red-600 shrink-0" />
+            <span>{dashboardError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setDashboardRetryCount((c) => c + 1)}
+            className="erp-btn erp-btn-danger px-3.5 py-1.5 rounded-lg text-xs font-bold shadow-xs cursor-pointer"
+          >
+            Retry
+          </button>
         </div>
       )}
 
@@ -508,72 +576,91 @@ export default function Admin() {
 
 
 
-      {/* Clean Non-Redundant Navigation Bar */}
-      <div className="flex overflow-x-auto bg-white rounded-xl border border-gray-200 p-2 gap-2 shadow-sm font-bold scrollbar-hide">
+      {/* Clean Non-Redundant Responsive Navigation Bar (Zero clipping at 768x1024 and 390x844) */}
+      <div className="flex flex-wrap bg-white rounded-xl border border-gray-200 p-2 gap-1.5 sm:gap-2 shadow-sm font-bold">
         <button
+          type="button"
           onClick={() => handleRequestTabSwitch("hub", "Result Workflows")}
-          className={`flex-shrink-0 px-5 py-2.5 rounded-lg flex items-center gap-2 text-sm transition-colors ${activeTab === "hub" || activeTab === "prep" || activeTab === "manual" ? "bg-[var(--primary)] text-white shadow-sm" : "bg-transparent text-gray-600 hover:bg-gray-100"}`}
+          className={`erp-btn erp-tab-btn px-3 sm:px-4 py-2 rounded-lg gap-1.5 text-xs sm:text-sm ${activeTab === "hub" || activeTab === "prep" || activeTab === "manual" ? "erp-btn-primary shadow-sm" : "erp-btn-ghost text-gray-700"}`}
         >
-          <GraduationCap className="w-4 h-4" /> Result Workflows
+          <GraduationCap className="w-4 h-4 shrink-0" /> Result Workflows
         </button>
         <button
+          type="button"
           onClick={() => handleRequestTabSwitch("history", "Published Results & Reports")}
-          className={`flex-shrink-0 px-5 py-2.5 rounded-lg flex items-center gap-2 text-sm transition-colors ${activeTab === "history" ? "bg-[var(--primary)] text-white shadow-sm" : "bg-transparent text-gray-600 hover:bg-gray-100"}`}
+          className={`erp-btn erp-tab-btn px-3 sm:px-4 py-2 rounded-lg gap-1.5 text-xs sm:text-sm ${activeTab === "history" ? "erp-btn-primary shadow-sm" : "erp-btn-ghost text-gray-700"}`}
         >
-          <BookOpen className="w-4 h-4" /> Published Results &amp; Reports
+          <BookOpen className="w-4 h-4 shrink-0" /> Published Results &amp; Reports
         </button>
         <button
+          type="button"
           onClick={() => handleRequestTabSwitch("student_result", "Individual Student Result")}
-          className={`flex-shrink-0 px-6 py-3 rounded-lg flex items-center gap-2 transition-colors ${activeTab === "student_result" ? "bg-[var(--primary)] text-white shadow-md" : "bg-transparent text-gray-600 hover:opacity-90"}`}
+          className={`erp-btn erp-tab-btn px-3 sm:px-4 py-2 rounded-lg gap-1.5 text-xs sm:text-sm ${activeTab === "student_result" ? "erp-btn-primary shadow-sm" : "erp-btn-ghost text-gray-700"}`}
         >
-          <User className="w-4 h-4" /> Individual Student Result
+          <User className="w-4 h-4 shrink-0" /> Individual Student Result
         </button>
         {userRole === "admin" && (
           <button
+            type="button"
+            data-testid="admin-tab-bulk-publish"
+            onClick={() => handleRequestTabSwitch("bulk_publish", "Bulk Publication & Digests")}
+            className={`erp-btn erp-tab-btn px-3 sm:px-4 py-2 rounded-lg gap-1.5 text-xs sm:text-sm ${activeTab === "bulk_publish" ? "erp-btn-primary shadow-sm" : "erp-btn-ghost text-gray-700"}`}
+          >
+            <Send className="w-4 h-4 shrink-0" /> Bulk Publication &amp; Digests
+          </button>
+        )}
+        {userRole === "admin" && (
+          <button
+            type="button"
             onClick={() => handleRequestTabSwitch("enquiries", "Web Enquiries")}
-            className={`flex-shrink-0 px-6 py-3 rounded-lg flex items-center gap-2 transition-colors ${activeTab === "enquiries" ? "bg-[var(--primary)] text-white shadow-md" : "bg-transparent text-gray-600 hover:opacity-90"}`}
+            className={`erp-btn erp-tab-btn px-3 sm:px-4 py-2 rounded-lg gap-1.5 text-xs sm:text-sm ${activeTab === "enquiries" ? "erp-btn-primary shadow-sm" : "erp-btn-ghost text-gray-700"}`}
           >
-            <Inbox className="w-4 h-4" /> Web Enquiries
+            <Inbox className="w-4 h-4 shrink-0" /> Web Enquiries
           </button>
         )}
         {userRole === "admin" && (
           <button
+            type="button"
             onClick={() => handleRequestTabSwitch("audit_logs", "Audit Logs")}
-            className={`flex-shrink-0 px-6 py-3 rounded-lg flex items-center gap-2 transition-colors ${activeTab === "audit_logs" ? "bg-[var(--primary)] text-white shadow-md" : "bg-transparent text-gray-600 hover:opacity-90"}`}
+            className={`erp-btn erp-tab-btn px-3 sm:px-4 py-2 rounded-lg gap-1.5 text-xs sm:text-sm ${activeTab === "audit_logs" ? "erp-btn-primary shadow-sm" : "erp-btn-ghost text-gray-700"}`}
           >
-            <ShieldCheck className="w-4 h-4" /> Audit Logs
+            <ShieldCheck className="w-4 h-4 shrink-0" /> Audit Logs
           </button>
         )}
         {userRole === "admin" && (
           <button
+            type="button"
             onClick={() => handleRequestTabSwitch("custom_subjects", "Custom Subjects")}
-            className={`flex-shrink-0 px-6 py-3 rounded-lg flex items-center gap-2 transition-colors ${activeTab === "custom_subjects" ? "bg-[var(--primary)] text-white shadow-md" : "bg-transparent text-gray-600 hover:opacity-90"}`}
+            className={`erp-btn erp-tab-btn px-3 sm:px-4 py-2 rounded-lg gap-1.5 text-xs sm:text-sm ${activeTab === "custom_subjects" ? "erp-btn-primary shadow-sm" : "erp-btn-ghost text-gray-700"}`}
           >
-            <BookMarked className="w-4 h-4" /> Custom Subjects
+            <BookMarked className="w-4 h-4 shrink-0" /> Custom Subjects
           </button>
         )}
         {userRole === "admin" && (
           <button
+            type="button"
             onClick={() => handleRequestTabSwitch("promotion", "Academic Promotion")}
-            className={`flex-shrink-0 px-6 py-3 rounded-lg flex items-center gap-2 transition-colors ${activeTab === "promotion" ? "bg-[var(--primary)] text-white shadow-md" : "bg-transparent text-gray-600 hover:opacity-90"}`}
+            className={`erp-btn erp-tab-btn px-3 sm:px-4 py-2 rounded-lg gap-1.5 text-xs sm:text-sm ${activeTab === "promotion" ? "erp-btn-primary shadow-sm" : "erp-btn-ghost text-gray-700"}`}
           >
-            <GraduationCap className="w-4 h-4" /> Academic Promotion
+            <GraduationCap className="w-4 h-4 shrink-0" /> Academic Promotion
           </button>
         )}
         {userRole === "admin" && (
           <button
+            type="button"
             onClick={() => handleRequestTabSwitch("template_designer", "Template Designer")}
-            className={`flex-shrink-0 px-6 py-3 rounded-lg flex items-center gap-2 transition-colors ${activeTab === "template_designer" ? "bg-[var(--primary)] text-white shadow-md" : "bg-transparent text-gray-600 hover:opacity-90"}`}
+            className={`erp-btn erp-tab-btn px-3 sm:px-4 py-2 rounded-lg gap-1.5 text-xs sm:text-sm ${activeTab === "template_designer" ? "erp-btn-primary shadow-sm" : "erp-btn-ghost text-gray-700"}`}
           >
-            <Layout className="w-4 h-4" /> Template Designer
+            <Layout className="w-4 h-4 shrink-0" /> Template Designer
           </button>
         )}
         {userRole === "admin" && (
           <button
+            type="button"
             onClick={() => handleRequestTabSwitch("academic_years", "Academic Years")}
-            className={`flex-shrink-0 px-6 py-3 rounded-lg flex items-center gap-2 transition-colors ${activeTab === "academic_years" ? "bg-[var(--primary)] text-white shadow-md" : "bg-transparent text-gray-600 hover:opacity-90"}`}
+            className={`erp-btn erp-tab-btn px-3 sm:px-4 py-2 rounded-lg gap-1.5 text-xs sm:text-sm ${activeTab === "academic_years" ? "erp-btn-primary shadow-sm" : "erp-btn-ghost text-gray-700"}`}
           >
-            <Calendar className="w-4 h-4" /> Academic Years
+            <Calendar className="w-4 h-4 shrink-0" /> Academic Years
           </button>
         )}
       </div>
@@ -662,7 +749,7 @@ export default function Admin() {
                         setActiveTab("hub");
                       })
                     }
-                    className="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-semibold inline-flex items-center gap-1.5 border border-slate-200 transition-colors"
+                    className="erp-btn erp-btn-secondary px-3 py-1.5 rounded-lg text-xs font-semibold gap-1.5"
                   >
                     &larr; Back to Workflows
                   </button>
@@ -689,10 +776,10 @@ export default function Admin() {
                           setShowSharedSetup((prev) => !prev);
                         }
                       }}
-                      className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition-colors border ${
+                      className={`erp-btn px-3.5 py-1.5 rounded-lg text-xs font-bold ${
                         showSharedSetup
-                          ? "bg-slate-100 text-slate-700 border-slate-300 hover:bg-slate-200"
-                          : "bg-indigo-600 text-white border-indigo-600 hover:bg-indigo-700 shadow-xs"
+                          ? "erp-btn-secondary"
+                          : "erp-btn-primary shadow-xs"
                       }`}
                     >
                       {showSharedSetup ? "Close New Exam Setup" : "+ Initialize New Exam"}
@@ -718,6 +805,7 @@ export default function Admin() {
                   assignedSubjects={assignedSubjects}
                   teacherProfile={teacherProfile}
                   initialContext={sharedExamContext}
+                  deepLinkExamId={deepLinkExamId}
                   onOpenNewSetup={() => setShowSharedSetup(true)}
                   onExamOpened={() => {
                     setShowSharedSetup(false);
@@ -767,6 +855,9 @@ export default function Admin() {
                 assignedClasses={assignedClasses}
                 teacherProfile={teacherProfile}
               />
+            )}
+            {activeTab === "bulk_publish" && userRole === "admin" && (
+              <BulkPublicationCenterTab setStatus={setStatus} />
             )}
             {activeTab === "enquiries" && userRole === "admin" && <EnquiriesTab />}
             {activeTab === "audit_logs" && userRole === "admin" && <AuditLogsTab />}

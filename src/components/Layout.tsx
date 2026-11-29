@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { Link, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { formatBSDate, getBSYearMonthDate } from '../lib/nepaliDate';
-import { Menu, X, Home, Building, Image, Calendar, User, FileText, LogOut, LogIn, Info, Settings, Upload, CreditCard, Shield, Bell, Megaphone, Check, Users, MapPin, Phone, HelpCircle, GraduationCap, Award, Wallet, Sun, Moon, ChevronUp, Facebook, Globe, Mail, SmilePlus, LayoutDashboard, CheckCheck, AlertCircle, Clock, ExternalLink } from 'lucide-react';
+import { Menu, X, Home, Building, Image, Calendar, User, FileText, LogOut, LogIn, Info, Settings, Upload, CreditCard, Shield, Bell, Megaphone, Check, CheckCircle, Users, MapPin, Phone, HelpCircle, GraduationCap, Award, Wallet, Sun, Moon, ChevronUp, Facebook, Globe, Mail, SmilePlus, LayoutDashboard, CheckCheck, AlertCircle, Clock, ExternalLink } from 'lucide-react';
 import { auth, db, handleFirestoreError, OperationType } from '../firebase';
 import { useNotices } from '../contexts/NoticeContext';
 import { useAuth } from '../contexts/AuthContext';
@@ -69,7 +69,7 @@ export default function Layout({
 }) {
   const { logout } = useAuth();
   const [themeMode, setThemeMode] = useState<string>(() => localStorage.getItem('themeMode') || 'light');
-  const [isSidebarCollapsed, setIsSidebarCollapsed] = useState<boolean>(() => localStorage.getItem('sidebarCollapsed') === 'true');
+  const [isSidebarCollapsed, setIsSidebarCollapsed] = useState<boolean>(true);
   
   interface FlyoutState {
     name: string;
@@ -160,11 +160,7 @@ export default function Layout({
   const toggleSidebarCollapse = () => {
     clearFlyoutTimeouts();
     setFlyoutState(null);
-    setIsSidebarCollapsed(prev => {
-      const next = !prev;
-      localStorage.setItem('sidebarCollapsed', String(next));
-      return next;
-    });
+    setIsSidebarCollapsed(prev => !prev);
   };
 
   const [isMenuOpen, setIsMenuOpen] = useState(false);
@@ -174,6 +170,7 @@ export default function Layout({
   const [privateNotifications, setPrivateNotifications] = useState<PrivateNotification[]>([]);
   const [loadingPrivateNotifs, setLoadingPrivateNotifs] = useState(false);
   const [privateNotifsError, setPrivateNotifsError] = useState<string | null>(null);
+  const [privateNotifsRetry, setPrivateNotifsRetry] = useState(0);
   const [liveToastNotif, setLiveToastNotif] = useState<PrivateNotification | null>(null);
   const [notifPermission, setNotifPermission] = useState<'default' | 'granted' | 'denied' | 'unsupported'>(() => {
     if (typeof window === 'undefined' || !('Notification' in window)) return 'unsupported';
@@ -626,7 +623,7 @@ export default function Layout({
       unsubNotifications();
       unsubAuth(); 
     };
-  }, [role, studentClassState]);
+  }, [role, studentClassState, privateNotifsRetry]);
 
 
 
@@ -834,7 +831,10 @@ export default function Layout({
     if (t === 'RESULT_PUBLISHED') {
       return <GraduationCap className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />;
     }
-    if (t.includes('MARKS') || t.includes('SUBMISSION') || t.includes('REVIEW')) {
+    if (t === 'CLASS_RESULT_READY') {
+      return <CheckCircle className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />;
+    }
+    if (t === 'RESULT_PREP_REQUIRED' || t.includes('MARKS') || t.includes('SUBMISSION') || t.includes('REVIEW')) {
       return <Upload className="w-4 h-4 text-blue-600 dark:text-blue-400" />;
     }
     if (t.includes('FEE') || t.includes('BILL') || t.includes('PAYMENT')) {
@@ -1076,7 +1076,7 @@ export default function Layout({
           {unreadCurrentTabCount > 0 && (
             <button
               onClick={handleMarkAllRead}
-              className="text-[11px] font-bold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer mr-1"
+              className="erp-btn-ghost px-2 py-1 rounded-lg text-[11px] font-bold text-blue-700 dark:text-amber-300 cursor-pointer mr-1"
             >
               Mark all read
             </button>
@@ -1250,9 +1250,20 @@ export default function Layout({
                 <p className="text-xs font-semibold">Loading notifications...</p>
               </div>
             ) : privateNotifsError ? (
-              <div className="p-6 text-center text-red-500">
-                <AlertCircle className="w-6 h-6 mx-auto mb-1 opacity-80" />
+              <div className="p-6 text-center text-red-600 space-y-2">
+                <AlertCircle className="w-6 h-6 mx-auto opacity-80" />
                 <p className="text-xs font-semibold">{privateNotifsError}</p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPrivateNotifsError(null);
+                    setLoadingPrivateNotifs(true);
+                    setPrivateNotifsRetry((c) => c + 1);
+                  }}
+                  className="px-3 py-1 rounded-lg bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 text-xs font-bold cursor-pointer"
+                >
+                  Retry
+                </button>
               </div>
             ) : privateNotifications.length > 0 ? (
               privateNotifications.map((notif) => (
@@ -1516,7 +1527,7 @@ export default function Layout({
                  setIsBellOpen(!isBellOpen);
                  setIsProfileOpen(false);
                }} 
-               className="relative p-1 rounded-lg hover:bg-white/10 transition-colors shrink-0"
+               className="erp-btn-icon relative p-1.5 rounded-lg hover:bg-amber-400/20 shrink-0"
                aria-label="Notifications"
                title="Notifications"
              >
@@ -1639,7 +1650,7 @@ export default function Layout({
                  setIsBellOpen(!isBellOpen);
                  setIsProfileOpen(false);
                }} 
-               className="p-2 rounded-full bg-gray-100 hover:bg-gray-200 dark:bg-slate-800 dark:hover:bg-slate-700 transition-colors relative cursor-pointer"
+               className="erp-btn-icon p-2 rounded-full bg-gray-100 dark:bg-slate-800 relative cursor-pointer"
                aria-label="Notifications"
                title="Notifications"
              >

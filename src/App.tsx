@@ -10,6 +10,7 @@ import { NoticeProvider } from "./contexts/NoticeContext";
 import Layout from "./components/Layout";
 import SessionTimeoutHandler from "./components/SessionTimeoutHandler";
 import DeviceVerificationGate from "./components/DeviceVerificationGate";
+import { AppDialogHost } from "./components/common/AppDialogHost";
 import Home from "./pages/Home";
 import About from "./pages/About";
 import Facilities from "./pages/Facilities";
@@ -610,6 +611,7 @@ export default function App() {
     <AppErrorBoundary>
       <AuthProvider>
         <AppContent />
+        <AppDialogHost />
       </AuthProvider>
     </AppErrorBoundary>
   );

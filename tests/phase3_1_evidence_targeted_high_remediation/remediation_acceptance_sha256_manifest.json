@@ -1,0 +1,370 @@
+{
+  "freezeId": "targeted_high_remediation_acceptance_freeze",
+  "generatedAt": "2026-11-28T19:24:00.000Z",
+  "freezeStatus": "ACCEPTED FOR CODE/STAGING READINESS; PRODUCTION SIGN-OFF PENDING",
+  "previousBaselineManifest": {
+    "path": "tests/phase3_1_evidence_parent_digest_v2/final_freeze_integrity_manifest.json",
+    "bytes": 8353,
+    "sha256": "509a2cc5b5b59a65dabe344ab0e6fcb420855a55f14dff179f1d98262df176ac",
+    "preservedUntouched": true
+  },
+  "remediatedSourceFiles": [
+    {
+      "path": "server.ts",
+      "baselineBytes": 481682,
+      "currentBytes": 488078,
+      "byteDelta": 6396,
+      "baselineSha256": "e8850a76e0c3f21908c85fd398e97c2f61c411855637de24b43c55d507b495ad",
+      "currentSha256": "f81cce2756fb96ad3841e588f99ea07970cbed907a3f3555315f398d44427e54",
+      "remediatedDefects": [
+        "DEF-P4-TEACHER-NOTICE-IDOR",
+        "DEF-P3-SWEEP-RETRY-STRANDED"
+      ],
+      "verifiedScope": "Enforced 4D teacher assignment + active enrollment authorization and subject-level mark filtering on GET /api/student/published-results and GET /api/student/publication-notices with uniform 403 anti-enumeration responses (FIX1-01..12); hardened outbox sweep timestamp evaluation in processNotificationOutbox (FIX2-01..17)."
+    },
+    {
+      "path": "api/_lib/parentDigestEngine.ts",
+      "baselineBytes": 47924,
+      "currentBytes": 64358,
+      "byteDelta": 16434,
+      "baselineSha256": "33b2ecef31f4d7ce87f37a4aff8c8b7bde958c132b8aa44056d43418de989193",
+      "currentSha256": "ba20be6edcc6228931c3b40eea0997b36779841d26b4db93d2c2482e4252f427",
+      "remediatedDefects": [
+        "DEF-P3-SWEEP-RETRY-STRANDED",
+        "FIX2-12-NOTIFICATION-RECORD-IDENTITY-CONSISTENCY"
+      ],
+      "verifiedScope": "Implemented transactional lease acquisition, bounded exponential backoff (nextRetryAt), maxAttempts ceiling (5), and sweep re-evaluation of due retryable FAILED digests (FIX2-01..11); implemented canonical student + exam + preparationCycle notification document identity (canonicalStudentPublishNotificationId + resolveAuthoritativeStudentNotificationTarget), single legacy document reuse in place, conflicting legacy duplicate detection with AMBIGUOUS_NOTIFICATION_RECORDS_DETECTED audit logging, and pre-unpublish preparationCycle resolution on HALTED_UNPUBLISHED sweeps (FIX2-10, FIX2-12..17)."
+    }
+  ],
+  "remediationTestFiles": [
+    {
+      "path": "tests/phase3_1_evidence_targeted_high_remediation/targeted_high_remediation_suite.ts",
+      "bytes": 82805,
+      "sha256": "e9d20d028e141fab7d8aec068872419f3a284edba31fa6768979aec60162cca7",
+      "checksCount": 29,
+      "scope": "FIX1-01..FIX1-12 (12 checks for DEF-P4-TEACHER-NOTICE-IDOR) and FIX2-01..FIX2-17 (17 checks for DEF-P3-SWEEP-RETRY-STRANDED + FIX2-12 notification record identity consistency)"
+    }
+  ],
+  "unchangedAcceptedBaselineFiles": [
+    {
+      "path": "api/_lib/auth.ts",
+      "bytes": 66656,
+      "sha256": "f2ec280e35d2a0dc7b1dd9508f86de1f00f5e7a3ac1d63fc676c19e812b02d12",
+      "matchesPreviousBaseline": true
+    },
+    {
+      "path": "src/components/admin/BulkPublicationCenterTab.tsx",
+      "bytes": 32768,
+      "sha256": "9cf91e0fd0275ad8f3e4ee45501baf383d58544c68c6cc3db4b7b807c98ee87b",
+      "matchesPreviousBaseline": true
+    },
+    {
+      "path": "src/pages/Admin.tsx",
+      "bytes": 37154,
+      "sha256": "1e77c0ed5584b84fb4947d31734f8811909863697eb8ab506fd7b7f4a5bb7431",
+      "matchesPreviousBaseline": true
+    },
+    {
+      "path": "src/pages/Result.tsx",
+      "bytes": 75370,
+      "sha256": "a47ab8995111e01e64fbb7ec44a5099ea8c33b6018823c832e1897202b133ced",
+      "matchesPreviousBaseline": true
+    },
+    {
+      "path": "tests/phase3_1_parent_digest_v2.ts",
+      "bytes": 79266,
+      "sha256": "89bb3289c0c1944e24ef4fd322030a2d9ac36ed343c96d58e9fd0f925f548c82",
+      "matchesPreviousBaseline": true
+    },
+    {
+      "path": "firestore.rules",
+      "bytes": 35739,
+      "sha256": "f477503ac52142d6d2f947faddf84e338d00e73af8f4fa4afd80a05f044f4579",
+      "matchesPreviousBaseline": true
+    },
+    {
+      "path": "package.json",
+      "bytes": 1893,
+      "sha256": "b4eeb460015fe1c2d253627b44167e5496293e3f5ce2ca14491935f98abcdebf",
+      "matchesPreviousBaseline": true
+    },
+    {
+      "path": "src/lib/nepalGradingEngine.ts",
+      "bytes": 18783,
+      "sha256": "1918bae6811edd84f5e9a87767b98dfb9d29f0232f7b610ee1d39ae0f527f4a8",
+      "matchesPreviousBaseline": true
+    },
+    {
+      "path": "src/lib/reportCardPdfGenerator.ts",
+      "bytes": 38791,
+      "sha256": "d595e4abc637267cc2b463e03c803155599b552691d7e23414f45306a56373ee",
+      "matchesPreviousBaseline": true
+    },
+    {
+      "path": "src/lib/notoDevanagariFonts.ts",
+      "bytes": 622955,
+      "sha256": "9a073904c8bd98cb3322fa846ec81f25f699fd844933ab8add4688bbdf216e48",
+      "matchesPreviousBaseline": true
+    },
+    {
+      "path": "src/components/admin/UploadTab.tsx",
+      "bytes": 38377,
+      "sha256": "cfa91a2e375e19cbdb49cf29e9456022a4f1c418708d65d07aefa09f0d2104ca",
+      "matchesPreviousBaseline": true
+    },
+    {
+      "path": "src/components/admin/ManualEntryTab.tsx",
+      "bytes": 117376,
+      "sha256": "3733b7c7eadfe5ae87f36c98a0d2539c3aacddd27a47fe2ca48a9408314c0cbf",
+      "matchesPreviousBaseline": true
+    },
+    {
+      "path": "src/components/admin/ResultPreparationTab.tsx",
+      "bytes": 174324,
+      "sha256": "6950dfb2a73c6e297cdea14da7cd0eb3396b27b5614bd0631139b1404eb669ac",
+      "matchesPreviousBaseline": true
+    },
+    {
+      "path": "src/components/admin/AcademicPromotionTab.tsx",
+      "bytes": 44589,
+      "sha256": "65295fdb30394c25022cbe8906d949eef8835ad737a1107bcac214312d003612",
+      "matchesPreviousBaseline": true
+    },
+    {
+      "path": "tests/phase3_1_parent_email_remediation.ts",
+      "bytes": 58987,
+      "sha256": "6c909c10f696a674eb2b2fdf285829fece58a0d70d28c6da3e6c85153e6e486e",
+      "matchesPreviousBaseline": true
+    },
+    {
+      "path": "tests/phase3_1_stage8_notifications.ts",
+      "bytes": 58530,
+      "sha256": "03f619bbc0aba2f7cbf6ea33adda919c76904f2ccb509164673b9b4beb50aba8",
+      "matchesPreviousBaseline": true
+    },
+    {
+      "path": "tests/phase3_1_stage12_result_lock_and_promotion_safety.ts",
+      "bytes": 120730,
+      "sha256": "42bb761f604dbdfc5ef279d64d1804d3586285ceaac775d83837aa2a224482bf",
+      "matchesPreviousBaseline": true
+    }
+  ],
+  "preservedHistoricalEvidence": [
+    {
+      "path": "tests/phase3_1_evidence_parent_digest_v2/final_freeze_integrity_manifest.json",
+      "bytes": 8353,
+      "sha256": "509a2cc5b5b59a65dabe344ab0e6fcb420855a55f14dff179f1d98262df176ac",
+      "matchesPreviousBaseline": true
+    },
+    {
+      "path": "tests/phase3_1_evidence_parent_digest_v2/sha256_manifest.json",
+      "bytes": 2758,
+      "sha256": "1fa9e7b53f97d9a4532d8481b08cc111446ea81ba292eaf756e1dc7e8fba5d61",
+      "matchesPreviousBaseline": true
+    },
+    {
+      "path": "tests/phase3_1_evidence_parent_digest_v2/implementation_report.md",
+      "bytes": 8013,
+      "sha256": "b9cb3eb1c41fac5b80e19f69eed5d67f67b7f808f2302881dcc0326e2edfed44",
+      "matchesPreviousBaseline": true
+    },
+    {
+      "path": "tests/phase3_1_evidence_parent_digest_v2/implementation_report.json",
+      "bytes": 2945,
+      "sha256": "cc88c2ff9a02265dbefd0633532ec75a9ce5912dde2c9948b8c1340f6c65b312",
+      "matchesPreviousBaseline": true
+    },
+    {
+      "path": "tests/phase3_1_evidence_parent_digest_v2/digest_v2_verification_redacted.json",
+      "bytes": 9711,
+      "sha256": "03db27139454ef2a25813730ab4cec529212daa1bbb46d528179d9e1c82ac50d",
+      "matchesPreviousBaseline": true
+    },
+    {
+      "path": "tests/phase3_1_evidence_parent_digest_v2/regression_v1_remediation.json",
+      "bytes": 9560,
+      "sha256": "4e375648fd00f7e612cd52e7cd50355e8956f8f2a65791081dc3a6a3decd29f5",
+      "matchesPreviousBaseline": true
+    },
+    {
+      "path": "tests/phase3_1_evidence_parent_digest_v2/regression_stage8/stage8_notifications_report.json",
+      "bytes": 9884,
+      "sha256": "30c18726b73820c21859e1001c874468c660e96936bad10ac1052f6e259ebc58",
+      "matchesPreviousBaseline": true
+    },
+    {
+      "path": "tests/phase3_1_evidence_parent_digest_v2/regression_stage12/stage12_result_acceptance_report.json",
+      "bytes": 27074,
+      "sha256": "b6a50e67012cd046eba4726eba3da47c8005cde9c0560b77a6cce066fc00c510",
+      "matchesPreviousBaseline": true
+    },
+    {
+      "path": "tests/phase3_1_evidence_parent_digest_v2/nepali_email_preview.html",
+      "bytes": 6795,
+      "sha256": "f8b909bff291de6769bb5b3cfe89bbf975003a0ba9c641ad594307c8b653652b",
+      "matchesPreviousBaseline": true
+    },
+    {
+      "path": "tests/phase3_1_evidence_parent_digest_v2/nepali_email_preview.txt",
+      "bytes": 2678,
+      "sha256": "53f131f8d9d4fd8feefd835163e93e86dc1e60a29c342df631ca2058fff0bc68",
+      "matchesPreviousBaseline": true
+    },
+    {
+      "path": "tests/phase3_1_evidence_parent_digest_v2/english_portal_preview.json",
+      "bytes": 4660,
+      "sha256": "67273f873497ec4cccea3a5370740cfab18bb9978054db244522790084fad50e",
+      "matchesPreviousBaseline": true
+    },
+    {
+      "path": "tests/phase3_1_evidence_final_adversarial_audit/final_adversarial_audit_report.md",
+      "bytes": 19016,
+      "sha256": "b11e0bed5e5144db021efe8e6d447b83665f0b6e639f289a268233e4334e47ea",
+      "matchesPreviousBaseline": true
+    }
+  ],
+  "remediationVerificationEvidence": [
+    {
+      "path": "tests/phase3_1_evidence_targeted_high_remediation/fix1_results.json",
+      "bytes": 4802,
+      "sha256": "8ca97de67d07531916b8a24c22af6a56683c4396d38c214b805f3a7551e5e53b"
+    },
+    {
+      "path": "tests/phase3_1_evidence_targeted_high_remediation/fix2_results.json",
+      "bytes": 5904,
+      "sha256": "c3fa00ac6eed8cd3fd265c4cd481ac8b5eb3deded5ff9296115e4d64f2b847d1"
+    },
+    {
+      "path": "tests/phase3_1_evidence_targeted_high_remediation/targeted_high_remediation_results.json",
+      "bytes": 10417,
+      "sha256": "0911e561ad22dbbcc72db4f2aa911b3501e46a69a5f2f6620d5058eaeba9d830"
+    },
+    {
+      "path": "tests/phase3_1_evidence_targeted_high_remediation/regression_digest_v2/digest_v2_verification_redacted.json",
+      "bytes": 9711,
+      "sha256": "5349826a20a34cdfd56627cd652559f612a058ed128c92d1239cec0abddc939b"
+    },
+    {
+      "path": "tests/phase3_1_evidence_targeted_high_remediation/regression_stage8/stage8_notifications_report.json",
+      "bytes": 9884,
+      "sha256": "c2c6b037d2ff7c66163b68d8af455ceaf37941d7483a3acd772b75b1f0d9824b"
+    },
+    {
+      "path": "tests/phase3_1_evidence_20261128T182740Z_stage12/stage12_result_acceptance_report.json",
+      "bytes": 27072,
+      "sha256": "601fff646393be9ffe1703c2880626d3642d5b4dcddc32ce134a8557243062a3"
+    },
+    {
+      "path": "tests/phase3_1_evidence_targeted_high_remediation/regression_parent_email_remediation/remediation_verification_redacted.json",
+      "bytes": 9603,
+      "sha256": "6e514c8fd8d8d8b2756ca2a433a6edf17c26b65f3a488b34492dd13f88ae292d"
+    },
+    {
+      "path": "tests/phase3_1_evidence_targeted_high_remediation/final_post_remediation_verification.md",
+      "bytes": 24127,
+      "sha256": "46a5906309dc0ae636e8453509e57d60583beec515bd36c589f10bc1990ba776"
+    }
+  ],
+  "verificationSummary": {
+    "fix1TeacherNoticeIdor": {
+      "total": 12,
+      "pass": 12,
+      "warn": 0,
+      "fail": 0,
+      "status": "PASS"
+    },
+    "fix2SweepRetryAndNotificationIdentity": {
+      "total": 17,
+      "pass": 17,
+      "warn": 0,
+      "fail": 0,
+      "status": "PASS"
+    },
+    "combinedTargetedHighRemediation": {
+      "total": 29,
+      "pass": 29,
+      "warn": 0,
+      "fail": 0,
+      "status": "PASS"
+    },
+    "parentDigestV2Regression": {
+      "total": 35,
+      "pass": 34,
+      "warn": 1,
+      "fail": 0,
+      "warnIds": ["DG-35"],
+      "status": "PASS"
+    },
+    "stage8NotificationsRegression": {
+      "total": 26,
+      "pass": 26,
+      "warn": 0,
+      "fail": 0,
+      "status": "PASS"
+    },
+    "stage12ResultAndPromotionRegression": {
+      "total": 45,
+      "pass": 45,
+      "warn": 0,
+      "fail": 0,
+      "status": "PASS"
+    },
+    "legacyV1ParentEmailReconciliation": {
+      "total": 10,
+      "pass": 5,
+      "warn": 1,
+      "fail": 4,
+      "warnIds": ["REM-10"],
+      "reconciledV1Assertions": [
+        {
+          "id": "REM-02",
+          "classification": "SUPERSEDED_BY_V2_BILINGUAL_SUBJECT_AND_NEPALI_BODY",
+          "invariantStatus": "PASS (senderOk=true, noMarksLeaked=true)"
+        },
+        {
+          "id": "REM-05",
+          "classification": "SUPERSEDED_BY_V2_BILINGUAL_SUBJECT_LINE_987",
+          "invariantStatus": "PASS (11/12 sub-assertions pass: SMTP 421 retry, 401/403/200 drain RBAC, 0 duplicate emails, notification FAILED->ACCEPTED)"
+        },
+        {
+          "id": "REM-06",
+          "classification": "V1_OUTBOX_MAXATTEMPTS_MUTATION_COUPLING_AND_WRAPPER_OBSERVABILITY_NOTE",
+          "invariantStatus": "PASS (SMTP 550 BOUNCED passes; authoritative V2 5-attempt exhaustion on guardian_email_digests & notifications verified in FIX2-06; outer notification_outbox wrapper marks COMPLETED when guardian_email_digests returns RETRY_NOT_DUE)"
+        },
+        {
+          "id": "REM-07",
+          "classification": "SUPERSEDED_BY_V2_NEPALI_REPUBLISH_COPY_LINE_1190",
+          "invariantStatus": "PASS (13/14 sub-assertions pass: 409 duplicate block, direct-send skip 2/2, 0 emails on unpublish, cycle->2, Cycle-2 republish 2 emails via pub_..._c2_8_A, 0 Cycle-2 duplicates)"
+        }
+      ]
+    },
+    "independentNpmRunLint": {
+      "command": "npm run lint (tsc --noEmit)",
+      "exitCode": 0,
+      "status": "PASS"
+    },
+    "independentNpmRunBuild": {
+      "command": "npm run build (vite build)",
+      "exitCode": 0,
+      "modulesTransformed": 3579,
+      "buildDurationSeconds": 35.54,
+      "status": "PASS"
+    },
+    "devServerHealthCheck": {
+      "endpoint": "GET /api/health",
+      "response": { "ok": true, "status": "healthy" }
+    },
+    "externalEmailsSent": 0,
+    "productionFirebaseWrites": 0,
+    "gitOperationsPerformed": false,
+    "deploymentPerformed": false
+  },
+  "pendingProductionSignOff": [
+    "Provision production RESEND_API_KEY (recommended) or production SMTP credentials in server environment",
+    "Verify SPF, DKIM, and DMARC DNS records for shikshantaracademy.edu.np authorizing results@shikshantaracademy.edu.np",
+    "Configure production APP_URL=https://shikshantaracademy.edu.np",
+    "Configure CRON_SECRET and scheduled invocation of POST /api/internal/process-outbox",
+    "Deploy verified firestore.rules (SHA-256: f477503ac52142d6d2f947faddf84e338d00e73af8f4fa4afd80a05f044f4579) upon release sign-off",
+    "Execute controlled live smoke test to school-owned internal test inboxes"
+  ]
+}

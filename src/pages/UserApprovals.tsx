@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { Shield, Search, CheckCircle2, AlertCircle, User, Mail, Smartphone, BadgeCheck, MoreHorizontal, Trash2, Edit3, X, Filter, UserPlus, Users, UserCheck, ShieldCheck, Lock, Eye, EyeOff, ChevronDown, Calendar, KeyRound, Copy, Check, AlertTriangle, BookOpen, Plus, Layers, GraduationCap, Briefcase } from 'lucide-react';
+import { Shield, Search, CheckCircle2, AlertCircle, User, Mail, Smartphone, BadgeCheck, MoreHorizontal, Trash2, Edit3, X, Filter, UserPlus, Users, UserCheck, ShieldCheck, Lock, Eye, EyeOff, ChevronDown, Calendar, KeyRound, Copy, Check, AlertTriangle, BookOpen, Plus, Layers, GraduationCap, Briefcase, FileText, Printer, Download } from 'lucide-react';
 import { db, auth } from '../firebase';
 import { doc, onSnapshot, collection, updateDoc, deleteDoc, setDoc, getDoc, getDocs, query, where, runTransaction, serverTimestamp } from 'firebase/firestore';
 import { onAuthStateChanged } from 'firebase/auth';
@@ -9,8 +9,10 @@ import { useAuth } from '../contexts/AuthContext';
 import NepaliADDatePicker from '../components/NepaliADDatePicker';
 import { checkDuplicateStudentRoll, checkDuplicateStudentRollInFirestore, extractStudentRoll } from '../lib/studentValidation';
 import { recordAuditLog, buildAuthoritativeAuditPayload, getAuthoritativeActor } from '../lib/auditLogger';
-import { generateNextStudentId, generateNextTeacherId, generateNextAdminId, assertEmisIsUnique, recordStudentEnrollment, getCurrentBSAcademicYear, ensurePermanentIdentitiesForExistingUsers } from '../lib/permanentIdentityEngine';
+import { generateNextStudentId, generateNextTeacherId, generateNextAdminId, assertEmisIsUnique, recordStudentEnrollment, getCurrentBSAcademicYear, ensurePermanentIdentitiesForExistingUsers, normalizePermanentUserId } from '../lib/permanentIdentityEngine';
 import { formatBSDate, formatBSDateTime } from '../lib/nepaliDate';
+import { showAppConfirm } from '../lib/appDialog';
+import { escapeHtml, sanitizeCsvCell } from '../lib/htmlSanitize';
 import {
   TeachingAssignment,
   TEACHER_CLASSES,
@@ -26,6 +28,12 @@ import {
   groupAssignmentsByClass
 } from '../lib/teacherAssignmentEngine';
 import { createCustomSubject } from '../lib/customSubjectEngine';
+import {
+  generateStrongSystemPassword,
+  executeAdminMergeSiblings,
+  executeAdminUnmergeSibling,
+  executeAdminSetUserPassword,
+} from '../lib/siblingFamilyAccountEngine';
 
 interface UserProfile {
   id: string;
@@ -58,6 +66,8 @@ interface UserProfile {
   fatherName?: string;
   motherName?: string;
   guardianName?: string;
+  guardianEmail?: string;
+  parentEmail?: string;
   caste?: string;
   disability?: string;
   gender?: string;
@@ -81,6 +91,12 @@ interface UserProfile {
   joiningDate?: string;
   classAssignedYear?: string;
   createdAt?: string;
+  familyId?: string | null;
+  primarySiblingStudentId?: string | null;
+  linkedSiblingUids?: string[];
+  children?: any[];
+  adminIssuedPassword?: string;
+  passwordIssuedAt?: string;
 }
 
 export default function UserApprovals() {
@@ -99,6 +115,29 @@ export default function UserApprovals() {
   const [selectedUsers, setSelectedUsers] = useState<string[]>([]);
   const [bulkActionOpen, setBulkActionOpen] = useState(false);
   const [academicYear, setAcademicYear] = useState<string>('2083');
+  const [isCreatingUser, setIsCreatingUser] = useState(false);
+
+  // Sibling Merge ("Mobile Banking Style") & Admin Set/Reset Password Modal States
+  const [isMergeSiblingsOpen, setIsMergeSiblingsOpen] = useState(false);
+  const [siblingSearchQuery, setSiblingSearchQuery] = useState('');
+  const [selectedSiblingUids, setSelectedSiblingUids] = useState<string[]>([]);
+  const [primarySiblingUid, setPrimarySiblingUid] = useState<string>('');
+  const [sharedFamilyPassword, setSharedFamilyPassword] = useState<string>(() => generateStrongSystemPassword(10));
+  const [isMergingSiblings, setIsMergingSiblings] = useState(false);
+  const [copiedFamilyPassword, setCopiedFamilyPassword] = useState(false);
+
+  const [passwordResetTarget, setPasswordResetTarget] = useState<UserProfile | null>(null);
+  const [adminNewPassword, setAdminNewPassword] = useState<string>(() => generateStrongSystemPassword(10));
+  const [isUpdatingPassword, setIsUpdatingPassword] = useState(false);
+  const [copiedResetPassword, setCopiedResetPassword] = useState(false);
+
+  // Master Credentials Directory (User ID & Password List / Export / Print)
+  const [isCredentialsSheetOpen, setIsCredentialsSheetOpen] = useState(false);
+  const [credRoleFilter, setCredRoleFilter] = useState<string>('all');
+  const [credClassFilter, setCredClassFilter] = useState<string>('all');
+  const [credSearchQuery, setCredSearchQuery] = useState<string>('');
+  const [isBulkIssuingPasswords, setIsBulkIssuingPasswords] = useState(false);
+  const [copiedCredId, setCopiedCredId] = useState<string>('');
 
   const { isPrimaryAdmin } = useAuth();
 
@@ -131,6 +170,8 @@ export default function UserApprovals() {
       const u = usersList.find(x => x.id === editId || x.permanentStudentId === editId || x.studentId === editId);
       if (u) {
         setEditingUser(u);
+        setAdminNewPassword(u.adminIssuedPassword || generateStrongSystemPassword(10));
+        setCopiedResetPassword(false);
         navigate(location.pathname, { replace: true });
       }
     } else if (deleteId && usersList.length > 0) {
@@ -160,7 +201,15 @@ export default function UserApprovals() {
         unsubUsers = onSnapshot(collection(db, 'users'), (snapshot) => {
           const uList: UserProfile[] = [];
           snapshot.forEach((docSnap) => {
-            uList.push({ id: docSnap.id, ...docSnap.data() } as UserProfile);
+            const raw = { id: docSnap.id, ...docSnap.data() } as UserProfile;
+            if (raw.permanentStudentId) raw.permanentStudentId = normalizePermanentUserId(raw.permanentStudentId);
+            if (raw.studentId) raw.studentId = normalizePermanentUserId(raw.studentId);
+            if (raw.permanentTeacherId) raw.permanentTeacherId = normalizePermanentUserId(raw.permanentTeacherId);
+            if (raw.teacherId) raw.teacherId = normalizePermanentUserId(raw.teacherId);
+            if (raw.permanentAdminId) raw.permanentAdminId = normalizePermanentUserId(raw.permanentAdminId);
+            if (raw.adminId) raw.adminId = normalizePermanentUserId(raw.adminId);
+            if (raw.staffId) raw.staffId = normalizePermanentUserId(raw.staffId);
+            uList.push(raw);
           });
           setUsersList(uList);
           setIsUsersLoading(false);
@@ -178,14 +227,76 @@ export default function UserApprovals() {
     return () => { unsubUsers(); unsubAuth(); };
   }, []);
 
-  // Bootstrap owner self-healing only when verified Firebase owner is missing a Firestore profile
+  const isUserPrimaryAdmin = (u?: UserProfile | null): boolean => {
+    if (!u || u.role !== 'admin') return false;
+    const emailLower = String(u.email || '').trim().toLowerCase();
+    if (emailLower === 'rahulsah4534@gmail.com') return true;
+    return u.adminTier === 'primary';
+  };
+
+  // Intercept top Breadcrumb Back button when a modal or sub-filter (like Admin / Add User) is active
+  useEffect(() => {
+    const onBreadcrumbBack = (e: Event) => {
+      if (isCreatingUser) {
+        e.preventDefault();
+        setIsCreatingUser(false);
+        return;
+      }
+      if (editingUser) {
+        e.preventDefault();
+        setEditingUser(null);
+        return;
+      }
+      if (viewingUser) {
+        e.preventDefault();
+        setViewingUser(null);
+        return;
+      }
+      if (isMergeSiblingsOpen) {
+        e.preventDefault();
+        setIsMergeSiblingsOpen(false);
+        return;
+      }
+      if (passwordResetTarget) {
+        e.preventDefault();
+        setPasswordResetTarget(null);
+        return;
+      }
+      if (userToDelete) {
+        e.preventDefault();
+        setUserToDelete(null);
+        return;
+      }
+      if (roleFilter !== 'all' || classFilter !== 'all' || searchQuery.trim() !== '') {
+        e.preventDefault();
+        setRoleFilter('all');
+        setClassFilter('all');
+        setSearchQuery('');
+        return;
+      }
+    };
+    window.addEventListener('shikshantar:breadcrumb-back', onBreadcrumbBack);
+    return () => window.removeEventListener('shikshantar:breadcrumb-back', onBreadcrumbBack);
+  }, [
+    isCreatingUser,
+    editingUser,
+    viewingUser,
+    isMergeSiblingsOpen,
+    passwordResetTarget,
+    userToDelete,
+    roleFilter,
+    classFilter,
+    searchQuery,
+  ]);
+
+  // Bootstrap owner self-healing when verified Firebase owner is missing a Firestore profile or primary tier
   useEffect(() => {
     const runSelfHeal = async () => {
       if (!auth.currentUser || isUsersLoading) return;
       const emailLower = (auth.currentUser.email || '').trim().toLowerCase();
       if (emailLower !== 'rahulsah4534@gmail.com' || auth.currentUser.emailVerified !== true) return;
 
-      const adminInList = usersList.find(u => u.id === auth.currentUser?.uid);
+      const adminInList = usersList.find(u => u.id === auth.currentUser?.uid || String(u.email || '').trim().toLowerCase() === 'rahulsah4534@gmail.com');
       if (!adminInList && auth.currentUser) {
         try {
           await setDoc(doc(db, 'users', auth.currentUser.uid), {
@@ -199,6 +310,15 @@ export default function UserApprovals() {
           }, { merge: true });
         } catch (err) {
           console.error("Failed to self-heal verified bootstrap owner document:", err);
+        }
+      } else if (adminInList && adminInList.adminTier !== 'primary') {
+        try {
+          await setDoc(doc(db, 'users', adminInList.id), {
+            role: 'admin',
+            adminTier: 'primary'
+          }, { merge: true });
+        } catch (err) {
+          console.error("Failed to heal primary adminTier on bootstrap owner document:", err);
         }
       }
     };
@@ -305,6 +425,17 @@ export default function UserApprovals() {
         if (editingUser.rollNumber !== undefined) {
           rawUpdateData.rollNumber = editingUser.rollNumber;
           rawUpdateData.rollNo = editingUser.rollNumber;
+        }
+        if (editingUser.email !== undefined && editingUser.email.trim()) {
+          const cleanMail = editingUser.email.trim().toLowerCase();
+          rawUpdateData.email = cleanMail;
+          rawUpdateData.guardianEmail = cleanMail;
+          rawUpdateData.parentEmail = cleanMail;
+        }
+        if (editingUser.guardianEmail !== undefined && editingUser.guardianEmail.trim()) {
+          const cleanGuardianMail = editingUser.guardianEmail.trim().toLowerCase();
+          rawUpdateData.guardianEmail = cleanGuardianMail;
+          rawUpdateData.parentEmail = cleanGuardianMail;
         }
       } else if (editingUser.role === 'teacher') {
         rawUpdateData.permanentTeacherId = editingUser.permanentTeacherId;
@@ -872,7 +1003,7 @@ export default function UserApprovals() {
       }
     }
 
-    if (!window.confirm(`Are you sure you want to delete ${selectedUsers.length} users?`)) return;
+    if (!(await showAppConfirm(`Are you sure you want to delete ${selectedUsers.length} users?`))) return;
     try {
       // 1. Call backend to delete Firebase Authentication accounts in bulk first
       const idToken = await auth.currentUser?.getIdToken();
@@ -1012,7 +1143,7 @@ export default function UserApprovals() {
       // Record immutable academic enrollment record for the new academic year
       await recordStudentEnrollment({
         studentUid: userId,
-        studentId: targetUser?.permanentStudentId || targetUser?.studentId || `STU-${userId.substring(0, 6)}`,
+        studentId: targetUser?.permanentStudentId || targetUser?.studentId || `STU${userId.substring(0, 6).toUpperCase()}`,
         emisNumber: targetUser?.emisNumber || targetUser?.studentEmis || '',
         bsYear: nextBSYear,
         className: nextClass,
@@ -1064,7 +1195,7 @@ export default function UserApprovals() {
 
           await recordStudentEnrollment({
             studentUid: std.id,
-            studentId: std.permanentStudentId || std.studentId || `STU-${std.id.substring(0, 6)}`,
+            studentId: std.permanentStudentId || std.studentId || `STU${std.id.substring(0, 6).toUpperCase()}`,
             emisNumber: std.emisNumber || std.studentEmis || '',
             bsYear: nextBSYear,
             className: nextClass,
@@ -1100,7 +1231,6 @@ export default function UserApprovals() {
     pending: usersList.filter(u => u.status === 'pending').length,
   };
 
-  const [isCreatingUser, setIsCreatingUser] = useState(false);
   const [showTempPassword, setShowTempPassword] = useState(false);
   const [newUser, setNewUser] = useState<any>({
     email: '',
@@ -1479,6 +1609,13 @@ export default function UserApprovals() {
       const docId = createData.uid;
       const authoritativePermanentId = createData.permanentId || permanentId;
 
+      try {
+        await updateDoc(doc(db, 'users', docId), {
+          adminIssuedPassword: newUser.password,
+          passwordIssuedAt: new Date().toISOString()
+        });
+      } catch (_) {}
+
       if (newUser.role === 'student') {
         await recordStudentEnrollment({
           studentUid: docId,
@@ -1621,7 +1758,7 @@ export default function UserApprovals() {
                     <button onClick={() => handleBulkSetRole('student')} className="w-full text-left px-4 py-2 text-sm font-bold text-emerald-600 hover:bg-emerald-50">Student</button>
                     <div className="w-full h-px bg-gray-100"></div>
                     <div className="bg-gray-50 px-4 text-[10px] font-black uppercase text-gray-400 py-2 border-y border-gray-100">Academic</div>
-                    <button onClick={() => { if (confirm("Are you sure you want to promote all selected students?")) handleBulkPromote(); }} className="w-full text-left px-4 py-3 text-sm font-bold text-teal-600 hover:bg-teal-50 flex items-center gap-2 border-b border-gray-100">
+                    <button onClick={async () => { if (await showAppConfirm("Are you sure you want to promote all selected students?")) handleBulkPromote(); }} className="w-full text-left px-4 py-3 text-sm font-bold text-teal-600 hover:bg-teal-50 flex items-center gap-2 border-b border-gray-100">
                        <BadgeCheck className="w-4 h-4 text-teal-500" /> Promote Selected
                     </button>
                     <button onClick={handleBulkDelete} className="w-full text-left px-4 py-3 text-sm font-bold text-red-600 hover:bg-red-50 flex items-center gap-2">
@@ -1632,12 +1769,58 @@ export default function UserApprovals() {
               </div>
             )}
             <button 
-              onClick={() => setIsCreatingUser(true)}
-              className="flex items-center gap-2 bg-primary text-white px-4 sm:px-5 py-2.5 sm:py-3 rounded-xl sm:rounded-2xl font-bold text-xs sm:text-sm hover:bg-primary-dark transition-all shadow-md shadow-primary/20 hover:shadow-lg hover:-translate-y-0.5 active:translate-y-0 disabled:opacity-50"
+              onClick={() => {
+                setNewUser((prev: any) => ({ ...prev, password: generateStrongSystemPassword(10) }));
+                setShowTempPassword(true);
+                setIsCreatingUser(true);
+              }}
+              className="flex items-center gap-2 bg-primary text-white px-4 sm:px-5 py-2.5 sm:py-3 rounded-xl sm:rounded-2xl font-bold text-xs sm:text-sm hover:bg-primary-dark transition-all shadow-md shadow-primary/20 hover:shadow-lg hover:-translate-y-0.5 active:translate-y-0 disabled:opacity-50 cursor-pointer"
             >
               <UserPlus className="w-4 h-4" />
               <span>Add New User</span>
             </button>
+            <button
+              type="button"
+              onClick={() => {
+                setSharedFamilyPassword(generateStrongSystemPassword(10));
+                setSelectedSiblingUids([]);
+                setPrimarySiblingUid('');
+                setSiblingSearchQuery('');
+                setIsMergeSiblingsOpen(true);
+              }}
+              className="flex items-center gap-2 bg-blue-600 text-white px-4 sm:px-5 py-2.5 sm:py-3 rounded-xl sm:rounded-2xl font-bold text-xs sm:text-sm hover:bg-blue-700 transition-all shadow-md shadow-blue-600/20 hover:shadow-lg hover:-translate-y-0.5 active:translate-y-0 cursor-pointer"
+              title="Merge 2 or more sibling student accounts who share the same Parent Name and Parent Email"
+            >
+              <Layers className="w-4 h-4" />
+              <span>Merge Sibling Accounts</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setCredRoleFilter(roleFilter === 'pending' ? 'all' : roleFilter);
+                setCredClassFilter(classFilter);
+                setCredSearchQuery('');
+                setIsCredentialsSheetOpen(true);
+              }}
+              className="flex items-center gap-2 bg-emerald-600 text-white px-4 sm:px-5 py-2.5 sm:py-3 rounded-xl sm:rounded-2xl font-bold text-xs sm:text-sm hover:bg-emerald-700 transition-all shadow-md shadow-emerald-600/20 hover:shadow-lg hover:-translate-y-0.5 active:translate-y-0 cursor-pointer"
+              title="View, Export (CSV/Excel), or Print the Master User Login Credentials List (Permanent User IDs & Passwords)"
+            >
+              <KeyRound className="w-4 h-4" />
+              <span>Credentials List (ID & Passwords)</span>
+            </button>
+            {roleFilter !== 'all' && (
+              <button
+                type="button"
+                onClick={() => {
+                  setRoleFilter('all');
+                  setClassFilter('all');
+                }}
+                className="flex items-center gap-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 px-3.5 py-2.5 sm:py-3 rounded-xl sm:rounded-2xl font-bold text-xs sm:text-sm transition-colors cursor-pointer"
+                title="Return to All Users view"
+              >
+                <span>← All Users</span>
+              </button>
+            )}
             <div className="flex items-center gap-2 bg-white px-3.5 py-2.5 sm:py-3 border border-gray-200/80 shadow-sm rounded-xl sm:rounded-2xl focus-within:ring-2 focus-within:ring-blue-500/20">
               <Filter className="w-4 h-4 text-gray-400 shrink-0" />
               <select 
@@ -1815,7 +1998,7 @@ export default function UserApprovals() {
                           )}
                           {user.role === 'admin' && (
                             <span className="ml-2 text-[10px] font-black text-orange-600 uppercase">
-                              [{user.adminTier === 'primary' ? '1° Admin' : '2° Admin'}]
+                              [{isUserPrimaryAdmin(user) ? '1° Admin' : '2° Admin'}]
                             </span>
                           )}
                         </div>
@@ -1846,17 +2029,21 @@ export default function UserApprovals() {
                           <Eye className="w-3.5 h-3.5" /> View
                         </button>
                         <button 
-                          onClick={() => setEditingUser(user)}
-                          className="p-1.5 bg-gray-100 hover:bg-blue-100 text-gray-600 hover:text-blue-700 rounded-lg transition-all text-xs font-bold flex items-center gap-1 px-2.5"
-                          title="Edit Details"
+                          onClick={() => {
+                            setEditingUser(user);
+                            setAdminNewPassword(user.adminIssuedPassword || generateStrongSystemPassword(10));
+                            setCopiedResetPassword(false);
+                          }}
+                          className="p-1.5 bg-gray-100 hover:bg-blue-100 text-gray-600 hover:text-blue-700 rounded-lg transition-all text-xs font-bold flex items-center gap-1 px-2.5 cursor-pointer"
+                          title="Edit Profile & Login Password"
                         >
                           <Edit3 className="w-3.5 h-3.5" /> Edit
                         </button>
                         {user.role === 'student' && user.status === 'active' && (
                           <button 
-                            onClick={() => {
+                            onClick={async () => {
                               const activeClass = getStudentCurrentClass(user, academicYear);
-                              if (confirm(`Are you sure you want to promote ${user.fullName || 'this student'} to the next class?`)) {
+                              if (await showAppConfirm(`Are you sure you want to promote ${user.fullName || 'this student'} to the next class?`)) {
                                 handlePromoteStudent(user.id, activeClass);
                               }
                             }}
@@ -1981,7 +2168,12 @@ export default function UserApprovals() {
                           )}
                           {user.role === 'admin' && (
                             <p className="text-[10px] font-black uppercase text-orange-600">
-                              {user.adminTier === 'primary' ? '1° Primary Admin' : '2° Secondary Admin'}
+                              {isUserPrimaryAdmin(user) ? '1° Primary Admin' : '2° Secondary Admin'}
+                            </p>
+                          )}
+                          {user.role === 'student' && user.familyId && (
+                            <p className="text-[10px] font-black uppercase text-blue-700 bg-blue-50 border border-blue-200 px-2 py-0.5 rounded-md w-fit">
+                              Merged Sibling Account ({user.familyId})
                             </p>
                           )}
                         </div>
@@ -2017,18 +2209,22 @@ export default function UserApprovals() {
                             </button>
                             
                             <button 
-                              onClick={() => setEditingUser(user)}
-                              className="p-1.5 bg-gray-100 hover:bg-blue-100 text-gray-500 hover:text-blue-700 rounded-lg transition-all"
-                              title="Edit Details"
+                              onClick={() => {
+                                setEditingUser(user);
+                                setAdminNewPassword(user.adminIssuedPassword || generateStrongSystemPassword(10));
+                                setCopiedResetPassword(false);
+                              }}
+                              className="p-1.5 bg-gray-100 hover:bg-blue-100 text-gray-500 hover:text-blue-700 rounded-lg transition-all cursor-pointer"
+                              title="Edit Profile & Login Password"
                             >
                               <Edit3 className="w-4 h-4" />
                             </button>
                             
                             {user.role === 'student' && user.status === 'active' && (
                               <button 
-                                onClick={() => {
+                                onClick={async () => {
                                   const activeClass = getStudentCurrentClass(user, academicYear);
-                                  if (confirm(`Are you sure you want to promote ${user.fullName || 'this student'} to the next class?`)) {
+                                  if (await showAppConfirm(`Are you sure you want to promote ${user.fullName || 'this student'} to the next class?`)) {
                                     handlePromoteStudent(user.id, activeClass);
                                   }
                                 }}
@@ -2076,9 +2272,9 @@ export default function UserApprovals() {
                               </button>
                             ) : user.role === 'admin' ? (
                                <div className="flex gap-1 items-center">
-                                {isPrimaryAdmin && user.id !== auth.currentUser?.uid ? (
+                                {isPrimaryAdmin && user.id !== auth.currentUser?.uid && String(user.email || '').trim().toLowerCase() !== 'rahulsah4534@gmail.com' ? (
                                    <select 
-                                     value={user.adminTier || 'primary'}
+                                     value={isUserPrimaryAdmin(user) ? 'primary' : 'secondary'}
                                      onChange={(e) => setAdminTier(user.id, e.target.value as 'primary' | 'secondary')}
                                      className="px-2 py-1 bg-orange-50 text-orange-700 font-bold text-[10px] uppercase rounded-lg border border-orange-200 outline-none cursor-pointer"
                                    >
@@ -2087,7 +2283,7 @@ export default function UserApprovals() {
                                    </select>
                                 ) : (
                                    <div className="px-3 py-1 bg-orange-50 text-orange-600 font-bold text-[10px] uppercase tracking-wider rounded-lg border border-orange-100">
-                                     {(user.adminTier || 'primary') === 'primary' ? '1° Admin' : '2° Admin'}
+                                     {isUserPrimaryAdmin(user) ? '1° Admin' : '2° Admin'}
                                    </div>
                                 )}
                               </div>
@@ -2158,7 +2354,7 @@ export default function UserApprovals() {
                     )}
                     {viewingUser.role === 'admin' && (
                       <span className="text-[10px] bg-orange-100 text-orange-800 border border-orange-300 px-2.5 py-0.5 rounded-full font-bold uppercase">
-                        {viewingUser.adminTier === 'primary' ? '1° Primary Admin' : '2° Secondary Admin'}
+                        {isUserPrimaryAdmin(viewingUser) ? '1° Primary Admin' : '2° Secondary Admin'}
                       </span>
                     )}
                   </div>
@@ -2179,7 +2375,7 @@ export default function UserApprovals() {
                     {viewingUser.role === 'student' 
                       ? (viewingUser.permanentStudentId || viewingUser.studentId || 'N/A')
                       : viewingUser.role === 'admin'
-                      ? (viewingUser.permanentAdminId || viewingUser.adminId || viewingUser.staffId || 'ADM-000001')
+                      ? (viewingUser.permanentAdminId || viewingUser.adminId || viewingUser.staffId || 'ADM000001')
                       : (viewingUser.permanentTeacherId || viewingUser.teacherId || viewingUser.staffId || 'N/A')}
                   </p>
                   {viewingUser.role === 'student' && (viewingUser.emisNumber || viewingUser.studentEmis) && (
@@ -2364,16 +2560,46 @@ export default function UserApprovals() {
                   </p>
                   <div className="bg-orange-50/50 p-4 rounded-2xl border border-orange-100 space-y-2">
                     <p className="text-xs font-bold text-orange-900">
-                      Tier: <span className="font-black uppercase">{viewingUser.adminTier === 'primary' ? '1° Primary Admin (Full Governance)' : '2° Secondary Admin (Operational)'}</span>
+                      Tier: <span className="font-black uppercase">{isUserPrimaryAdmin(viewingUser) ? '1° Primary Admin (Full Governance)' : '2° Secondary Admin (Operational)'}</span>
                     </p>
                     <p className="text-[11px] text-gray-600 leading-relaxed">
-                      {viewingUser.adminTier === 'primary' 
+                      {isUserPrimaryAdmin(viewingUser)
                         ? 'Authorized for user approvals, governance role assignments, fee management, and system security controls.' 
                         : 'Authorized for routine administrative duties, user reviews, and academic records.'}
                     </p>
                   </div>
                 </div>
               )}
+
+              {/* Login Credentials Summary in View Modal */}
+              <div className="pt-4 border-t border-gray-100">
+                <div className="bg-slate-50 border border-slate-200 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="space-y-1">
+                    <p className="text-[10px] font-black text-slate-500 uppercase tracking-widest flex items-center gap-1.5">
+                      <KeyRound className="w-3.5 h-3.5 text-blue-600" />
+                      Portal Login Credentials (Username & Issued Password)
+                    </p>
+                    <div className="flex flex-wrap items-center gap-4 text-xs">
+                      <div>
+                        <span className="text-slate-500 font-semibold">Login User ID: </span>
+                        <span className="font-mono font-black text-blue-700 bg-blue-50 border border-blue-200 px-2 py-0.5 rounded">
+                          {viewingUser.role === 'student'
+                            ? (viewingUser.permanentStudentId || viewingUser.studentId || 'N/A')
+                            : viewingUser.role === 'admin'
+                            ? (viewingUser.permanentAdminId || viewingUser.adminId || viewingUser.staffId || 'ADM000001')
+                            : (viewingUser.permanentTeacherId || viewingUser.teacherId || viewingUser.staffId || 'N/A')}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="text-slate-500 font-semibold">Issued Password: </span>
+                        <span className="font-mono font-black text-slate-900 bg-white border border-slate-200 px-2 py-0.5 rounded">
+                          {viewingUser.adminIssuedPassword || 'Set / Reset via Edit Profile'}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
 
               {/* Action Buttons Toolbar */}
               <div className="pt-4 border-t border-gray-100 flex flex-wrap gap-2.5 items-center justify-end">
@@ -2409,10 +2635,12 @@ export default function UserApprovals() {
                     const u = viewingUser;
                     setViewingUser(null);
                     setEditingUser(u);
+                    setAdminNewPassword(u.adminIssuedPassword || generateStrongSystemPassword(10));
+                    setCopiedResetPassword(false);
                   }}
                   className="px-4 py-2.5 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 font-black text-xs rounded-xl border border-indigo-200 transition-all flex items-center gap-1.5 cursor-pointer"
                 >
-                  <Edit3 className="w-3.5 h-3.5" /> Edit Profile
+                  <Edit3 className="w-3.5 h-3.5" /> Edit Profile & Password
                 </button>
 
                 {(viewingUser.role !== 'admin' || (isPrimaryAdmin && viewingUser.id !== auth.currentUser?.uid)) && (
@@ -2448,8 +2676,18 @@ export default function UserApprovals() {
         <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-[100] flex items-center justify-center p-4 animate-in fade-in duration-200">
           <div className="bg-white rounded-3xl shadow-2xl w-full max-w-4xl max-h-[90vh] overflow-hidden flex flex-col animate-in zoom-in-95 duration-200">
             <div className="bg-primary text-white p-6 relative shrink-0">
-              <h2 className="text-xl font-black">Edit User Profile</h2>
-              <p className="text-blue-200 text-xs font-medium">Updating identity of {editingUser.email}</p>
+              <h2 className="text-xl font-black">Edit User Profile & Login Credentials</h2>
+              <p className="text-blue-200 text-xs font-medium">
+                Login User ID:{' '}
+                <span className="font-mono font-black text-white">
+                  {editingUser.role === 'student'
+                    ? (editingUser.permanentStudentId || editingUser.studentId || 'N/A')
+                    : editingUser.role === 'admin'
+                    ? (editingUser.permanentAdminId || editingUser.adminId || editingUser.staffId || 'ADM000001')
+                    : (editingUser.permanentTeacherId || editingUser.teacherId || editingUser.staffId || 'N/A')}
+                </span>{' '}
+                • {editingUser.email}
+              </p>
               <button 
                 onClick={() => setEditingUser(null)} 
                 className="absolute top-6 right-6 p-2 bg-white/10 hover:bg-white/20 rounded-full transition-colors"
@@ -2471,6 +2709,119 @@ export default function UserApprovals() {
             )}
             
             <form onSubmit={handleUpdateUser} className="flex-1 min-h-0 p-8 space-y-6 overflow-y-auto">
+              {/* Embedded Login Credentials & System Password Manager inside Edit Profile */}
+              <div className="bg-gradient-to-r from-blue-50/90 via-indigo-50/70 to-slate-50 border border-blue-200 rounded-2xl p-5 space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-blue-200/70 pb-3">
+                  <div>
+                    <h3 className="text-xs font-black text-blue-950 uppercase tracking-wider flex items-center gap-2">
+                      <KeyRound className="w-4 h-4 text-blue-700" />
+                      <span>Login Username (Permanent ID) & System Password</span>
+                    </h3>
+                    <p className="text-[11px] text-slate-600 font-medium mt-0.5">
+                      Users log in with their Permanent User ID and the system password issued below.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className="text-[10px] font-black uppercase text-slate-500">Login ID:</span>
+                    <span className="font-mono font-black text-sm text-blue-800 bg-white border border-blue-300 px-3 py-1 rounded-xl shadow-2xs">
+                      {editingUser.role === 'student'
+                        ? (editingUser.permanentStudentId || editingUser.studentId || 'N/A')
+                        : editingUser.role === 'admin'
+                        ? (editingUser.permanentAdminId || editingUser.adminId || editingUser.staffId || 'ADM000001')
+                        : (editingUser.permanentTeacherId || editingUser.teacherId || editingUser.staffId || 'N/A')}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+                  <div className="md:col-span-6 space-y-1">
+                    <div className="flex items-center justify-between">
+                      <label className="text-[10px] font-black text-slate-600 uppercase tracking-wider">
+                        Set / Reset Login Password
+                      </label>
+                      {editingUser.adminIssuedPassword && (
+                        <span className="text-[10px] font-bold text-emerald-700">
+                          Current Issued: <strong className="font-mono">{editingUser.adminIssuedPassword}</strong>
+                        </span>
+                      )}
+                    </div>
+                    <input
+                      type="text"
+                      value={adminNewPassword}
+                      onChange={(e) => setAdminNewPassword(e.target.value)}
+                      placeholder="Enter or auto-generate strong password"
+                      className="w-full px-4 py-2.5 bg-white border border-blue-300 rounded-xl font-mono font-black text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+                    />
+                  </div>
+                  <div className="md:col-span-6 flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAdminNewPassword(generateStrongSystemPassword(10));
+                        setCopiedResetPassword(false);
+                      }}
+                      className="px-3.5 py-2.5 bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 rounded-xl text-xs font-bold cursor-pointer"
+                    >
+                      Auto-Generate
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const loginId =
+                          editingUser.role === 'student'
+                            ? (editingUser.permanentStudentId || editingUser.studentId || 'N/A')
+                            : editingUser.role === 'admin'
+                            ? (editingUser.permanentAdminId || editingUser.adminId || editingUser.staffId || 'ADM000001')
+                            : (editingUser.permanentTeacherId || editingUser.teacherId || editingUser.staffId || 'N/A');
+                        navigator.clipboard.writeText(`Login ID: ${loginId} | Password: ${adminNewPassword}`);
+                        setCopiedResetPassword(true);
+                        setTimeout(() => setCopiedResetPassword(false), 2000);
+                      }}
+                      className="px-3.5 py-2.5 bg-white hover:bg-blue-50 text-blue-700 border border-blue-200 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                    >
+                      {copiedResetPassword ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                      <span>{copiedResetPassword ? 'Copied ID & Pass' : 'Copy ID & Pass'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isUpdatingPassword || adminNewPassword.trim().length < 8}
+                      onClick={async () => {
+                        setIsUpdatingPassword(true);
+                        try {
+                          const cleanPass = adminNewPassword.trim();
+                          const res = await executeAdminSetUserPassword(
+                            editingUser.id,
+                            cleanPass,
+                            true
+                          );
+                          setEditingUser({ ...editingUser, adminIssuedPassword: cleanPass });
+                          setStatus({
+                            type: 'success',
+                            message:
+                              res.updatedCount > 1
+                                ? `Password updated & saved to Credentials List (synchronized across ${res.updatedCount} linked sibling accounts)!`
+                                : `Password updated & saved to Credentials List for ${editingUser.fullName || 'user'}!`,
+                          });
+                        } catch (err: any) {
+                          setStatus({ type: 'error', message: err.message || 'Failed to update password.' });
+                        } finally {
+                          setIsUpdatingPassword(false);
+                          setTimeout(() => setStatus({ type: null, message: '' }), 5000);
+                        }
+                      }}
+                      className="px-4 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-black shadow-sm disabled:opacity-50 cursor-pointer"
+                    >
+                      {isUpdatingPassword ? 'Saving...' : 'Update Password'}
+                    </button>
+                  </div>
+                </div>
+                {editingUser.familyId && (
+                  <p className="text-[11px] font-bold text-blue-800 bg-blue-100/70 border border-blue-200 px-3 py-1.5 rounded-xl">
+                    ✓ Family Linked Account ({editingUser.familyId}): Clicking &ldquo;Update Password&rdquo; automatically synchronizes this password across all linked siblings.
+                  </p>
+                )}
+              </div>
+
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div className="space-y-1">
                   <label className="text-[10px] font-black text-gray-400 uppercase tracking-widest pl-1">Full Name</label>
@@ -2480,6 +2831,30 @@ export default function UserApprovals() {
                     onChange={e => setEditingUser({...editingUser, fullName: e.target.value.replace(/\d/g, '')})}
                     className="w-full text-primary border border-gray-200 rounded-xl px-4 py-3 focus:ring-2 focus:ring-blue-500 font-bold text-gray-700 bg-white shadow-sm" 
                     placeholder="Enter full name"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[10px] font-black text-gray-400 uppercase tracking-widest pl-1">
+                    {editingUser.role === 'student' ? 'Parent / Guardian Email (Used for Sibling Merge & Notices)' : 'Official Email Address'}
+                  </label>
+                  <input
+                    type="email"
+                    value={editingUser.guardianEmail || editingUser.parentEmail || editingUser.email || ''}
+                    onChange={e => {
+                      const val = e.target.value;
+                      if (editingUser.role === 'student') {
+                        setEditingUser({
+                          ...editingUser,
+                          email: val,
+                          guardianEmail: val,
+                          parentEmail: val,
+                        });
+                      } else {
+                        setEditingUser({ ...editingUser, email: val });
+                      }
+                    }}
+                    className="w-full text-primary border border-gray-200 rounded-xl px-4 py-3 focus:ring-2 focus:ring-blue-500 font-bold text-gray-700 bg-white shadow-sm"
+                    placeholder="parent@gmail.com"
                   />
                 </div>
                 <div className="space-y-1 md:col-span-2">
@@ -3139,22 +3514,62 @@ export default function UserApprovals() {
             )}
             
             <form onSubmit={handleCreateUser} className="flex-1 min-h-0 p-8 space-y-6 overflow-y-auto">
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                <div className="space-y-1">
-                  <label className="text-[10px] font-black text-gray-400 uppercase tracking-widest ml-1">Assigned Email (Required)</label>
-                  <input 
-                    required
-                    type="email" 
-                    value={newUser.email}
-                    onChange={e => setNewUser({...newUser, email: e.target.value})}
-                    placeholder="official@school.com"
-                    className="w-full border-primary text-primary border-gray-100 rounded-2xl px-5 py-4 text-sm font-bold text-gray-800 focus:ring-2 focus:ring-blue-500 transition-all border outline-none"
-                  />
+              {/* Top Login Identity & Credentials Banner */}
+              <div className="bg-gradient-to-r from-blue-50/90 via-indigo-50/70 to-slate-50 border border-blue-200 rounded-2xl p-5 space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-blue-200/70 pb-3">
+                  <div>
+                    <h4 className="text-xs font-black text-blue-950 uppercase tracking-wider flex items-center gap-2">
+                      <KeyRound className="w-4 h-4 text-blue-700" />
+                      <span>1. System Role & Auto-Assigned Login Credentials</span>
+                    </h4>
+                    <p className="text-[11px] text-slate-600 font-medium mt-0.5">
+                      Every user logs in with their Permanent User ID (`STU000001` / `TCH000001` / `ADM000001`) and Initial Password.Both are automatically saved to the Master Credentials List for printing/export.
+                    </p>
+                  </div>
                 </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+                  <div className="space-y-1">
+                    <label className="text-[10px] font-black text-gray-500 uppercase tracking-widest ml-1">System Role *</label>
+                    <select 
+                      value={newUser.role}
+                      onChange={e => setNewUser({...newUser, role: e.target.value as any})}
+                      className="w-full bg-white border border-blue-200 rounded-2xl px-5 py-3.5 text-sm font-bold text-gray-800 focus:ring-2 focus:ring-blue-500 transition-all outline-none disabled:opacity-75"
+                    >
+                      <option value="student">Student</option>
+                      <option value="teacher">Teacher</option>
+                      <option value="admin" disabled={!isPrimaryAdmin}>Administrator</option>
+                    </select>
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="text-[10px] font-black text-blue-900 uppercase tracking-widest ml-1">
+                      Login Username (Permanent User ID — Auto-Generated)
+                    </label>
+                    <div className="w-full bg-white border border-blue-300 rounded-2xl px-4 py-3 flex items-center justify-between">
+                      <div>
+                        <span className="font-mono font-black text-sm text-blue-800 block">
+                          {newUser.role === 'student'
+                            ? 'STU000001 Format (Next Sequential Student ID)'
+                            : newUser.role === 'admin'
+                            ? 'ADM000001 Format (Next Sequential Admin ID)'
+                            : 'TCH000001 Format (Next Sequential Teacher ID)'}
+                        </span>
+                        <span className="text-[10px] font-bold text-slate-500">
+                          Assigned automatically on registration & shown on User Profile / ID Card
+                        </span>
+                      </div>
+                      <BadgeCheck className="w-5 h-5 text-blue-600 shrink-0" />
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                 <div className="space-y-1 relative">
                   <div className="flex items-center justify-between gap-2 mb-1">
-                    <label className="text-[10px] font-black text-gray-400 uppercase tracking-widest ml-1 flex items-center gap-1">
-                      <Lock className="w-3 h-3 text-[#0a3d62]" /> Temporary Password (Required)
+                    <label className="text-[10px] font-black text-gray-500 uppercase tracking-widest ml-1 flex items-center gap-1">
+                      <Lock className="w-3 h-3 text-[#0a3d62]" /> Initial Login Password (Required) *
                     </label>
                     <button
                       type="button"
@@ -3202,117 +3617,81 @@ export default function UserApprovals() {
                       </button>
                     </div>
                   </div>
-                  
-                  {/* Empty state hint */}
-                  {!newUser.password && (
-                    <div className="flex items-center justify-between bg-blue-50/70 border border-blue-100 rounded-xl p-2.5 mt-2 text-[11px] text-blue-800">
-                      <div className="flex items-center gap-2 font-medium">
-                        <KeyRound className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-                        <span>Save time by clicking <strong>Auto-Generate</strong> above.</span>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={handleAutoGeneratePassword}
-                        className="text-xs font-bold text-blue-700 underline hover:text-blue-900 cursor-pointer"
-                      >
-                        Generate Now
-                      </button>
-                    </div>
-                  )}
+                  <p className="text-[10px] font-bold text-emerald-700 ml-1 mt-1">
+                    ✓ This password will be saved in the Credentials List so you can view, print, or export it anytime.
+                  </p>
                   
                   {/* Real-time Dynamic Password Strength Checklist */}
                   {newUser.password && (
-                    <div className="bg-slate-50 border border-slate-100/65 rounded-xl p-3.5 mt-2 space-y-2 text-[11px] font-sans">
+                    <div className="bg-slate-50 border border-slate-100/65 rounded-xl p-3 mt-1.5 space-y-1.5 text-[11px] font-sans">
                       <div className="flex items-center justify-between">
-                        <p className="font-extrabold text-slate-500 text-[9px] uppercase tracking-wider">Required Password Strength Checklist:</p>
+                        <p className="font-extrabold text-slate-500 text-[9px] uppercase tracking-wider">Password Strength:</p>
                         {newUser.password.length >= 8 &&
                           /[A-Z]/.test(newUser.password) &&
                           /[a-z]/.test(newUser.password) &&
                           /[0-9]/.test(newUser.password) &&
                           /[!@#$%^&*(),.?":{}|<>]/.test(newUser.password) && (
                             <span className="inline-flex items-center gap-1 text-[10px] font-black text-emerald-700 bg-emerald-100/80 px-2 py-0.5 rounded-full">
-                              <CheckCircle2 className="w-3 h-3" /> All Criteria Met
+                              <CheckCircle2 className="w-3 h-3" /> Strong (All Criteria Met)
                             </span>
                         )}
-                      </div>
-                      <div className="grid grid-cols-1 gap-1.5">
-                        <div className="flex items-center gap-1.5">
-                          {newUser.password.length >= 8 ? (
-                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                          ) : (
-                            <X className="w-3.5 h-3.5 text-rose-500 shrink-0" />
-                          )}
-                          <span className={newUser.password.length >= 8 ? "text-emerald-700 font-bold" : "text-slate-400 font-medium"}>
-                            At least 8 characters long
-                          </span>
-                        </div>
-                        <div className="flex items-center gap-1.5">
-                          {/[A-Z]/.test(newUser.password) ? (
-                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                          ) : (
-                            <X className="w-3.5 h-3.5 text-rose-500 shrink-0" />
-                          )}
-                          <span className={/[A-Z]/.test(newUser.password) ? "text-emerald-700 font-bold" : "text-slate-400 font-medium"}>
-                            At least one uppercase letter (A-Z)
-                          </span>
-                        </div>
-                        <div className="flex items-center gap-1.5">
-                          {/[a-z]/.test(newUser.password) ? (
-                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                          ) : (
-                            <X className="w-3.5 h-3.5 text-rose-500 shrink-0" />
-                          )}
-                          <span className={/[a-z]/.test(newUser.password) ? "text-emerald-700 font-bold" : "text-slate-400 font-medium"}>
-                            At least one lowercase letter (a-z)
-                          </span>
-                        </div>
-                        <div className="flex items-center gap-1.5">
-                          {/[0-9]/.test(newUser.password) ? (
-                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                          ) : (
-                            <X className="w-3.5 h-3.5 text-rose-500 shrink-0" />
-                          )}
-                          <span className={/[0-9]/.test(newUser.password) ? "text-emerald-700 font-bold" : "text-slate-400 font-medium"}>
-                            At least one digit (0-9)
-                          </span>
-                        </div>
-                        <div className="flex items-center gap-1.5">
-                          {/[!@#$%^&*(),.?":{}|<>]/.test(newUser.password) ? (
-                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                          ) : (
-                            <X className="w-3.5 h-3.5 text-rose-500 shrink-0" />
-                          )}
-                          <span className={/[!@#$%^&*(),.?":{}|<>]/.test(newUser.password) ? "text-emerald-700 font-bold" : "text-slate-400 font-medium"}>
-                            At least one special character (e.g. @, #, $, !, %)
-                          </span>
-                        </div>
                       </div>
                     </div>
                   )}
                 </div>
+
                 <div className="space-y-1">
-                  <label className="text-[10px] font-black text-gray-400 uppercase tracking-widest ml-1">System Role</label>
-                  <select 
-                    value={newUser.role}
-                    onChange={e => setNewUser({...newUser, role: e.target.value as any})}
-                    className="w-full border-primary text-primary border-gray-100 rounded-2xl px-5 py-4 text-sm font-bold text-gray-800 focus:ring-2 focus:ring-blue-500 transition-all border outline-none disabled:opacity-75"
-                  >
-                    <option value="student">Student</option>
-                    <option value="teacher">Teacher</option>
-                    <option value="admin" disabled={!isPrimaryAdmin}>Administrator</option>
-                  </select>
+                  <label className="text-[10px] font-black text-gray-500 uppercase tracking-widest ml-1">
+                    {newUser.role === 'student'
+                      ? 'Parent / Guardian Email Address (Required for Result & Fee Bill Emails) *'
+                      : 'Official / Personal Email Address (Required) *'}
+                  </label>
+                  <input 
+                    required
+                    type="email" 
+                    value={newUser.email}
+                    onChange={e => setNewUser({...newUser, email: e.target.value})}
+                    placeholder={newUser.role === 'student' ? 'parent@gmail.com' : 'staff@gmail.com'}
+                    className="w-full border-primary text-primary border-gray-100 rounded-2xl px-5 py-4 text-sm font-bold text-gray-800 focus:ring-2 focus:ring-blue-500 transition-all border outline-none"
+                  />
+                  <p className="text-[10px] font-bold text-gray-400 ml-1 mt-0.5">
+                    {newUser.role === 'student'
+                      ? 'Siblings of the same parent should use the exact same Parent Email for Sibling Account Merge & Consolidated Bill Emails.'
+                      : 'Used for official notifications, OTP verification, and account recovery.'}
+                  </p>
                 </div>
+
                 <div className="space-y-1">
-                  <label className="text-[10px] font-black text-gray-400 uppercase tracking-widest ml-1">Full Legal Name (Required)</label>
+                  <label className="text-[10px] font-black text-gray-500 uppercase tracking-widest ml-1">Full Legal Name (Required) *</label>
                   <input 
                     required
                     type="text" 
                     value={newUser.fullName}
                     onChange={e => setNewUser({...newUser, fullName: e.target.value.replace(/\d/g, '')})}
-                    placeholder="Enter full name"
+                    placeholder="Enter full legal name"
                     className="w-full border-primary text-primary border-gray-100 rounded-2xl px-5 py-4 text-sm font-bold text-gray-800 focus:ring-2 focus:ring-blue-500 transition-all border outline-none"
                   />
                 </div>
+
+                <div className="space-y-1">
+                  <label className="text-[10px] font-black text-gray-500 uppercase tracking-widest ml-1">
+                    {newUser.role === 'student' ? 'Parent / Guardian Mobile Number (+977) (Required) *' : 'Contact Mobile Number (+977) (Required) *'}
+                  </label>
+                  <div className="flex border-primary text-primary border-gray-100 border rounded-2xl overflow-hidden focus-within:ring-2 focus-within:ring-blue-500 transition-all">
+                    <div className="px-4 py-4 bg-gray-100 text-gray-500 font-bold text-sm border-r border-gray-200">
+                      +977
+                    </div>
+                    <input 
+                      required
+                      type="text" 
+                      value={newUser.phone}
+                      onChange={e => setNewUser({...newUser, phone: e.target.value.replace(/\D/g, '').slice(0, 10)})}
+                      placeholder="98********"
+                      className="w-full bg-transparent px-5 py-4 text-sm font-bold text-gray-800 outline-none"
+                    />
+                  </div>
+                </div>
+
                 <div className="space-y-1 md:col-span-2">
                   <label className="text-[10px] font-black text-gray-400 uppercase tracking-widest ml-1 block mb-1">Date of Birth (B.S. Recommended)</label>
                   <NepaliADDatePicker
@@ -3322,14 +3701,18 @@ export default function UserApprovals() {
                     onChange={(dates) => setNewUser({ ...newUser, dob: dates.dob, dobBs: dates.dobBs })}
                   />
                 </div>
-                {newUser.role === 'student' ? (
-                  <div className="space-y-3">
-                    <div className="p-3.5 bg-blue-50/80 border border-blue-200 rounded-2xl flex items-center justify-between">
-                      <div>
-                        <span className="text-[10px] font-black text-blue-900 uppercase tracking-wider block">Permanent School ID</span>
-                        <p className="text-xs font-mono font-bold text-blue-700">Auto-generated upon registration (STU-XXXXXX format)</p>
-                      </div>
-                      <BadgeCheck className="w-5 h-5 text-blue-600 shrink-0" />
+
+                {newUser.role === 'student' && (
+                  <>
+                    <div className="space-y-1">
+                      <label className="text-[10px] font-black text-gray-400 uppercase tracking-widest ml-1">Assigned Class (Required for Students) *</label>
+                      <input 
+                        type="text" 
+                        value={newUser.class}
+                        onChange={e => setNewUser({...newUser, class: e.target.value})}
+                        placeholder="e.g. 10"
+                        className="w-full border-primary text-primary border-gray-100 rounded-2xl px-5 py-4 text-sm font-bold text-gray-800 focus:ring-2 focus:ring-blue-500 transition-all border outline-none"
+                      />
                     </div>
                     <div className="space-y-1">
                       <label className="text-[10px] font-black text-gray-400 uppercase tracking-widest ml-1">
@@ -3341,36 +3724,6 @@ export default function UserApprovals() {
                         onChange={e => setNewUser({ ...newUser, rollNumber: e.target.value, rollNo: e.target.value })}
                         placeholder="e.g. 1, 2, 24"
                         className="w-full border-primary text-primary border-gray-100 rounded-2xl px-5 py-4 text-sm font-bold text-gray-800 focus:ring-2 focus:ring-blue-500 transition-all border outline-none font-mono"
-                      />
-                      <p className="text-[10px] font-bold text-gray-400 ml-1 mt-0.5">
-                        Class-specific roll number for this student. Permanent Student ID will be automatically generated as STU-XXXXXX.
-                      </p>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="p-3.5 bg-blue-50/80 border border-blue-200 rounded-2xl flex items-center justify-between">
-                    <div>
-                      <span className="text-[10px] font-black text-blue-900 uppercase tracking-wider block">
-                        {newUser.role === 'admin' ? 'Permanent Admin ID' : 'Permanent Teacher ID'}
-                      </span>
-                      <p className="text-xs font-mono font-bold text-blue-700">
-                        {newUser.role === 'admin' ? 'Auto-generated upon registration (ADM-XXXXXX format)' : 'Auto-generated upon registration (TCH-XXXXXX format)'}
-                      </p>
-                    </div>
-                    <BadgeCheck className="w-5 h-5 text-blue-600 shrink-0" />
-                  </div>
-                )}
-                {newUser.role === 'student' && (
-                  <>
-
-                    <div className="space-y-1">
-                      <label className="text-[10px] font-black text-gray-400 uppercase tracking-widest ml-1">Assigned Class (Required for Students)</label>
-                      <input 
-                        type="text" 
-                        value={newUser.class}
-                        onChange={e => setNewUser({...newUser, class: e.target.value})}
-                        placeholder="e.g. 10"
-                        className="w-full border-primary text-primary border-gray-100 rounded-2xl px-5 py-4 text-sm font-bold text-gray-800 focus:ring-2 focus:ring-blue-500 transition-all border outline-none"
                       />
                     </div>
                     <div className="space-y-1">
@@ -3400,7 +3753,7 @@ export default function UserApprovals() {
                       </p>
                     </div>
                     <div className="space-y-1">
-                      <label className="text-[10px] font-black text-gray-400 uppercase tracking-widest ml-1">Father's Name (Required)</label>
+                      <label className="text-[10px] font-black text-gray-400 uppercase tracking-widest ml-1">Father's Name (Required) *</label>
                       <input 
                         required
                         type="text" 
@@ -3411,7 +3764,7 @@ export default function UserApprovals() {
                       />
                     </div>
                     <div className="space-y-1">
-                      <label className="text-[10px] font-black text-gray-400 uppercase tracking-widest ml-1">Mother's Name (Required)</label>
+                      <label className="text-[10px] font-black text-gray-400 uppercase tracking-widest ml-1">Mother's Name (Required) *</label>
                       <input 
                         required
                         type="text" 
@@ -3422,7 +3775,7 @@ export default function UserApprovals() {
                       />
                     </div>
                     <div className="space-y-1">
-                      <label className="text-[10px] font-black text-gray-400 uppercase tracking-widest ml-1">Guardian / Parent's Name (Required)</label>
+                      <label className="text-[10px] font-black text-gray-400 uppercase tracking-widest ml-1">Guardian / Parent's Name (Required) *</label>
                       <input 
                         required
                         type="text" 
@@ -3464,34 +3817,18 @@ export default function UserApprovals() {
                     </div>
                   </>
                 )}
-                <div className="space-y-1">
+                <div className="space-y-1 md:col-span-2">
                   <label className="text-[10px] font-black text-gray-400 uppercase tracking-widest ml-1">
-                    Address {newUser.role === 'student' ? '(Required)' : '(Optional)'}
+                    Permanent Address {newUser.role === 'student' ? '(Required) *' : '(Optional)'}
                   </label>
                   <input 
                     type="text" 
                     required={newUser.role === 'student'}
                     value={newUser.address}
                     onChange={e => setNewUser({...newUser, address: e.target.value})}
-                    placeholder="Enter permanent address"
+                    placeholder="Enter permanent address (e.g. Karjanha-03, Siraha)"
                     className="w-full border-primary text-primary border-gray-100 rounded-2xl px-5 py-4 text-sm font-bold text-gray-800 focus:ring-2 focus:ring-blue-500 transition-all border outline-none"
                   />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-[10px] font-black text-gray-400 uppercase tracking-widest ml-1">Contact Phone (Required)</label>
-                  <div className="flex border-primary text-primary border-gray-100 border rounded-2xl overflow-hidden focus-within:ring-2 focus-within:ring-blue-500 transition-all">
-                    <div className="px-4 py-4 bg-gray-100 text-gray-500 font-bold text-sm border-r border-gray-200">
-                      +977
-                    </div>
-                    <input 
-                      required
-                      type="text" 
-                      value={newUser.phone}
-                      onChange={e => setNewUser({...newUser, phone: e.target.value.replace(/\D/g, '').slice(0, 10)})}
-                      placeholder="98********"
-                      className="w-full bg-transparent px-5 py-4 text-sm font-bold text-gray-800 outline-none"
-                    />
-                  </div>
                 </div>
               </div>
 
@@ -3933,6 +4270,1087 @@ export default function UserApprovals() {
         </div>,
         document.body
       )}
+
+      {/* Admin 1-Click Set / Reset System Password Modal */}
+      {passwordResetTarget && createPortal(
+        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-[120] flex items-center justify-center p-4 animate-in fade-in duration-200">
+          <div className="bg-white rounded-3xl shadow-2xl w-full max-w-md overflow-hidden flex flex-col animate-in zoom-in-95 duration-200">
+            <div className="bg-gradient-to-r from-blue-700 to-indigo-700 p-6 text-white relative">
+              <h3 className="text-lg font-black flex items-center gap-2">
+                <KeyRound className="w-5 h-5 text-amber-300" />
+                Issue / Reset User Password
+              </h3>
+              <p className="text-xs text-blue-100 mt-1">
+                Generate a strong system password for <strong>{passwordResetTarget.fullName || passwordResetTarget.name}</strong>
+              </p>
+              <button
+                type="button"
+                onClick={() => setPasswordResetTarget(null)}
+                className="absolute top-5 right-5 p-1.5 bg-white/10 hover:bg-white/20 rounded-full cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-6 space-y-4">
+              <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 text-xs space-y-1">
+                <div className="flex justify-between">
+                  <span className="text-slate-500 font-semibold">User Name:</span>
+                  <span className="font-bold text-slate-900">{passwordResetTarget.fullName || passwordResetTarget.name}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-500 font-semibold">Permanent Login User ID:</span>
+                  <span className="font-mono font-black text-blue-700">
+                    {passwordResetTarget.role === 'student'
+                      ? (passwordResetTarget.permanentStudentId || passwordResetTarget.studentId || 'N/A')
+                      : passwordResetTarget.role === 'admin'
+                      ? (passwordResetTarget.permanentAdminId || passwordResetTarget.adminId || 'ADM000001')
+                      : (passwordResetTarget.permanentTeacherId || passwordResetTarget.teacherId || 'N/A')}
+                  </span>
+                </div>
+                {passwordResetTarget.familyId && (
+                  <div className="pt-1.5 mt-1.5 border-t border-slate-200 text-blue-700 font-bold">
+                    ✓ Family Linked ({passwordResetTarget.familyId}): Updating this password will automatically synchronize across all linked sibling accounts.
+                  </div>
+                )}
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-black text-slate-600 uppercase tracking-wider mb-1.5">
+                  System-Generated Strong Password
+                </label>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={adminNewPassword}
+                    onChange={(e) => setAdminNewPassword(e.target.value)}
+                    className="flex-1 px-3.5 py-2.5 border border-slate-300 rounded-xl font-mono font-black text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAdminNewPassword(generateStrongSystemPassword(10));
+                      setCopiedResetPassword(false);
+                    }}
+                    className="px-3 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold cursor-pointer"
+                    title="Generate another strong password"
+                  >
+                    Regenerate
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard.writeText(adminNewPassword);
+                      setCopiedResetPassword(true);
+                      setTimeout(() => setCopiedResetPassword(false), 2000);
+                    }}
+                    className="px-3 py-2.5 bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 rounded-xl text-xs font-bold flex items-center gap-1 cursor-pointer"
+                  >
+                    {copiedResetPassword ? <Check className="w-4 h-4 text-emerald-600" /> : <Copy className="w-4 h-4" />}
+                    <span>{copiedResetPassword ? 'Copied' : 'Copy'}</span>
+                  </button>
+                </div>
+                <p className="text-[11px] text-slate-500 mt-1.5">
+                  Contains uppercase, lowercase, numbers, and special characters for high account security.
+                </p>
+              </div>
+
+              <div className="flex gap-3 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setPasswordResetTarget(null)}
+                  className="flex-1 py-3 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={isUpdatingPassword || adminNewPassword.trim().length < 8}
+                  onClick={async () => {
+                    setIsUpdatingPassword(true);
+                    try {
+                      const res = await executeAdminSetUserPassword(
+                        passwordResetTarget.id,
+                        adminNewPassword.trim(),
+                        true
+                      );
+                      setStatus({
+                        type: 'success',
+                        message:
+                          res.updatedCount > 1
+                            ? `Password updated and synchronized across ${res.updatedCount} linked sibling accounts!`
+                            : `Password updated successfully for ${passwordResetTarget.fullName || 'user'}!`,
+                      });
+                      setPasswordResetTarget(null);
+                    } catch (err: any) {
+                      setStatus({ type: 'error', message: err.message || 'Failed to update password.' });
+                    } finally {
+                      setIsUpdatingPassword(false);
+                      setTimeout(() => setStatus({ type: null, message: '' }), 5000);
+                    }
+                  }}
+                  className="flex-1 py-3 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-black shadow-md disabled:opacity-50 cursor-pointer"
+                >
+                  {isUpdatingPassword ? 'Applying...' : 'Save & Apply Password'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>,
+        document.body
+      )}
+
+      {/* Sibling Account Merge Modal */}
+      {isMergeSiblingsOpen && (() => {
+        const getGuardianName = (u?: UserProfile | null) =>
+          String(u?.guardianName || u?.fatherName || '').trim();
+        const getGuardianEmail = (u?: UserProfile | null) =>
+          String(u?.guardianEmail || u?.parentEmail || u?.email || '').trim().toLowerCase();
+
+        const selectedStudentObjs = selectedSiblingUids
+          .map((uid) => usersList.find((u) => u.id === uid))
+          .filter(Boolean) as UserProfile[];
+
+        const firstSelected = selectedStudentObjs[0] || null;
+        const firstGuardianNameNorm = getGuardianName(firstSelected)
+          .toLowerCase()
+          .replace(/\s+/g, ' ');
+        const firstGuardianEmailNorm = getGuardianEmail(firstSelected);
+
+        let mergeValidation: {
+          valid: boolean;
+          errorMessage: string;
+          matchedGuardianName?: string;
+          matchedGuardianEmail?: string;
+          mismatchedStudent?: UserProfile;
+        } = { valid: true, errorMessage: '' };
+
+        if (selectedStudentObjs.length >= 2) {
+          for (const stu of selectedStudentObjs) {
+            const gName = getGuardianName(stu);
+            const gEmail = getGuardianEmail(stu);
+            const stuCode = stu.permanentStudentId || stu.studentId || stu.id;
+
+            if (!gName || gName.toLowerCase() === 'not specified') {
+              mergeValidation = {
+                valid: false,
+                errorMessage: `Cannot merge: Parent / Guardian Name is missing for "${stu.fullName || stu.name}" (${stuCode}). Both Parent Name and Parent Email must match across all siblings.`,
+                mismatchedStudent: stu,
+              };
+              break;
+            }
+            if (!gEmail || !gEmail.includes('@')) {
+              mergeValidation = {
+                valid: false,
+                errorMessage: `Cannot merge: Parent / Guardian Email is missing for "${stu.fullName || stu.name}" (${stuCode}). Both Parent Name and Parent Email must match across all siblings.`,
+                mismatchedStudent: stu,
+              };
+              break;
+            }
+          }
+
+          if (mergeValidation.valid && firstSelected) {
+            for (let i = 1; i < selectedStudentObjs.length; i++) {
+              const stu = selectedStudentObjs[i];
+              const gNameNorm = getGuardianName(stu).toLowerCase().replace(/\s+/g, ' ');
+              const gEmailNorm = getGuardianEmail(stu);
+              const nameMatches = gNameNorm === firstGuardianNameNorm;
+              const emailMatches = gEmailNorm === firstGuardianEmailNorm;
+
+              if (!nameMatches && !emailMatches) {
+                mergeValidation = {
+                  valid: false,
+                  errorMessage: `Parent Name & Parent Email Mismatch: "${firstSelected.fullName || firstSelected.name}" (Guardian: "${getGuardianName(firstSelected)}", Email: "${firstGuardianEmailNorm}") and "${stu.fullName || stu.name}" (Guardian: "${getGuardianName(stu)}", Email: "${gEmailNorm}") do not share the same parent details. Both Parent Name and Parent Email must match to merge sibling accounts.`,
+                  mismatchedStudent: stu,
+                };
+                break;
+              } else if (!nameMatches) {
+                mergeValidation = {
+                  valid: false,
+                  errorMessage: `Parent / Guardian Name Mismatch: "${firstSelected.fullName || firstSelected.name}" has Guardian "${getGuardianName(firstSelected)}", whereas "${stu.fullName || stu.name}" has Guardian "${getGuardianName(stu)}". Both Parent Name and Parent Email must match.`,
+                  mismatchedStudent: stu,
+                };
+                break;
+              } else if (!emailMatches) {
+                mergeValidation = {
+                  valid: false,
+                  errorMessage: `Parent / Guardian Email Mismatch: "${firstSelected.fullName || firstSelected.name}" has Parent Email "${firstGuardianEmailNorm}", whereas "${stu.fullName || stu.name}" has Parent Email "${gEmailNorm}". Different parent emails cannot be merged.`,
+                  mismatchedStudent: stu,
+                };
+                break;
+              }
+            }
+          }
+
+          if (mergeValidation.valid && firstSelected) {
+            mergeValidation.matchedGuardianName = getGuardianName(firstSelected);
+            mergeValidation.matchedGuardianEmail = firstGuardianEmailNorm;
+          }
+        }
+
+        return createPortal(
+          <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-[120] flex items-center justify-center p-4 animate-in fade-in duration-200">
+            <div className="bg-white rounded-3xl shadow-2xl w-full max-w-3xl max-h-[90vh] overflow-hidden flex flex-col animate-in zoom-in-95 duration-200">
+              <div className="bg-gradient-to-r from-blue-800 via-blue-700 to-indigo-700 p-6 text-white relative">
+                <h3 className="text-xl font-black flex items-center gap-2.5">
+                  <Layers className="w-6 h-6 text-sky-300" />
+                  <span>Merge Sibling Accounts</span>
+                </h3>
+                <p className="text-xs text-blue-100 mt-1">
+                  Link 2 or more student accounts of the same parent (verified by matching Parent/Guardian Name and Parent Email) under one shared Family Password. Each student retains their own Permanent Student ID (STU000001).
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setIsMergeSiblingsOpen(false)}
+                  className="absolute top-6 right-6 p-2 bg-white/10 hover:bg-white/20 rounded-full cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <div className="p-6 overflow-y-auto space-y-5 flex-1 custom-scrollbar">
+                {/* Step 1: Select 2+ Existing Student Accounts */}
+                <div>
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-3">
+                    <label className="text-xs font-black text-slate-700 uppercase tracking-wider">
+                      1. Search & Select Sibling Student Accounts ({selectedSiblingUids.length} Selected)
+                    </label>
+                    <div className="relative w-full sm:w-72">
+                      <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="text"
+                        value={siblingSearchQuery}
+                        onChange={(e) => setSiblingSearchQuery(e.target.value)}
+                        placeholder="Search by Name, STU-ID, Parent Name or Email..."
+                        className="w-full pl-9 pr-3 py-2 border border-slate-200 rounded-xl text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="border border-slate-200 rounded-2xl max-h-60 overflow-y-auto divide-y divide-slate-100">
+                    {usersList
+                      .filter((u) => u.role === 'student' && !u.deleted && u.status !== 'DELETED')
+                      .filter((u) => {
+                        if (!siblingSearchQuery.trim()) return true;
+                        const q = siblingSearchQuery.toLowerCase();
+                        const sId = (u.permanentStudentId || u.studentId || '').toLowerCase();
+                        const name = (u.fullName || u.name || '').toLowerCase();
+                        const parent = getGuardianName(u).toLowerCase();
+                        const parentMail = getGuardianEmail(u);
+                        const cls = (u.class || '').toLowerCase();
+                        return (
+                          sId.includes(q) ||
+                          name.includes(q) ||
+                          parent.includes(q) ||
+                          parentMail.includes(q) ||
+                          cls.includes(q)
+                        );
+                      })
+                      .slice(0, 60)
+                      .map((stu) => {
+                        const stuId = stu.permanentStudentId || stu.studentId || 'N/A';
+                        const isChecked = selectedSiblingUids.includes(stu.id);
+                        const stuGName = getGuardianName(stu);
+                        const stuGEmail = getGuardianEmail(stu);
+                        const matchesFirstSelected =
+                          firstSelected &&
+                          stu.id !== firstSelected.id &&
+                          firstGuardianNameNorm.length > 0 &&
+                          firstGuardianEmailNorm.length > 0 &&
+                          stuGName.toLowerCase().replace(/\s+/g, ' ') === firstGuardianNameNorm &&
+                          stuGEmail === firstGuardianEmailNorm;
+
+                        return (
+                          <div
+                            key={stu.id}
+                            onClick={() => {
+                              setSelectedSiblingUids((prev) => {
+                                const next = prev.includes(stu.id)
+                                  ? prev.filter((id) => id !== stu.id)
+                                  : [...prev, stu.id];
+                                if (next.length > 0 && !next.includes(primarySiblingUid)) {
+                                  setPrimarySiblingUid(next[0]);
+                                } else if (next.length === 0) {
+                                  setPrimarySiblingUid('');
+                                }
+                                return next;
+                              });
+                            }}
+                            className={`p-3 flex items-center justify-between gap-3 cursor-pointer transition-colors ${
+                              isChecked ? 'bg-blue-50/70' : 'hover:bg-slate-50'
+                            }`}
+                          >
+                            <div className="flex items-center gap-3 min-w-0">
+                              <input
+                                type="checkbox"
+                                checked={isChecked}
+                                onChange={() => {}}
+                                className="w-4 h-4 text-blue-600 rounded border-slate-300"
+                              />
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <span className="text-xs font-black text-slate-900">
+                                    {stu.fullName || stu.name}
+                                  </span>
+                                  <span className="text-[11px] font-mono font-black text-blue-700 bg-blue-50 border border-blue-200 px-2 py-0.5 rounded">
+                                    {stuId}
+                                  </span>
+                                  <span className="text-[11px] font-bold text-emerald-700">
+                                    Class {stu.class || '-'}{' '}
+                                    {stu.rollNumber || stu.rollNo
+                                      ? `(Roll ${stu.rollNumber || stu.rollNo})`
+                                      : ''}
+                                  </span>
+                                  {matchesFirstSelected && (
+                                    <span className="text-[10px] font-black text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded">
+                                      Matching Parent & Email
+                                    </span>
+                                  )}
+                                  {stu.familyId && (
+                                    <span className="text-[10px] font-black text-amber-700 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded">
+                                      Merged: {stu.familyId}
+                                    </span>
+                                  )}
+                                </div>
+                                <p className="text-[11px] text-slate-600 truncate mt-0.5">
+                                  Guardian:{' '}
+                                  <strong className={stuGName ? 'text-slate-800' : 'text-rose-600'}>
+                                    {stuGName || 'Not specified'}
+                                  </strong>{' '}
+                                  • Parent Email:{' '}
+                                  <strong className={stuGEmail ? 'text-blue-700 font-mono' : 'text-rose-600'}>
+                                    {stuGEmail || 'Not specified'}
+                                  </strong>{' '}
+                                  • Phone: {stu.phone || '-'}
+                                </p>
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setIsMergeSiblingsOpen(false);
+                                  setEditingUser(stu);
+                                }}
+                                className="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-[10px] font-bold cursor-pointer"
+                                title="Edit Guardian Name or Parent Email for this student"
+                              >
+                                Edit Parent Info
+                              </button>
+                              {stu.familyId && (
+                                <button
+                                  type="button"
+                                  onClick={async (e) => {
+                                    e.stopPropagation();
+                                    if (
+                                      !(await showAppConfirm(
+                                        `Unlink ${stu.fullName || stuId} from Family Group ${stu.familyId}?`
+                                      ))
+                                    )
+                                      return;
+                                    try {
+                                      await executeAdminUnmergeSibling(stu.id);
+                                      setStatus({
+                                        type: 'success',
+                                        message: `Unlinked ${stu.fullName || stuId} from sibling family group.`,
+                                      });
+                                    } catch (err: any) {
+                                      setStatus({
+                                        type: 'error',
+                                        message: err.message || 'Failed to unlink sibling.',
+                                      });
+                                    }
+                                  }}
+                                  className="px-2.5 py-1 bg-red-50 hover:bg-red-100 text-red-600 border border-red-200 rounded-lg text-[10px] font-black uppercase cursor-pointer"
+                                >
+                                  Unlink
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                  </div>
+                </div>
+
+                {/* Live Validation Status Banner (Parent Name + Parent Email Primary Key) */}
+                {selectedSiblingUids.length >= 2 && (
+                  <div>
+                    {!mergeValidation.valid ? (
+                      <div className="p-4 bg-rose-50 border border-rose-200 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-rose-800">
+                        <div className="flex items-start gap-2.5">
+                          <AlertTriangle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
+                          <div className="text-xs">
+                            <p className="font-black uppercase tracking-wider text-rose-900">
+                              Parent Name & Parent Email Verification Failed
+                            </p>
+                            <p className="font-semibold mt-0.5 leading-relaxed">
+                              {mergeValidation.errorMessage}
+                            </p>
+                          </div>
+                        </div>
+                        {mergeValidation.mismatchedStudent && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const target = mergeValidation.mismatchedStudent!;
+                              setIsMergeSiblingsOpen(false);
+                              setEditingUser(target);
+                            }}
+                            className="px-3 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-[11px] font-black shrink-0 cursor-pointer"
+                          >
+                            Edit {mergeValidation.mismatchedStudent.fullName || 'Student'} →
+                          </button>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="p-3.5 bg-emerald-50 border border-emerald-200 rounded-2xl flex items-center gap-2.5 text-emerald-900 text-xs">
+                        <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
+                        <div>
+                          <p className="font-black uppercase tracking-wider text-[11px] text-emerald-800">
+                            Parent Identity Verified (Primary Key Matched)
+                          </p>
+                          <p className="font-semibold">
+                            Guardian Name: <strong>{mergeValidation.matchedGuardianName}</strong> •
+                            Parent Email:{' '}
+                            <strong className="font-mono">
+                              {mergeValidation.matchedGuardianEmail}
+                            </strong>
+                          </p>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Step 2: Choose Primary Student Account & Shared Family Password */}
+                {selectedSiblingUids.length >= 2 && (
+                  <div className="bg-blue-50/60 border border-blue-200 rounded-2xl p-4 space-y-4">
+                    <div>
+                      <label className="block text-xs font-black text-blue-950 uppercase tracking-wider mb-1.5">
+                        2. Select Primary Student ID (Default Child on Login)
+                      </label>
+                      <select
+                        value={primarySiblingUid}
+                        onChange={(e) => setPrimarySiblingUid(e.target.value)}
+                        className="w-full px-3.5 py-2.5 bg-white border border-blue-200 rounded-xl text-xs font-bold text-slate-800"
+                      >
+                        {selectedSiblingUids.map((uid) => {
+                          const s = usersList.find((u) => u.id === uid);
+                          const sId = s?.permanentStudentId || s?.studentId || uid;
+                          return (
+                            <option key={uid} value={uid}>
+                              {s?.fullName || s?.name} — {sId} (Class {s?.class || '-'})
+                            </option>
+                          );
+                        })}
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-black text-blue-950 uppercase tracking-wider mb-1.5">
+                        3. Shared System-Generated Strong Family Password
+                      </label>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <input
+                          type="text"
+                          value={sharedFamilyPassword}
+                          onChange={(e) => setSharedFamilyPassword(e.target.value)}
+                          className="flex-1 min-w-[180px] px-3.5 py-2.5 bg-white border border-blue-300 rounded-xl font-mono font-black text-sm text-slate-900"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSharedFamilyPassword(generateStrongSystemPassword(10));
+                            setCopiedFamilyPassword(false);
+                          }}
+                          className="px-3.5 py-2.5 bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 rounded-xl text-xs font-bold cursor-pointer"
+                        >
+                          Generate Strong Password
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const selectedDetails = selectedSiblingUids
+                              .map((uid) => {
+                                const s = usersList.find((u) => u.id === uid);
+                                return `${s?.fullName || 'Student'}: ${s?.permanentStudentId || s?.studentId}`;
+                              })
+                              .join(' | ');
+                            navigator.clipboard.writeText(
+                              `Shikshantar Academy Linked Sibling Login\nStudent IDs: ${selectedDetails}\nShared Family Password: ${sharedFamilyPassword}`
+                            );
+                            setCopiedFamilyPassword(true);
+                            setTimeout(() => setCopiedFamilyPassword(false), 2500);
+                          }}
+                          className="px-3.5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                        >
+                          {copiedFamilyPassword ? (
+                            <Check className="w-4 h-4" />
+                          ) : (
+                            <Copy className="w-4 h-4" />
+                          )}
+                          <span>
+                            {copiedFamilyPassword
+                              ? 'Copied Credentials'
+                              : 'Copy Family Credentials'}
+                          </span>
+                        </button>
+                      </div>
+                      <p className="text-[11px] text-blue-800 font-medium mt-1.5">
+                        This password will be synchronized across all {selectedSiblingUids.length}{' '}
+                        selected sibling accounts so the parent can log in using any child&apos;s
+                        Student ID (`STU000001`) with this single password.
+                      </p>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="p-5 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-3">
+                <button
+                  type="button"
+                  onClick={() => setIsMergeSiblingsOpen(false)}
+                  className="px-5 py-2.5 bg-white border border-slate-200 hover:bg-slate-100 text-slate-700 rounded-xl text-xs font-bold cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={
+                    selectedSiblingUids.length < 2 ||
+                    !mergeValidation.valid ||
+                    isMergingSiblings ||
+                    sharedFamilyPassword.trim().length < 8
+                  }
+                  onClick={async () => {
+                    if (!mergeValidation.valid) {
+                      setStatus({
+                        type: 'error',
+                        message: mergeValidation.errorMessage,
+                      });
+                      return;
+                    }
+                    setIsMergingSiblings(true);
+                    try {
+                      const res = await executeAdminMergeSiblings({
+                        studentUids: selectedSiblingUids,
+                        primaryStudentUid: primarySiblingUid || selectedSiblingUids[0],
+                        sharedPassword: sharedFamilyPassword.trim(),
+                        guardianName: mergeValidation.matchedGuardianName,
+                        guardianEmail: mergeValidation.matchedGuardianEmail,
+                      });
+                      setStatus({
+                        type: 'success',
+                        message: `Merged ${res.siblings.length} sibling accounts under Family ID ${res.familyId} with synchronized password!`,
+                      });
+                      setIsMergeSiblingsOpen(false);
+                    } catch (err: any) {
+                      setStatus({
+                        type: 'error',
+                        message: err.message || 'Failed to merge sibling accounts.',
+                      });
+                    } finally {
+                      setIsMergingSiblings(false);
+                      setTimeout(() => setStatus({ type: null, message: '' }), 5000);
+                    }
+                  }}
+                  className="px-6 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-black shadow-md disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                >
+                  {isMergingSiblings
+                    ? 'Merging Accounts...'
+                    : `Merge ${selectedSiblingUids.length} Sibling Accounts`}
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body
+        );
+      })()}
+
+      {/* Master Login Credentials Directory Sheet Modal (ID & Passwords — Filter, Print, Export CSV) */}
+      {isCredentialsSheetOpen &&
+        createPortal(
+          <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-[1300] flex items-center justify-center p-3 sm:p-6">
+            <div className="bg-white rounded-3xl shadow-2xl border border-slate-200 max-w-6xl w-full max-h-[92vh] overflow-hidden flex flex-col">
+              {/* Header */}
+              <div className="p-5 sm:p-6 bg-gradient-to-r from-indigo-700 via-blue-700 to-indigo-800 text-white flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div>
+                  <h3 className="text-lg sm:text-xl font-black flex items-center gap-2">
+                    <FileText className="w-5 h-5 text-amber-300" />
+                    <span>Master Login Credentials Sheet (Permanent User ID &amp; Passwords)</span>
+                  </h3>
+                  <p className="text-xs text-indigo-100 mt-1">
+                    View, issue, print, or download login credentials (`STU000001`, `TCH000001`, `ADM000001`) and passwords for distribution to students, parents, teachers, and admins.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setIsCredentialsSheetOpen(false)}
+                  className="p-2 rounded-full bg-white/15 hover:bg-white/25 text-white cursor-pointer self-end sm:self-auto"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {(() => {
+                const getUserCanonicalLoginId = (u: UserProfile) => {
+                  const rawId =
+                    u.role === 'student'
+                      ? u.permanentStudentId || u.studentId || u.id
+                      : u.role === 'teacher'
+                      ? u.permanentTeacherId || u.teacherId || u.staffId || u.id
+                      : u.permanentAdminId || u.adminId || u.staffId || u.id;
+                  return normalizePermanentUserId(rawId);
+                };
+
+                const filteredCredentialsUsers = usersList
+                  .filter((u) => {
+                    if (u.status === 'pending') return false;
+                    if (credRoleFilter !== 'all' && u.role !== credRoleFilter) return false;
+                    if (credRoleFilter === 'student' && credClassFilter !== 'all') {
+                      if (String(u.class || '').replace(/^Class\s+/i, '').trim() !== String(credClassFilter).replace(/^Class\s+/i, '').trim()) {
+                        return false;
+                      }
+                    }
+                    if (credSearchQuery.trim()) {
+                      const q = credSearchQuery.trim().toLowerCase();
+                      const uid = getUserCanonicalLoginId(u).toLowerCase();
+                      const name = (u.fullName || '').toLowerCase();
+                      const guardian = (u.guardianName || '').toLowerCase();
+                      const email = (u.guardianEmail || u.parentEmail || u.email || '').toLowerCase();
+                      const phone = (u.phone || '').toLowerCase();
+                      return (
+                        uid.includes(q) ||
+                        name.includes(q) ||
+                        guardian.includes(q) ||
+                        email.includes(q) ||
+                        phone.includes(q)
+                      );
+                    }
+                    return true;
+                  })
+                  .sort((a, b) => {
+                    const idA = getUserCanonicalLoginId(a);
+                    const idB = getUserCanonicalLoginId(b);
+                    return idA.localeCompare(idB);
+                  });
+
+                const missingPasswordUsers = filteredCredentialsUsers.filter(
+                  (u) => !u.adminIssuedPassword
+                );
+
+                const handleExportCredentialsCsv = () => {
+                  const headers = [
+                    'S.N.',
+                    'Full Name',
+                    'Role',
+                    'Class',
+                    'Section',
+                    'Roll No',
+                    'Guardian Name',
+                    'Email Address',
+                    'Mobile Phone',
+                    'Login User ID (Username)',
+                    'Issued System Password',
+                  ];
+                  const rows = filteredCredentialsUsers.map((u, idx) => [
+                    idx + 1,
+                    sanitizeCsvCell(u.fullName || ''),
+                    sanitizeCsvCell((u.role || '').toUpperCase()),
+                    sanitizeCsvCell(u.role === 'student' ? `Class ${u.class || '-'}` : u.designation || '-'),
+                    sanitizeCsvCell(u.role === 'student' ? u.section || 'A' : '-'),
+                    sanitizeCsvCell(u.role === 'student' ? u.rollNumber || '-' : '-'),
+                    sanitizeCsvCell(u.guardianName || '-'),
+                    sanitizeCsvCell(u.guardianEmail || u.parentEmail || u.email || '-'),
+                    sanitizeCsvCell(u.phone || '-'),
+                    sanitizeCsvCell(getUserCanonicalLoginId(u)),
+                    sanitizeCsvCell(u.adminIssuedPassword || 'Not Recorded — Click Issue Password'),
+                  ]);
+                  const csvContent =
+                    'data:text/csv;charset=utf-8,\uFEFF' +
+                    [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
+                  const encodedUri = encodeURI(csvContent);
+                  const link = document.createElement('a');
+                  link.setAttribute('href', encodedUri);
+                  link.setAttribute(
+                    'download',
+                    `Shikshantar_Credentials_${credRoleFilter.toUpperCase()}_${credClassFilter !== 'all' ? 'Class_' + credClassFilter : 'ALL'}.csv`
+                  );
+                  document.body.appendChild(link);
+                  link.click();
+                  document.body.removeChild(link);
+                };
+
+                const handlePrintCredentialsSheet = () => {
+                  const printArea = document.getElementById('printable-credentials-sheet-table');
+                  if (!printArea) return;
+                  const iframe = document.createElement('iframe');
+                  iframe.style.position = 'fixed';
+                  iframe.style.right = '0';
+                  iframe.style.bottom = '0';
+                  iframe.style.width = '0';
+                  iframe.style.height = '0';
+                  iframe.style.border = '0';
+                  document.body.appendChild(iframe);
+                  const docWin = iframe.contentWindow?.document;
+                  if (!docWin) return;
+                  docWin.open();
+                  docWin.write(`
+                    <html>
+                      <head>
+                        <title>Shikshantar Academy - Official Portal Login Credentials Sheet</title>
+                        <style>
+                          body { font-family: Arial, sans-serif; padding: 24px; color: #0f172a; }
+                          h1 { font-size: 20px; margin: 0 0 4px 0; }
+                          p { font-size: 12px; color: #475569; margin: 0 0 16px 0; }
+                          table { width: 100%; border-collapse: collapse; font-size: 11px; }
+                          th, td { border: 1px solid #cbd5e1; padding: 8px 10px; text-align: left; }
+                          th { background: #f1f5f9; font-weight: bold; text-transform: uppercase; font-size: 10px; }
+                          .mono { font-family: monospace; font-weight: bold; font-size: 12px; }
+                        </style>
+                      </head>
+                      <body>
+                        <h1>Shikshantar Academy — Portal Login Credentials Sheet</h1>
+                        <p>Filter: Role = ${escapeHtml(credRoleFilter.toUpperCase())} ${credRoleFilter === 'student' && credClassFilter !== 'all' ? '| Class ' + escapeHtml(credClassFilter) : ''} | Total Users: ${filteredCredentialsUsers.length}</p>
+                        <table>
+                          <thead>
+                            <tr>
+                              <th>S.N.</th>
+                              <th>Full Name</th>
+                              <th>Role / Class &amp; Roll</th>
+                              <th>Guardian &amp; Contact</th>
+                              <th>Login User ID (Username)</th>
+                              <th>Issued Password</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            ${filteredCredentialsUsers
+                              .map(
+                                (u, i) => `
+                              <tr>
+                                <td>${i + 1}</td>
+                                <td><strong>${escapeHtml(u.fullName || '-')}</strong></td>
+                                <td>${
+                                  u.role === 'student'
+                                    ? `STUDENT — Class ${escapeHtml(u.class || '-')} (${escapeHtml(u.section || 'A')}) | Roll: ${escapeHtml(u.rollNumber || '-')}`
+                                    : `${escapeHtml((u.role || '').toUpperCase())} ${u.designation ? '— ' + escapeHtml(u.designation) : ''}`
+                                }</td>
+                                <td>${u.guardianName ? escapeHtml(u.guardianName) + '<br/>' : ''}${escapeHtml(u.guardianEmail || u.parentEmail || u.email || '-')}<br/>${escapeHtml(u.phone || '-')}</td>
+                                <td class="mono">${escapeHtml(getUserCanonicalLoginId(u))}</td>
+                                <td class="mono">${escapeHtml(u.adminIssuedPassword || 'Set via Edit Profile')}</td>
+                              </tr>
+                            `
+                              )
+                              .join('')}
+                          </tbody>
+                        </table>
+                      </body>
+                    </html>
+                  `);
+                  docWin.close();
+                  setTimeout(() => {
+                    iframe.contentWindow?.focus();
+                    iframe.contentWindow?.print();
+                    setTimeout(() => document.body.removeChild(iframe), 1500);
+                  }, 300);
+                };
+
+                return (
+                  <>
+                    {/* Filters & Action Toolbar */}
+                    <div className="p-4 sm:p-5 bg-slate-50 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                      <div className="flex flex-wrap items-center gap-2.5 w-full lg:w-auto">
+                        {/* Role Filter */}
+                        <select
+                          value={credRoleFilter}
+                          onChange={(e) =>
+                            setCredRoleFilter(e.target.value as 'all' | 'student' | 'teacher' | 'admin')
+                          }
+                          className="w-full sm:w-auto px-3.5 py-2 bg-white border border-slate-300 rounded-xl text-xs font-black text-slate-800 outline-none focus:ring-2 focus:ring-indigo-500"
+                        >
+                          <option value="all">All Roles ({usersList.filter((u) => u.status !== 'pending').length})</option>
+                          <option value="student">
+                            Students Only ({usersList.filter((u) => u.role === 'student' && u.status !== 'pending').length})
+                          </option>
+                          <option value="teacher">
+                            Teachers Only ({usersList.filter((u) => u.role === 'teacher' && u.status !== 'pending').length})
+                          </option>
+                          <option value="admin">
+                            Administrators Only ({usersList.filter((u) => u.role === 'admin' && u.status !== 'pending').length})
+                          </option>
+                        </select>
+
+                        {/* Class Filter when Student or All */}
+                        {(credRoleFilter === 'student' || credRoleFilter === 'all') && (
+                          <select
+                            value={credClassFilter}
+                            onChange={(e) => setCredClassFilter(e.target.value)}
+                            className="w-full sm:w-auto px-3.5 py-2 bg-white border border-slate-300 rounded-xl text-xs font-black text-slate-800 outline-none focus:ring-2 focus:ring-indigo-500"
+                          >
+                            <option value="all">All Classes</option>
+                            {availableClasses.map((cls) => (
+                              <option key={cls} value={cls}>
+                                Class {cls}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+
+                        {/* Search */}
+                        <div className="relative">
+                          <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                          <input
+                            type="text"
+                            value={credSearchQuery}
+                            onChange={(e) => setCredSearchQuery(e.target.value)}
+                            placeholder="Search Name, STU000001, Email..."
+                            className="pl-8 pr-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-800 outline-none focus:ring-2 focus:ring-indigo-500 w-56 sm:w-64"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        {missingPasswordUsers.length > 0 && (
+                          <button
+                            type="button"
+                            disabled={isBulkIssuingPasswords}
+                            onClick={async () => {
+                              setIsBulkIssuingPasswords(true);
+                              try {
+                                let issuedCount = 0;
+                                for (const u of missingPasswordUsers) {
+                                  const pwd = generateStrongSystemPassword(10);
+                                  await executeAdminSetUserPassword(u.id, pwd, true);
+                                  issuedCount++;
+                                }
+                                setStatus({
+                                  type: 'success',
+                                  message: `Successfully generated & saved passwords for ${issuedCount} accounts!`,
+                                });
+                              } catch (err: any) {
+                                setStatus({
+                                  type: 'error',
+                                  message: err.message || 'Failed to issue missing passwords.',
+                                });
+                              } finally {
+                                setIsBulkIssuingPasswords(false);
+                                setTimeout(() => setStatus({ type: null, message: '' }), 5000);
+                              }
+                            }}
+                            className="px-3.5 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-xs font-black flex items-center gap-1.5 shadow-sm cursor-pointer disabled:opacity-50"
+                          >
+                            <KeyRound className="w-3.5 h-3.5" />
+                            <span>
+                              {isBulkIssuingPasswords
+                                ? 'Issuing Passwords...'
+                                : `Issue Missing Passwords (${missingPasswordUsers.length})`}
+                            </span>
+                          </button>
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={handleExportCredentialsCsv}
+                          className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-black flex items-center gap-1.5 shadow-sm cursor-pointer"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          <span>Export CSV / Excel</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={handlePrintCredentialsSheet}
+                          className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-black flex items-center gap-1.5 shadow-sm cursor-pointer"
+                        >
+                          <Printer className="w-3.5 h-3.5" />
+                          <span>Print Credentials Sheet</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Table Body */}
+                    <div
+                      id="printable-credentials-sheet-table"
+                      className="flex-1 overflow-y-auto p-4 sm:p-6"
+                    >
+                      <div className="overflow-x-auto border border-slate-200 rounded-2xl">
+                        <table className="w-full text-left border-collapse">
+                          <thead>
+                            <tr className="bg-slate-100 border-b border-slate-200 text-[10px] font-black uppercase tracking-wider text-slate-600">
+                              <th className="py-3 px-3.5">S.N.</th>
+                              <th className="py-3 px-3.5">Full Name</th>
+                              <th className="py-3 px-3.5">Role / Class &amp; Roll</th>
+                              <th className="py-3 px-3.5">Guardian / Email &amp; Phone</th>
+                              <th className="py-3 px-3.5">Login User ID (Username)</th>
+                              <th className="py-3 px-3.5">Issued System Password</th>
+                              <th className="py-3 px-3.5 text-right">Quick Action</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-200 text-xs">
+                            {filteredCredentialsUsers.length === 0 ? (
+                              <tr>
+                                <td colSpan={7} className="py-10 text-center text-slate-400 font-bold">
+                                  No user records match the selected filters.
+                                </td>
+                              </tr>
+                            ) : (
+                              filteredCredentialsUsers.map((u, idx) => {
+                                const loginId = getUserCanonicalLoginId(u);
+                                const contactEmail =
+                                  u.guardianEmail || u.parentEmail || u.email || '—';
+                                return (
+                                  <tr key={u.id} className="hover:bg-slate-50/80 transition-colors">
+                                    <td className="py-3 px-3.5 font-bold text-slate-500">
+                                      {idx + 1}
+                                    </td>
+                                    <td className="py-3 px-3.5 font-black text-slate-900">
+                                      {u.fullName}
+                                      {u.familyId && (
+                                        <span className="ml-1.5 inline-block px-1.5 py-0.5 bg-blue-50 text-blue-700 border border-blue-200 rounded text-[9px] font-black">
+                                          Family Linked
+                                        </span>
+                                      )}
+                                    </td>
+                                    <td className="py-3 px-3.5">
+                                      <span
+                                        className={`inline-block px-2 py-0.5 rounded text-[10px] font-black uppercase ${
+                                          u.role === 'student'
+                                            ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                            : u.role === 'teacher'
+                                            ? 'bg-blue-50 text-blue-700 border border-blue-200'
+                                            : 'bg-amber-50 text-amber-700 border border-amber-200'
+                                        }`}
+                                      >
+                                        {u.role}
+                                      </span>
+                                      {u.role === 'student' && (
+                                        <span className="ml-2 font-bold text-slate-700">
+                                          Class {u.class || '-'} ({u.section || 'A'}) • Roll{' '}
+                                          {u.rollNumber || '-'}
+                                        </span>
+                                      )}
+                                    </td>
+                                    <td className="py-3 px-3.5 text-slate-600">
+                                      {u.role === 'student' && u.guardianName && (
+                                        <div className="font-bold text-slate-800">
+                                          {u.guardianName}
+                                        </div>
+                                      )}
+                                      <div className="text-[11px] truncate max-w-[210px]">
+                                        {contactEmail}
+                                      </div>
+                                      {u.phone && (
+                                        <div className="text-[11px] font-mono text-slate-500">
+                                          {u.phone}
+                                        </div>
+                                      )}
+                                    </td>
+                                    <td className="py-3 px-3.5">
+                                      <span className="px-2.5 py-1 bg-indigo-50 text-indigo-900 border border-indigo-200 rounded-lg font-mono font-black text-xs select-all">
+                                        {loginId}
+                                      </span>
+                                    </td>
+                                    <td className="py-3 px-3.5">
+                                      {u.adminIssuedPassword ? (
+                                        <span className="px-2.5 py-1 bg-emerald-50 text-emerald-900 border border-emerald-200 rounded-lg font-mono font-black text-xs select-all">
+                                          {u.adminIssuedPassword}
+                                        </span>
+                                      ) : (
+                                        <span className="text-[11px] text-amber-700 font-bold italic">
+                                          Not Recorded Yet
+                                        </span>
+                                      )}
+                                    </td>
+                                    <td className="py-3 px-3.5 text-right">
+                                      <div className="flex items-center justify-end gap-1.5">
+                                        {u.adminIssuedPassword ? (
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              navigator.clipboard?.writeText(
+                                                `Shikshantar Academy Login\nName: ${u.fullName}\nLogin User ID: ${loginId}\nPassword: ${u.adminIssuedPassword}`
+                                              );
+                                              setCopiedCredId(u.id);
+                                              setTimeout(() => setCopiedCredId(null), 2000);
+                                            }}
+                                            className="px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                                          >
+                                            {copiedCredId === u.id ? (
+                                              <>
+                                                <Check className="w-3.5 h-3.5 text-emerald-600" />
+                                                <span>Copied</span>
+                                              </>
+                                            ) : (
+                                              <>
+                                                <Copy className="w-3.5 h-3.5" />
+                                                <span>Copy</span>
+                                              </>
+                                            )}
+                                          </button>
+                                        ) : null}
+                                        <button
+                                          type="button"
+                                          onClick={async () => {
+                                            const newPwd = generateStrongSystemPassword(10);
+                                            try {
+                                              await executeAdminSetUserPassword(u.id, newPwd, true);
+                                              setStatus({
+                                                type: 'success',
+                                                message: `Issued password (${newPwd}) for ${u.fullName} (${loginId})`,
+                                              });
+                                            } catch (err: any) {
+                                              setStatus({
+                                                type: 'error',
+                                                message:
+                                                  err.message || 'Failed to issue user password.',
+                                              });
+                                            }
+                                            setTimeout(
+                                              () => setStatus({ type: null, message: '' }),
+                                              4000
+                                            );
+                                          }}
+                                          className="px-2.5 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-lg text-[11px] font-black flex items-center gap-1 cursor-pointer"
+                                        >
+                                          <KeyRound className="w-3 h-3" />
+                                          <span>
+                                            {u.adminIssuedPassword ? 'Regenerate' : 'Issue Password'}
+                                          </span>
+                                        </button>
+                                      </div>
+                                    </td>
+                                  </tr>
+                                );
+                              })
+                            )}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+
+                    {/* Footer */}
+                    <div className="p-4 bg-slate-50 border-t border-slate-200 flex items-center justify-between text-xs text-slate-600">
+                      <span>
+                        Showing <strong>{filteredCredentialsUsers.length}</strong> user accounts
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setIsCredentialsSheetOpen(false)}
+                        className="px-5 py-2 bg-slate-800 hover:bg-slate-900 text-white rounded-xl font-black cursor-pointer"
+                      >
+                        Close Sheet
+                      </button>
+                    </div>
+                  </>
+                );
+              })()}
+            </div>
+          </div>,
+          document.body
+        )}
 
     </div>
   );

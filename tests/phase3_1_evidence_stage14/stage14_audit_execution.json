@@ -1,0 +1,390 @@
+{
+  "stage": "Stage 14 — Production Readiness Audit & Isolated Deployment Rehearsal",
+  "generatedAt": "2026-11-27T21:14:22.170Z",
+  "baselineLockedSrcSha256": "72046e2a4fe253adf5aa69c8f079f6fa5cd11cbe8c955951f7a9421358d0b423",
+  "prodNetworkHits": [],
+  "externalCommsAttempts": [],
+  "counts": {
+    "total": 31,
+    "pass": 25,
+    "warn": 6,
+    "fail": 0
+  },
+  "checks": [
+    {
+      "id": "S14-BASE-01",
+      "phase": "BASELINE",
+      "title": "Verify accepted Stage 13A source-lock SHA-256 baseline",
+      "status": "PASS",
+      "details": "All 10 locked files + src/ aggregate (72046e2a4fe2...) match Stage 13A Final Acceptance byte-for-byte.",
+      "durationMs": 66,
+      "metadata": {
+        "srcTreeSha256": "72046e2a4fe253adf5aa69c8f079f6fa5cd11cbe8c955951f7a9421358d0b423",
+        "lockedFilesChecked": 10
+      }
+    },
+    {
+      "id": "S14-RULES-01",
+      "phase": "FIRESTORE_SECURITY",
+      "title": "Audit L507 match /exams/{examId} allow update (Admin/Assigned/Unassigned)",
+      "status": "PASS",
+      "details": "Assigned CT update allowed; unassigned teacher blocked (\"7 PERMISSION_DENIED: \nUnable to evaluate the expression as the maximum of 1000 expressions to evaluate has been reached.\"); teacher publish escalation blocked (\"7 PERMISSION_DENIED: \nUnable to evaluate the expression as the maximum of 1000 expressions to evaluate has been reached.\"); cel1000Observed=true.",
+      "durationMs": 866,
+      "metadata": {
+        "unassignedBlockedMsg": "7 PERMISSION_DENIED: \nUnable to evaluate the expression as the maximum of 1000 expressions to evaluate has been reached. for 'update' @ L507, Unable to evaluate the expression as the maximum of 1000 expressions to evaluate has been reached. for 'update' @ L850, false for 'update' @ L507, false for 'update' @ L850",
+        "teacherPublishBlockedMsg": "7 PERMISSION_DENIED: \nUnable to evaluate the expression as the maximum of 1000 expressions to evaluate has been reached. for 'update' @ L507, Unable to evaluate the expression as the maximum of 1000 expressions to evaluate has been reached. for 'update' @ L850, false for 'update' @ L507, false for 'update' @ L850",
+        "hitCelCap": true
+      }
+    },
+    {
+      "id": "S14-RULES-02",
+      "phase": "FIRESTORE_SECURITY",
+      "title": "Verify Student direct write/publish tampering on /exams/{examId} is blocked",
+      "status": "PASS",
+      "details": "Student direct /exams update denied fail-closed (7 PERMISSION_DENIED: \nUnable to evaluate the expression as the maximum of 1000 expressions to evaluate has been reached.).",
+      "durationMs": 113
+    },
+    {
+      "id": "S14-RULES-03",
+      "phase": "FIRESTORE_SECURITY",
+      "title": "Audit L607/L620 /resultSummary/{summaryId} NG percentage:null behavior",
+      "status": "PASS",
+      "details": "Confirmed L607 rejects direct client-SDK NG summary (percentage: null) with \"7 PERMISSION_DENIED: \nfalse for 'create' @ L601, false for 'create' @ L850, false for 'update' @ L61\", while Admin SDK (/api/results/publish) persists NG percentage:null & gpa:null cleanly.",
+      "durationMs": 243,
+      "metadata": {
+        "adminDirectNgError": "7 PERMISSION_DENIED: \nfalse for 'create' @ L601, false for 'create' @ L850, false for 'update' @ L611, false for 'update' @ L850"
+      }
+    },
+    {
+      "id": "S14-RULES-04",
+      "phase": "FIRESTORE_SECURITY",
+      "title": "Verify Student/Teacher cannot spoof published resultSummary via client SDK",
+      "status": "PASS",
+      "details": "Client-SDK published summary spoofing denied for both student and class teacher.",
+      "durationMs": 152,
+      "metadata": {
+        "stuErr": "7 PERMISSION_DENIED: \nevaluation error at L601:24 for 'create' @ L601, false for 'create' @ L850, evaluation error at L6",
+        "teacherErr": "7 PERMISSION_DENIED: \nevaluation error at L601:24 for 'create' @ L601, false for 'create' @ L850, evaluation error at L6"
+      }
+    },
+    {
+      "id": "S14-RULES-05",
+      "phase": "FIRESTORE_SECURITY",
+      "title": "Verify cross-student results_secure & role-escalation rules block tampering",
+      "status": "PASS",
+      "details": "Cross-student results_secure read blocked; student role escalation on /users blocked.",
+      "durationMs": 194,
+      "metadata": {
+        "peerReadErr": "\nevaluation error at L636:23 for 'get' @ L636, false for 'get' @ L850, false for 'get' @ L636, false",
+        "roleEscErr": "7 PERMISSION_DENIED: \nevaluation error at L391:24 for 'update' @ L391, false for 'update' @ L850, fa"
+      }
+    },
+    {
+      "id": "S14-RULES-06",
+      "phase": "FIRESTORE_SECURITY",
+      "title": "Static CEL expression complexity inspection on firestore.rules L507 & L607",
+      "status": "WARN",
+      "details": "Static audit confirmed L507 invokes isAdmin() 5x + isAuthorizedTeacherForClass() 1x inside multi-branch OR tree (approaching Firestore 1,000-CEL cap on fallback paths, failing closed); L607 requires numeric percentage on client-SDK writes (Admin SDK /api/results/publish handles NG percentage:null). Separate-branch rule simplification recommended post-release review.",
+      "durationMs": 0,
+      "metadata": {
+        "l507IsAdminCalls": 5,
+        "l507TeacherCalls": 1,
+        "l607RequiresNumericPercentage": true,
+        "hasUnboundedList": false
+      }
+    },
+    {
+      "id": "S14-PDF-01",
+      "phase": "NEPALI_PDF",
+      "title": "Generate Devanagari vowel-sign & numeral matrix PDF + PNG render",
+      "status": "PASS",
+      "details": "Generated 103633 bytes and rendered 1 PNG(s). Visual check required for pre-base i-matra (ि) positioning.",
+      "durationMs": 415,
+      "evidenceRef": "tests/phase3_1_evidence_stage14/screenshots/s14_pdf_vowels_p1.png",
+      "metadata": {
+        "pdfBytes": 103633,
+        "pngs": [
+          "tests/phase3_1_evidence_stage14/screenshots/s14_pdf_vowels_p1.png"
+        ]
+      }
+    },
+    {
+      "id": "S14-PDF-02",
+      "phase": "NEPALI_PDF",
+      "title": "Generate Devanagari conjuncts & consonant-cluster audit PDF + PNG render",
+      "status": "PASS",
+      "details": "Generated 102885 bytes with complex conjuncts + rendered 1 PNG(s).",
+      "durationMs": 319,
+      "evidenceRef": "tests/phase3_1_evidence_stage14/screenshots/s14_pdf_conjuncts_p1.png",
+      "metadata": {
+        "pdfBytes": 102885,
+        "pngs": [
+          "tests/phase3_1_evidence_stage14/screenshots/s14_pdf_conjuncts_p1.png"
+        ]
+      }
+    },
+    {
+      "id": "S14-PDF-03",
+      "phase": "NEPALI_PDF",
+      "title": "Generate mixed Nepali/English NG + long-name boundary PDF + PNG render",
+      "status": "PASS",
+      "details": "Generated 91435 bytes mixed Nepali/English NG + long-name wrapped PDF.",
+      "durationMs": 290,
+      "evidenceRef": "tests/phase3_1_evidence_stage14/screenshots/s14_pdf_mixed_ng_p1.png",
+      "metadata": {
+        "pdfBytes": 91435,
+        "pngs": [
+          "tests/phase3_1_evidence_stage14/screenshots/s14_pdf_mixed_ng_p1.png"
+        ]
+      }
+    },
+    {
+      "id": "S14-PDF-04",
+      "phase": "NEPALI_PDF",
+      "title": "Inspect embedded font tables, ToUnicode CMap, and English-only Type1 efficiency",
+      "status": "PASS",
+      "details": "Devanagari PDF embeds NotoSansDevanagari + Identity-H + ToUnicode CMap; English-only PDF stays compact (22370 bytes) using Type1 without Devanagari TTF bloat.",
+      "durationMs": 15,
+      "metadata": {
+        "nepaliPdfBytes": 103633,
+        "englishPdfBytes": 22370,
+        "hasNotoEmbedded": true,
+        "hasIdentityH": true,
+        "hasToUnicode": true
+      }
+    },
+    {
+      "id": "S14-PDF-05",
+      "phase": "NEPALI_PDF",
+      "title": "Verify PDF readability across available readers (Ghostscript + Chromium download stream)",
+      "status": "PASS",
+      "details": "Ghostscript 150 DPI rasterized all 3 Devanagari PDFs cleanly and Chromium verified downloadable PDF stream (102885 bytes, header=\"%PDF-1.3\"). CLI tools pdftotext/pdfinfo/qpdf unavailable in container.",
+      "durationMs": 456,
+      "metadata": {
+        "chromiumFileDownloadBytes": 102885,
+        "pdfHeader": "%PDF-1.3",
+        "readersTested": [
+          "ghostscript",
+          "chromium-pdf-stream"
+        ],
+        "unavailableCliTools": [
+          "pdftotext",
+          "pdfinfo",
+          "qpdf"
+        ]
+      }
+    },
+    {
+      "id": "S14-PDF-06",
+      "phase": "NEPALI_PDF",
+      "title": "Document known jsPDF GSUB/HarfBuzz shaping behavior for Devanagari scripts",
+      "status": "WARN",
+      "details": "Verified visually in Stage 13A & Stage 14 PNGs: Devanagari codepoints render legibly via embedded NotoSansDevanagari TTF (zero Mojibake), and English/Nepali mixed lines stay aligned, but jsPDF lacks OpenType GSUB/HarfBuzz shaping—pre-base i-matra (ि) renders visually after its base consonant and complex conjuncts use unshaped fallback glyphs rather than full ligatures.",
+      "durationMs": 0
+    },
+    {
+      "id": "S14-CFG-01",
+      "phase": "PROD_CONFIG",
+      "title": "Clean production Vite build check (no emulator host or secret leaks)",
+      "status": "PASS",
+      "details": "Clean production build (5 JS chunks) succeeded with zero emulator hosts (127.0.0.1:8085/9098) and zero private keys.",
+      "durationMs": 29606,
+      "metadata": {
+        "chunkCount": 5
+      }
+    },
+    {
+      "id": "S14-CFG-02",
+      "phase": "PROD_CONFIG",
+      "title": "Firebase project & environment separation audit (prod vs staging)",
+      "status": "WARN",
+      "details": "Production firebase-applet-config.json targets \"project-4b410c97-a152-49e7-940\" (DB \"ai-studio-2507c181-4e37-4730-b71a-25b639c27e22\"); isolated staging rehearsal uses local emulator \"demo-shikshantar-test\". No separate cloud-hosted staging Firebase project config exists yet (root .env=false, .env.example=true).",
+      "durationMs": 1,
+      "metadata": {
+        "prodProjectId": "project-4b410c97-a152-49e7-940",
+        "prodDatabaseId": "ai-studio-2507c181-4e37-4730-b71a-25b639c27e22",
+        "stagingProject": "demo-shikshantar-test",
+        "hasRootEnv": false,
+        "hasEnvExample": true
+      }
+    },
+    {
+      "id": "S14-CFG-03",
+      "phase": "PROD_CONFIG",
+      "title": "Server cryptographic secrets, Turnstile fallback & Admin SDK REST parity audit",
+      "status": "WARN",
+      "details": "Mandatory production env vars must be configured explicitly before deploy: missing CAPTCHA_HMAC_SECRET falls back to per-instance ephemeral bytes (breaks cross-instance challenge tokens on Vercel/Cloud Run), missing DEVICE_SECURITY_SECRET falls back deterministically to public project ID hash, TURNSTILE_SECRET_KEY is only strictly required when VERCEL_ENV==='production', and FIREBASE_SERVICE_ACCOUNT_KEY is required for Admin SDK transactions (execute-promotion, publish, outbox).",
+      "durationMs": 0,
+      "metadata": {
+        "hasEphemeralCaptchaFallback": true,
+        "hasDeterministicDeviceFallback": true,
+        "turnstileGatedOnlyOnVercelProd": true,
+        "envExampleListsSecrets": [
+          {
+            "varName": "FIREBASE_SERVICE_ACCOUNT_KEY",
+            "documentedInEnvExample": true
+          },
+          {
+            "varName": "CAPTCHA_HMAC_SECRET",
+            "documentedInEnvExample": true
+          },
+          {
+            "varName": "TURNSTILE_SECRET_KEY",
+            "documentedInEnvExample": true
+          },
+          {
+            "varName": "SMTP_PASSWORD",
+            "documentedInEnvExample": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "S14-CFG-04",
+      "phase": "PROD_CONFIG",
+      "title": "HTTP headers, CORS allow-list, rate limiting & missing /api/health probe check",
+      "status": "WARN",
+      "details": "vercel.json enforces HSTS, nosniff, SAMEORIGIN, frame-ancestors 'self', and no-store on /api/* (2 header groups); server CORS restricts to shikshantaracademy.edu.np / *.run.app / *.vercel.app / localhost. However: (1) no dedicated JSON GET /api/health endpoint exists in server.ts (falls through to SPA HTML catch-all in static mode), and (2) rateLimitMap is in-memory per instance.",
+      "durationMs": 4,
+      "metadata": {
+        "hasHealthRoute": false,
+        "hasInMemoryRateLimiter": true,
+        "headerRulesCount": 2
+      }
+    },
+    {
+      "id": "S14-CFG-05",
+      "phase": "PROD_CONFIG",
+      "title": "Email, Outbox, and UI env-var hint audit",
+      "status": "PASS",
+      "details": "External email notifications fail closed cleanly when SMTP/Resend unconfigured (teacher init emails opt-in via ENABLE_TEACHER_INIT_EMAIL=true; Vercel sets skipOutboxWorker=true). Note minor UI polish item: DeviceVerificationGate.tsx displays server env-var names (true) in an admin troubleshooting prompt (zero secret values).",
+      "durationMs": 2,
+      "metadata": {
+        "teacherInitEmailOptIn": true,
+        "vercelSkipsOutboxInterval": true,
+        "uiMentionsServerEnvNames": true
+      }
+    },
+    {
+      "id": "S14-CFG-06",
+      "phase": "PROD_CONFIG",
+      "title": "Read-only dependency audit (bun audit)",
+      "status": "WARN",
+      "details": "bun audit reported 2 critical, 14 high, 33 moderate advisories (primarily jspdf@2.5.2, nodemailer@6.10.1, dompurify transitive, @grpc/grpc-js). package.json untouched per Stage 14 freeze; evaluate dependency upgrades in a separate remediation branch.",
+      "durationMs": 195,
+      "evidenceRef": "tests/phase3_1_evidence_stage14/logs/bun_audit_summary.txt",
+      "metadata": {
+        "critical": 2,
+        "high": 14,
+        "moderate": 33
+      }
+    },
+    {
+      "id": "S14-REHEARSE-01",
+      "phase": "STAGING_REHEARSAL",
+      "title": "Step 1: Clean staging Vite builds (v1 & v2) into isolated rehearsal directory",
+      "status": "PASS",
+      "details": "Built clean staging bundle v1 (d060c1f06d92) and v2 (24cbb8c27ce9); active symlink -> v1.",
+      "durationMs": 29556,
+      "metadata": {
+        "v1Hash": "d060c1f06d92a848b4cf430113e714bb931caacdec52832a535a8bb35ba224dd",
+        "v2Hash": "24cbb8c27ce97e2ea0ed4b34e88751b372e199db9510a535b660493d098d1bf4"
+      }
+    },
+    {
+      "id": "S14-REHEARSE-02",
+      "phase": "STAGING_REHEARSAL",
+      "title": "Step 2: Verify staging environment isolation & disabled external comms",
+      "status": "PASS",
+      "details": "Seeded isolated emulator (demo-shikshantar-test) at 127.0.0.1:8085 / 127.0.0.1:9098; SMTP, Resend, Turnstile prod secret, and outbox worker disabled.",
+      "durationMs": 560
+    },
+    {
+      "id": "S14-REHEARSE-03",
+      "phase": "STAGING_REHEARSAL",
+      "title": "Step 3: Server startup & endpoint probes (/api/auth/public-config + /api/health audit)",
+      "status": "PASS",
+      "details": "Staging server up: /api/auth/public-config returned 200 JSON; / returned 200 SPA; /api/health confirmed returning SPA fallback (text/html; charset=UTF-8) due to absent dedicated JSON health route.",
+      "durationMs": 1303,
+      "metadata": {
+        "publicConfigStatus": 200,
+        "healthFallbackContentType": "text/html; charset=UTF-8"
+      }
+    },
+    {
+      "id": "S14-REHEARSE-04",
+      "phase": "STAGING_REHEARSAL",
+      "title": "Step 4: Staging Authentication (Admin, Teacher, Student browser + token auth)",
+      "status": "PASS",
+      "details": "All 3 roles authenticated end-to-end via Turnstile shim + Firebase Auth emulator into /admin, /teacher, and /result.",
+      "durationMs": 15556
+    },
+    {
+      "id": "S14-REHEARSE-05",
+      "phase": "STAGING_REHEARSAL",
+      "title": "Step 5: Admin exam initialization & result preparation lifecycle",
+      "status": "PASS",
+      "details": "Initialized exam FIRST_TERMINAL_8_A_2082 cleanly and rendered Admin Result Preparation view.",
+      "durationMs": 5946,
+      "evidenceRef": "tests/phase3_1_evidence_stage14/screenshots/s14_rehearse_admin_prep.png"
+    },
+    {
+      "id": "S14-REHEARSE-06",
+      "phase": "STAGING_REHEARSAL",
+      "title": "Step 6: Teacher marks entry, submission, and unassigned-teacher isolation",
+      "status": "PASS",
+      "details": "Assigned teacher saved & submitted Science + Nepali marks; unassigned teacher blocked HTTP 403.",
+      "durationMs": 755
+    },
+    {
+      "id": "S14-REHEARSE-07",
+      "phase": "STAGING_REHEARSAL",
+      "title": "Step 7: Admin approval, official publication & student isolation check",
+      "status": "PASS",
+      "details": "Admin approved & published FIRST_TERMINAL_8_A_2082; student cross-peer tampering blocked HTTP 403.",
+      "durationMs": 615
+    },
+    {
+      "id": "S14-REHEARSE-08",
+      "phase": "STAGING_REHEARSAL",
+      "title": "Step 8: Canonical published result retrieval (Pass GPA + NG policy parity)",
+      "status": "PASS",
+      "details": "Published results retrieved cleanly: Pass student grade=A+ GPA=3.80 (86%); NG student overallGrade=NG, gpa=null, percentage=null, frozen templateSnapshot present.",
+      "durationMs": 193
+    },
+    {
+      "id": "S14-REHEARSE-09",
+      "phase": "STAGING_REHEARSAL",
+      "title": "Step 9: Live browser Student Portal PDF download & render verification",
+      "status": "PASS",
+      "details": "Downloaded live browser PDF (2084004 bytes) and rendered 1 PNG(s).",
+      "durationMs": 5048,
+      "evidenceRef": "tests/phase3_1_evidence_stage14/screenshots/s14_rehearse_browser_pdf_p1.png"
+    },
+    {
+      "id": "S14-REHEARSE-10",
+      "phase": "STAGING_REHEARSAL",
+      "title": "Step 10: Academic Promotion + Idempotency + Duplicate Roll conflict verification",
+      "status": "PASS",
+      "details": "Promoted 2082->2083 cleanly; repeated call idempotent; duplicate Roll No. 1 rejected safely (failedCount=1); 2082 enrollment & historical results preserved.",
+      "durationMs": 330
+    },
+    {
+      "id": "S14-REHEARSE-11",
+      "phase": "STAGING_REHEARSAL",
+      "title": "Step 11: Backup export, destructive wipe simulation, restore & parity verification",
+      "status": "PASS",
+      "details": "Full emulator JSON backup (26 collections/subcollections), simulated wipe, and restore achieved 100% SHA-256 parity (5b8e02787168...).",
+      "durationMs": 1625,
+      "evidenceRef": "tests/phase3_1_evidence_stage14/logs/s14_staging_backup_snapshot.json"
+    },
+    {
+      "id": "S14-REHEARSE-12",
+      "phase": "STAGING_REHEARSAL",
+      "title": "Step 12: Application rollback rehearsal (v1 -> v2 -> rollback v1 + restart verification)",
+      "status": "PASS",
+      "details": "Forward deploy v2 verified, rolled back cleanly to v1, server restarted, and post-rollback Auth, Result Retrieval (grade=A+, GPA=3.80), and Promotion idempotency all passed.",
+      "durationMs": 3031
+    }
+  ]
+}

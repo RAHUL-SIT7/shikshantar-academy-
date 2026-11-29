@@ -21,6 +21,7 @@ import {
   AlertCircle,
   FileDown
 } from "lucide-react";
+import { sanitizeCsvCell } from "../../lib/htmlSanitize";
 
 interface Enquiry {
   id: string;
@@ -139,13 +140,13 @@ export function EnquiriesTab() {
       enq.createdAt && !isNaN(new Date(enq.createdAt).getTime()) ? new Date(enq.createdAt).toLocaleString() : "N/A",
       enq.name || "",
       enq.phone || "",
-      enq.message?.replace(/"/g, '""') || "",
+      enq.message || "",
       enq.status || "unread"
     ]);
 
     const csvContent =
       "data:text/csv;charset=utf-8," +
-      [headers.join(","), ...rows.map((row) => row.map((cell) => `"${cell}"`).join(","))].join("\n");
+      [headers.map(sanitizeCsvCell).join(","), ...rows.map((row) => row.map(sanitizeCsvCell).join(","))].join("\n");
 
     const encodedUri = encodeURI(csvContent);
     const link = document.createElement("a");

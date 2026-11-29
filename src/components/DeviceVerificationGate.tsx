@@ -7,7 +7,8 @@ import {
   LogOut,
   AlertCircle,
   CheckCircle2,
-  MailWarning
+  MailWarning,
+  ClipboardPaste
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 
@@ -147,6 +148,29 @@ export default function DeviceVerificationGate() {
     setDigits(next);
     setError(null);
     inputRefs.current[Math.min(5, pasted.length)]?.focus();
+  };
+
+  const handleClipboardPaste = async () => {
+    if (submitting || signingOut) return;
+    setError(null);
+    try {
+      if (!navigator.clipboard?.readText) {
+        setError('Clipboard shortcut is unavailable in this browser. Click the first box and press Ctrl+V / Cmd+V.');
+        inputRefs.current[0]?.focus();
+        return;
+      }
+      const text = await navigator.clipboard.readText();
+      const extracted = (text || '').replace(/\D/g, '').slice(0, 6);
+      if (extracted.length < 6) {
+        setError('No 6-digit code found in your clipboard. Copy the code from your email first.');
+        return;
+      }
+      setDigits(extracted.split(''));
+      inputRefs.current[5]?.focus();
+    } catch {
+      setError('Allow clipboard access or click the first box and press Ctrl+V / Cmd+V.');
+      inputRefs.current[0]?.focus();
+    }
   };
 
   const handleVerify = async (e: React.FormEvent) => {
@@ -401,11 +425,22 @@ export default function DeviceVerificationGate() {
           {/* 6-Digit Verification Form */}
           <form onSubmit={handleVerify} className="mt-5 space-y-5">
             <div>
-              <div className="flex items-baseline justify-between mb-2">
+              <div className="flex items-center justify-between mb-2">
                 <label className="text-xs font-semibold text-slate-700">
                   6-digit verification code
                 </label>
-                <span className="text-[11px] text-slate-400">Valid for 10 min</span>
+                <div className="flex items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={handleClipboardPaste}
+                    disabled={submitting || signingOut}
+                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#0A2540] hover:text-[#06182C] disabled:opacity-50 transition-colors cursor-pointer"
+                  >
+                    <ClipboardPaste className="w-3 h-3" />
+                    Paste code
+                  </button>
+                  <span className="text-[11px] text-slate-400">Valid 10m</span>
+                </div>
               </div>
               <div className="grid grid-cols-6 gap-2 sm:gap-2.5">
                 {digits.map((digit, idx) => (
@@ -501,8 +536,10 @@ export default function DeviceVerificationGate() {
         </div>
       </div>
 
-      <p className="mt-4 text-[11px] text-slate-400 text-center">
-        Protected portal sign-in &middot; Shikshantar Academy, Siraha
+      <p className="mt-4 text-[11px] text-slate-400 text-center leading-relaxed">
+        Protected portal sign-in &middot; Shikshantar Academy, Karjanha Municipality, Bastipur-05, Siraha
+        <br />
+        Support: +977 9709867048 &middot; shikshantaracademy.edu.np
       </p>
     </div>
   );

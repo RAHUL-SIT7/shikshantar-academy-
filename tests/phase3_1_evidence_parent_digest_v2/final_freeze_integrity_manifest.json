@@ -1,0 +1,207 @@
+{
+  "freezeId": "parent_digest_v2_controlled_freeze",
+  "generatedAt": "2026-11-28T12:30:30.000Z",
+  "freezeStatus": "CONDITIONALLY ACCEPTED — FROZEN FOR CODE/STAGING READINESS",
+  "supersedesManifestForFinalHashes": "tests/phase3_1_evidence_parent_digest_v2/sha256_manifest.json",
+  "historicalManifestPreservedUntouched": true,
+  "postManifestDiscrepancyResolution": {
+    "affectedFile": "server.ts",
+    "previousManifestTimestamp": "2026-11-28T11:45:14.507Z",
+    "previousBytes": 481439,
+    "previousSha256": "84e21a2bfe54aac6527b43c255a5e82328e9e12fdcdabfe30cdd68fa827163a1",
+    "finalBytes": 481682,
+    "byteDelta": 243,
+    "finalSha256": "e8850a76e0c3f21908c85fd398e97c2f61c411855637de24b43c55d507b495ad",
+    "verifiedScope": "Strictly limited to lines 11077-11139 Vite dev-server startup fix: added read-only GET /api/health endpoint, expanded Vite server.watch.ignored patterns, and normalized PORT binding via Number(process.env.PORT || 3000).",
+    "impactOnResultManagementOrDigestLogic": "NONE — zero changes to result preparation, validation, publication, outbox, digest consolidation, grading, PDFs, Academic Promotion, auth, or Firestore security rules."
+  },
+  "acceptedV2Files": [
+    {
+      "path": "api/_lib/auth.ts",
+      "bytes": 66656,
+      "sha256": "f2ec280e35d2a0dc7b1dd9508f86de1f00f5e7a3ac1d63fc676c19e812b02d12",
+      "matchesOriginalManifest": true
+    },
+    {
+      "path": "api/_lib/parentDigestEngine.ts",
+      "bytes": 47924,
+      "sha256": "33b2ecef31f4d7ce87f37a4aff8c8b7bde958c132b8aa44056d43418de989193",
+      "matchesOriginalManifest": true
+    },
+    {
+      "path": "server.ts",
+      "bytes": 481682,
+      "sha256": "e8850a76e0c3f21908c85fd398e97c2f61c411855637de24b43c55d507b495ad",
+      "matchesOriginalManifest": false,
+      "note": "Post-manifest +243 byte Vite dev-server startup fix (lines 11077-11139) verified and frozen."
+    },
+    {
+      "path": "src/components/admin/BulkPublicationCenterTab.tsx",
+      "bytes": 32768,
+      "sha256": "9cf91e0fd0275ad8f3e4ee45501baf383d58544c68c6cc3db4b7b807c98ee87b",
+      "matchesOriginalManifest": true
+    },
+    {
+      "path": "src/pages/Admin.tsx",
+      "bytes": 37154,
+      "sha256": "1e77c0ed5584b84fb4947d31734f8811909863697eb8ab506fd7b7f4a5bb7431",
+      "matchesOriginalManifest": true
+    },
+    {
+      "path": "src/pages/Result.tsx",
+      "bytes": 75370,
+      "sha256": "a47ab8995111e01e64fbb7ec44a5099ea8c33b6018823c832e1897202b133ced",
+      "matchesOriginalManifest": true
+    },
+    {
+      "path": "tests/phase3_1_parent_digest_v2.ts",
+      "bytes": 79266,
+      "sha256": "89bb3289c0c1944e24ef4fd322030a2d9ac36ed343c96d58e9fd0f925f548c82",
+      "matchesOriginalManifest": true
+    }
+  ],
+  "untouchedLockedFiles": [
+    {
+      "path": "firestore.rules",
+      "bytes": 35739,
+      "sha256": "f477503ac52142d6d2f947faddf84e338d00e73af8f4fa4afd80a05f044f4579",
+      "matchesOriginalManifest": true
+    },
+    {
+      "path": "package.json",
+      "bytes": 1893,
+      "sha256": "b4eeb460015fe1c2d253627b44167e5496293e3f5ce2ca14491935f98abcdebf",
+      "matchesOriginalManifest": true
+    },
+    {
+      "path": "src/lib/nepalGradingEngine.ts",
+      "bytes": 18783,
+      "sha256": "1918bae6811edd84f5e9a87767b98dfb9d29f0232f7b610ee1d39ae0f527f4a8",
+      "matchesOriginalManifest": true
+    },
+    {
+      "path": "src/lib/reportCardPdfGenerator.ts",
+      "bytes": 38791,
+      "sha256": "d595e4abc637267cc2b463e03c803155599b552691d7e23414f45306a56373ee",
+      "matchesOriginalManifest": true
+    },
+    {
+      "path": "src/lib/notoDevanagariFonts.ts",
+      "bytes": 622955,
+      "sha256": "9a073904c8bd98cb3322fa846ec81f25f699fd844933ab8add4688bbdf216e48",
+      "matchesOriginalManifest": true
+    },
+    {
+      "path": "src/components/admin/UploadTab.tsx",
+      "bytes": 38377,
+      "sha256": "cfa91a2e375e19cbdb49cf29e9456022a4f1c418708d65d07aefa09f0d2104ca",
+      "matchesOriginalManifest": true
+    },
+    {
+      "path": "src/components/admin/ManualEntryTab.tsx",
+      "bytes": 117376,
+      "sha256": "3733b7c7eadfe5ae87f36c98a0d2539c3aacddd27a47fe2ca48a9408314c0cbf",
+      "matchesOriginalManifest": true
+    },
+    {
+      "path": "src/components/admin/ResultPreparationTab.tsx",
+      "bytes": 174324,
+      "sha256": "6950dfb2a73c6e297cdea14da7cd0eb3396b27b5614bd0631139b1404eb669ac",
+      "matchesOriginalManifest": true
+    },
+    {
+      "path": "src/components/admin/AcademicPromotionTab.tsx",
+      "bytes": 44589,
+      "sha256": "65295fdb30394c25022cbe8906d949eef8835ad737a1107bcac214312d003612",
+      "matchesOriginalManifest": true
+    },
+    {
+      "path": "tests/phase3_1_parent_email_remediation.ts",
+      "bytes": 58987,
+      "sha256": "6c909c10f696a674eb2b2fdf285829fece58a0d70d28c6da3e6c85153e6e486e",
+      "matchesOriginalManifest": true
+    },
+    {
+      "path": "tests/phase3_1_stage8_notifications.ts",
+      "bytes": 58530,
+      "sha256": "03f619bbc0aba2f7cbf6ea33adda919c76904f2ccb509164673b9b4beb50aba8",
+      "matchesOriginalManifest": true
+    },
+    {
+      "path": "tests/phase3_1_stage12_result_lock_and_promotion_safety.ts",
+      "bytes": 120730,
+      "sha256": "42bb761f604dbdfc5ef279d64d1804d3586285ceaac775d83837aa2a224482bf",
+      "matchesOriginalManifest": true
+    }
+  ],
+  "preservedHistoricalEvidence": [
+    {
+      "path": "tests/phase3_1_evidence_parent_digest_v2/sha256_manifest.json",
+      "bytes": 2758,
+      "sha256": "1fa9e7b53f97d9a4532d8481b08cc111446ea81ba292eaf756e1dc7e8fba5d61"
+    },
+    {
+      "path": "tests/phase3_1_evidence_parent_digest_v2/implementation_report.md",
+      "bytes": 8013,
+      "sha256": "b9cb3eb1c41fac5b80e19f69eed5d67f67b7f808f2302881dcc0326e2edfed44"
+    },
+    {
+      "path": "tests/phase3_1_evidence_parent_digest_v2/implementation_report.json",
+      "bytes": 2945,
+      "sha256": "cc88c2ff9a02265dbefd0633532ec75a9ce5912dde2c9948b8c1340f6c65b312"
+    },
+    {
+      "path": "tests/phase3_1_evidence_parent_digest_v2/digest_v2_verification_redacted.json",
+      "bytes": 9711,
+      "sha256": "03db27139454ef2a25813730ab4cec529212daa1bbb46d528179d9e1c82ac50d"
+    },
+    {
+      "path": "tests/phase3_1_evidence_parent_digest_v2/regression_v1_remediation.json",
+      "bytes": 9560,
+      "sha256": "4e375648fd00f7e612cd52e7cd50355e8956f8f2a65791081dc3a6a3decd29f5"
+    },
+    {
+      "path": "tests/phase3_1_evidence_parent_digest_v2/regression_stage8/stage8_notifications_report.json",
+      "bytes": 9884,
+      "sha256": "30c18726b73820c21859e1001c874468c660e96936bad10ac1052f6e259ebc58"
+    },
+    {
+      "path": "tests/phase3_1_evidence_parent_digest_v2/regression_stage12/stage12_result_acceptance_report.json",
+      "bytes": 27074,
+      "sha256": "b6a50e67012cd046eba4726eba3da47c8005cde9c0560b77a6cce066fc00c510"
+    },
+    {
+      "path": "tests/phase3_1_evidence_parent_digest_v2/nepali_email_preview.html",
+      "bytes": 6795,
+      "sha256": "f8b909bff291de6769bb5b3cfe89bbf975003a0ba9c641ad594307c8b653652b"
+    },
+    {
+      "path": "tests/phase3_1_evidence_parent_digest_v2/nepali_email_preview.txt",
+      "bytes": 2678,
+      "sha256": "53f131f8d9d4fd8feefd835163e93e86dc1e60a29c342df631ca2058fff0bc68"
+    },
+    {
+      "path": "tests/phase3_1_evidence_parent_digest_v2/english_portal_preview.json",
+      "bytes": 4660,
+      "sha256": "67273f873497ec4cccea3a5370740cfab18bb9978054db244522790084fad50e"
+    }
+  ],
+  "verificationSummary": {
+    "parentDigestV2": { "total": 35, "pass": 34, "warn": 1, "fail": 0, "warnIds": ["DG-35"] },
+    "stage8": { "total": 26, "pass": 26, "fail": 0 },
+    "stage12": { "total": 45, "pass": 45, "fail": 0 },
+    "npmRunBuild": { "status": "PASS", "exitCode": 0, "modulesTransformed": 3579 },
+    "devServerHealthCheck": { "endpoint": "GET /api/health", "response": { "ok": true, "status": "healthy" } },
+    "externalEmailsSent": 0,
+    "productionFirebaseWrites": 0,
+    "gitOperationsPerformed": false,
+    "deploymentPerformed": false
+  },
+  "pendingProductionSignOff": [
+    "Configure production RESEND_API_KEY (or SMTP credentials)",
+    "Verify SPF, DKIM, and DMARC DNS records for shikshantaracademy.edu.np",
+    "Configure production APP_URL",
+    "Configure CRON_SECRET and scheduled invocation of POST /api/internal/process-outbox",
+    "Execute controlled live smoke test to school-owned internal test inboxes"
+  ]
+}

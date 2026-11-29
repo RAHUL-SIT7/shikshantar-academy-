@@ -1,0 +1,136 @@
+{
+  "stage": "STAGE-9-FOUR-EXAM-PDF-VISUAL-INSPECTION",
+  "timestamp": "2026-11-28T13:38:52.152Z",
+  "baseUrl": "http://127.0.0.1:4174",
+  "evidenceDir": "/app/applet/tests/phase3_1_evidence_20261126_2156",
+  "totalChecks": 14,
+  "passedCount": 14,
+  "failedCount": 0,
+  "forbiddenNetworkHits": [],
+  "consoleErrors": [],
+  "generatedPdfs": [
+    "01_first_terminal_passed_historical_rank1.pdf",
+    "02_second_terminal_passed_student1.pdf",
+    "03_second_terminal_ng_student2.pdf",
+    "04_third_terminal_passed_8subjects_long_remark.pdf",
+    "05_final_examination_passed_8subjects_long_remark.pdf",
+    "06_active_template_section_hidden_toggle.pdf"
+  ],
+  "renderedPngs": [
+    "01_first_terminal_passed_historical_rank1_page_1.png",
+    "02_second_terminal_passed_student1_page_1.png",
+    "03_second_terminal_ng_student2_page_1.png",
+    "04_third_terminal_passed_8subjects_long_remark_page_1.png",
+    "05_final_examination_passed_8subjects_long_remark_page_1.png",
+    "06_active_template_section_hidden_toggle_page_1.png"
+  ],
+  "screenshots": [
+    "s9_01_template_designer_edit_canvas.png",
+    "s9_02_template_designer_live_preview.png",
+    "s9_03_student1_first_terminal_ui.png",
+    "s9_04_student1_second_terminal_ui.png",
+    "s9_05_student2_second_terminal_ng_ui.png",
+    "s9_06_student1_third_terminal_ui.png",
+    "s9_07_student1_final_examination_ui.png"
+  ],
+  "checks": [
+    {
+      "id": "S9-01-A4-PAGE-BOUNDARIES-AND-CLIPPING",
+      "requirementNumber": 1,
+      "description": "All 4 exam PDFs (plus NG PDF) render on strictly 1 A4 portrait page (595.28x841.89pt / 1240x1754px at 150 DPI) with double border frame and zero page overflow or clipping",
+      "passed": true,
+      "detail": "01_first_terminal_passed_historical_rank1.pdf:pages=1,png=1240x1754; 02_second_terminal_passed_student1.pdf:pages=1,png=1240x1754; 03_second_terminal_ng_student2.pdf:pages=1,png=1240x1754; 04_third_terminal_passed_8subjects_long_remark.pdf:pages=1,png=1240x1754; 05_final_examination_passed_8subjects_long_remark.pdf:pages=1,png=1240x1754"
+    },
+    {
+      "id": "S9-02-SCHOOL-LOGO-AND-TITLE",
+      "requirementNumber": 2,
+      "description": "All generated PDFs embed the school logo image XObject and display the configured school title and Academic Progress Report badge",
+      "passed": true,
+      "detail": "logoXObjectInAll=true, historicalTitlePresent=true, activeTitlePresent=true"
+    },
+    {
+      "id": "S9-03-REGISTRATION-NUMBER-AND-STUDENT-INFO",
+      "requirementNumber": 3,
+      "description": "All PDFs display complete student identity metadata (Name, Class/Section, Student ID, Roll No, and Registration Number)",
+      "passed": true,
+      "detail": "student1All4ExamsOk=true, student2NgOk=true"
+    },
+    {
+      "id": "S9-04-EXAMINATION-TITLE-AND-ACADEMIC-YEAR",
+      "requirementNumber": 4,
+      "description": "All 4 examination PDFs display the exact Examination Title and Academic Year (First Terminal, Second Terminal, Third Terminal, Final Examination — 2083)",
+      "passed": true,
+      "detail": "first=FIRST TERMINAL EXAMINATION (2083), second=SECOND TERMINAL EXAMINATION (2083), third=THIRD TERMINAL EXAMINATION (2083), final=FINAL EXAMINATION (2083), allMatched=true"
+    },
+    {
+      "id": "S9-05-SUBJECT-MARKS-TABLE",
+      "requirementNumber": 5,
+      "description": "Subject marks table renders all configured subjects (3 subjects in First/Second Terminal; full 8 subjects in Third Terminal and Final Examination) with S.N., Full, Pass (35%), Theory, Practical, Total, and Grade",
+      "passed": true,
+      "detail": "firstSecond3Subj=true, thirdFinal8Subj=true"
+    },
+    {
+      "id": "S9-06-THEORY-AND-PRACTICAL-COLUMNS",
+      "requirementNumber": 6,
+      "description": "Theory and Practical columns display independent 35% pass thresholds (26.25+8.75 for 75/25, 17.5+17.5 for 50/50, 35 & N/A for 100 Theory-only) and component marks",
+      "passed": true,
+      "detail": "thPrColumnsVerified=true"
+    },
+    {
+      "id": "S9-07-TOTAL-PERCENTAGE-GPA-GRADE-STATUS",
+      "requirementNumber": 7,
+      "description": "All passed examination PDFs display Total Marks, Percentage (%), GPA (CDC), Final Grade, and Status (PASSED)",
+      "passed": true,
+      "detail": "passedSummariesOk=true, thirdTotal=\"684/800 (85.50%)\", finalTotal=\"692/800 (86.50%)\""
+    },
+    {
+      "id": "S9-08-NG-DISPLAY-GPA-DASH-NO-OVERALL-PERCENTAGE",
+      "requirementNumber": 8,
+      "description": "NG student PDF displays GPA as \"-\" and Percentage as \"-\" (no overall percentage), overall grade NG, status NG / FAIL, and lists Failed Subjects",
+      "passed": true,
+      "detail": "ngDisplayOk=true, noOverallPercentage=true, failedNoticePresent=true"
+    },
+    {
+      "id": "S9-09-LONG-REMARKS-DO-NOT-OVERFLOW",
+      "requirementNumber": 9,
+      "description": "Long 175+ character personalized remarks wrap cleanly onto multiple lines inside the Assessment & Remarks card without horizontal or vertical overflow",
+      "passed": true,
+      "detail": "longRemarksWrappedOk=true"
+    },
+    {
+      "id": "S9-10-CDC-POLICY-FOOTER-INSIDE-PAGE-BOUNDARIES",
+      "requirementNumber": 10,
+      "description": "CDC policy footer and signature blocks (DATE OF ISSUE, CLASS TEACHER, PRINCIPAL) render above the 13.5mm bottom frame boundary on page 1 across all 5 PDFs",
+      "passed": true,
+      "detail": "allHavePolicyAndSignaturesInBounds=true"
+    },
+    {
+      "id": "S9-11-GRADING-SCALE-PRESENT",
+      "requirementNumber": 11,
+      "description": "Official 8-tier Nepal CDC / NEB Letter Grading Scale table (90-100 A+ 4.0 down to Below 35% NG) is present in all 5 report card PDFs",
+      "passed": true,
+      "detail": "allHaveCdcGradingScale=true"
+    },
+    {
+      "id": "S9-12-MOTTO-AND-TEMPLATE-PARITY",
+      "requirementNumber": 12,
+      "description": "School motto and typography/layout match across Template Designer Edit Canvas, Live Preview Mode, Result page DOM preview, and generated PDF output",
+      "passed": true,
+      "detail": "editCanvasMotto=true, livePreviewMotto=true, activePdfsHaveMotto=true, historicalHasOwnMotto=true"
+    },
+    {
+      "id": "S9-13-HISTORICAL-SNAPSHOT-AND-AUTHORIZED-RANK-ONLY",
+      "requirementNumber": 13,
+      "description": "Historical First Terminal PDF uses its immutable published templateSnapshot and renders HISTORICAL RANK #1, while Second, Third, and Final Examination PDFs omit rank when rankAuthorized is false",
+      "passed": true,
+      "detail": "firstTermHasRankAndSnapshot=true, nonRankExamsOmitRank=true"
+    },
+    {
+      "id": "S9-14-PDF-MATCHES-CONFIGURED-TEMPLATE",
+      "requirementNumber": 14,
+      "description": "PDF output dynamically reflects the configured template (hiding Assessment & Remarks via Template Designer omits the lower section in the active PDF; restoring visibility restores it)",
+      "passed": true,
+      "detail": "hiddenInDesigner=true, activateStatus=200, hiddenPdfOmitsLowerSection=true, restoredPdfIncludesLowerSection=true"
+    }
+  ]
+}

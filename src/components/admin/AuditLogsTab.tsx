@@ -23,6 +23,7 @@ import {
 import { collection, onSnapshot, query, orderBy, limit } from 'firebase/firestore';
 import { db } from '../../firebase';
 import { AuditLogEntry } from '../../lib/auditLogger';
+import { sanitizeCsvCell } from '../../lib/htmlSanitize';
 import { formatBSDate, formatBSDateTime } from '../../lib/nepaliDate';
 
 export function AuditLogsTab() {
@@ -308,22 +309,22 @@ export function AuditLogsTab() {
     ];
 
     const rows = filteredLogs.map((l) => [
-      `"${l.timestampStr || ''}"`,
-      `"${l.date || ''}"`,
-      `"${l.dateBS || ''}"`,
-      `"${l.adminName || ''}"`,
-      `"${l.adminEmail || ''}"`,
-      `"${(l.adminTier || 'primary') === 'primary' ? '1° Admin' : '2° Admin'}"`,
-      `"${l.category || 'system'}"`,
-      `"${l.actionType || ''}"`,
-      `"${l.studentName || ''} (${l.studentId || ''})"`,
-      `"${l.receipt || l.transactionId || ''}"`,
-      `"${(l.previousValue || '').replace(/"/g, '""')}"`,
-      `"${(l.newValue || '').replace(/"/g, '""')}"`,
-      `"${(l.reason || '').replace(/"/g, '""')}"`
+      sanitizeCsvCell(l.timestampStr || ''),
+      sanitizeCsvCell(l.date || ''),
+      sanitizeCsvCell(l.dateBS || ''),
+      sanitizeCsvCell(l.adminName || ''),
+      sanitizeCsvCell(l.adminEmail || ''),
+      sanitizeCsvCell((l.adminTier || 'primary') === 'primary' ? '1° Admin' : '2° Admin'),
+      sanitizeCsvCell(l.category || 'system'),
+      sanitizeCsvCell(l.actionType || ''),
+      sanitizeCsvCell(`${l.studentName || ''} (${l.studentId || ''})`),
+      sanitizeCsvCell(l.receipt || l.transactionId || ''),
+      sanitizeCsvCell(l.previousValue || ''),
+      sanitizeCsvCell(l.newValue || ''),
+      sanitizeCsvCell(l.reason || '')
     ]);
 
-    const csvContent = 'data:text/csv;charset=utf-8,' + [headers.join(','), ...rows.map((e) => e.join(','))].join('\n');
+    const csvContent = 'data:text/csv;charset=utf-8,' + [headers.map(sanitizeCsvCell).join(','), ...rows.map((e) => e.join(','))].join('\n');
     const encodedUri = encodeURI(csvContent);
     const link = document.createElement('a');
     link.setAttribute('href', encodedUri);

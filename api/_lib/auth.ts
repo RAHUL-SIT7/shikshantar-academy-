@@ -3,6 +3,7 @@ import admin from 'firebase-admin';
 import { getFirestore } from 'firebase-admin/firestore';
 import fs from 'fs';
 import path from 'path';
+import nodemailer from 'nodemailer';
 import {
   hybridGetDoc,
   shouldSkipAdminFirestore,
@@ -24,6 +25,12 @@ const INACTIVE_STATUSES = new Set([
 ]);
 
 function loadFirebaseConfig() {
+  if (process.env.USE_FIREBASE_EMULATOR === 'true' && process.env.GCLOUD_PROJECT) {
+    return {
+      projectId: String(process.env.GCLOUD_PROJECT).trim(),
+      firestoreDatabaseId: '(default)'
+    };
+  }
   try {
     const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
     if (fs.existsSync(configPath)) {
@@ -123,26 +130,38 @@ export function getVercelAdminDb() {
   return getFirestore(databaseId);
 }
 
+export function isAllowedOriginUrl(rawOrigin: string): boolean {
+  try {
+    const parsed = new URL(rawOrigin);
+    const host = parsed.hostname.toLowerCase();
+    const isHttps = parsed.protocol === 'https:';
+    const isLocalHttp = parsed.protocol === 'http:' && (host === 'localhost' || host === '127.0.0.1');
+    if (!isHttps && !isLocalHttp) return false;
+    return (
+      host === 'shikshantaracademy.edu.np' ||
+      host === 'www.shikshantaracademy.edu.np' ||
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host.endsWith('.run.app') ||
+      host.endsWith('.vercel.app')
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function applyCorsAndSecurityHeaders(req: any, res: any, allowedMethods = 'POST, OPTIONS') {
   const origin = req.headers?.origin;
-  if (origin && typeof origin === 'string') {
-    const isAllowed =
-      origin.startsWith('http://localhost:') ||
-      origin.startsWith('https://localhost:') ||
-      origin.startsWith('http://127.0.0.1:') ||
-      origin.endsWith('.run.app') ||
-      origin.endsWith('.vercel.app') ||
-      origin.includes('shikshantaracademy.edu.np');
-    if (isAllowed) {
-      res.setHeader('Access-Control-Allow-Origin', origin);
-      res.setHeader('Vary', 'Origin');
-    }
+  if (origin && typeof origin === 'string' && isAllowedOriginUrl(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
   }
   res.setHeader('Access-Control-Allow-Methods', allowedMethods);
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Operation-ID');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Operation-ID, X-Shikshantar-Session-Id, X-Shikshantar-Device-Token');
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
 }
 
 export function isUserProfileInactive(data: any): boolean {
@@ -446,9 +465,18 @@ export async function verifyTurnstileToken(
 
   const cleanToken = turnstileToken.trim();
   const rawSecret = String(process.env.TURNSTILE_SECRET_KEY || '').trim().replace(/^["']|["']$/g, '').trim();
+  const isVercelProduction = process.env.VERCEL_ENV === 'production';
+  if (isVercelProduction && !rawSecret) {
+    return {
+      valid: false,
+      statusCode: 500,
+      error: 'Cloudflare Turnstile server protection is not configured for production. Please contact the administrator.'
+    };
+  }
   const secretKey = rawSecret || CLOUDFLARE_TEST_SECRET;
+  const isUsingRealSecret = Boolean(rawSecret && rawSecret !== CLOUDFLARE_TEST_SECRET);
   const isCloudflareStaticDummyTestToken =
-    secretKey === CLOUDFLARE_TEST_SECRET && cleanToken === 'XXXX.DUMMY.TOKEN.XXXX';
+    !isUsingRealSecret && cleanToken === 'XXXX.DUMMY.TOKEN.XXXX';
   const tokenHash = crypto.createHash('sha256').update(cleanToken).digest('hex');
   const usedRef = db.collection('used_turnstile_tokens').doc(`ts_${tokenHash}`);
   let useMemoryReplayStore = shouldSkipAdminFirestore();
@@ -512,15 +540,19 @@ export async function verifyTurnstileToken(
         formParams.append('remoteip', cleanIp);
       }
 
+      const tsController = new AbortController();
+      const tsTimeout = setTimeout(() => tsController.abort(), 6000);
       const verifyRes = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: formParams.toString()
+        body: formParams.toString(),
+        signal: tsController.signal
       });
+      clearTimeout(tsTimeout);
       const verifyData: any = await verifyRes.json();
       siteverifySuccess = verifyData?.success === true;
       siteverifyAction = String(verifyData?.action || '');
-      siteverifyHostname = String(verifyData?.hostname || '');
+      siteverifyHostname = String(verifyData?.hostname || '').trim().toLowerCase();
 
       if (!siteverifySuccess) {
         const codes: string[] = Array.isArray(verifyData?.['error-codes'])
@@ -547,6 +579,23 @@ export async function verifyTurnstileToken(
             ? `Cloudflare Turnstile verification rejected (${codes.join(', ')}). Please complete the challenge again.`
             : 'Cloudflare Turnstile verification rejected. Please complete the challenge again.'
         };
+      }
+
+      if (isUsingRealSecret && siteverifyHostname) {
+        const isAuthorizedTurnstileHost =
+          siteverifyHostname === 'shikshantaracademy.edu.np' ||
+          siteverifyHostname === 'www.shikshantaracademy.edu.np' ||
+          siteverifyHostname.endsWith('.vercel.app') ||
+          siteverifyHostname.endsWith('.run.app') ||
+          siteverifyHostname === 'localhost' ||
+          siteverifyHostname === '127.0.0.1';
+        if (!isAuthorizedTurnstileHost) {
+          return {
+            valid: false,
+            statusCode: 403,
+            error: 'Cloudflare Turnstile verification hostname mismatch.'
+          };
+        }
       }
 
       if (expectedAction && siteverifyAction && siteverifyAction !== expectedAction) {
@@ -705,8 +754,12 @@ const PLACEHOLDER_SMTP_PASSWORDS = new Set([
   'changeme'
 ]);
 
+export const OFFICIAL_RESULTS_SENDER_EMAIL = 'results@shikshantaracademy.edu.np';
+export const OFFICIAL_RESULTS_EMAIL_SUBJECT = 'Examination Result Published';
+
 export function getSmtpTransportConfig(): {
   configured: boolean;
+  provider: 'resend' | 'smtp' | 'none';
   user: string;
   host: string;
   port: number;
@@ -746,7 +799,8 @@ export function getSmtpTransportConfig(): {
   const defaultOfficialSecurityFrom = resendApiKey
     ? 'securityalerts@shikshantaracademy.edu.np'
     : (rawUser || 'securityalerts@shikshantaracademy.edu.np');
-  const fromResults = pickFrom(process.env.SMTP_FROM_RESULTS, process.env.SMTP_FROM, rawUser || 'results@shikshantaracademy.edu.np');
+  // Official results sender must stay results@shikshantaracademy.edu.np unless explicitly configured via SMTP_FROM_RESULTS
+  const fromResults = pickFrom(process.env.SMTP_FROM_RESULTS, undefined, OFFICIAL_RESULTS_SENDER_EMAIL);
   const fromSecurity = resendApiKey
     ? pickFrom(process.env.SMTP_FROM_SECURITY, undefined, 'securityalerts@shikshantaracademy.edu.np')
     : pickFrom(process.env.SMTP_FROM_SECURITY, process.env.SMTP_FROM, defaultOfficialSecurityFrom);
@@ -765,9 +819,14 @@ export function getSmtpTransportConfig(): {
     !PLACEHOLDER_SMTP_PASSWORDS.has(rawPass.toLowerCase())
   );
 
+  const provider: 'resend' | 'smtp' | 'none' = resendApiKey
+    ? 'resend'
+    : (hasValidSmtp ? 'smtp' : 'none');
+
   if (!hasValidSmtp) {
     return {
       configured: Boolean(resendApiKey),
+      provider,
       user: rawUser,
       host: rawHost,
       port: 587,
@@ -792,6 +851,7 @@ export function getSmtpTransportConfig(): {
           : String(process.env.SMTP_SECURE || '').toLowerCase() === 'true';
     return {
       configured: true,
+      provider,
       user: rawUser,
       host: rawHost,
       port,
@@ -815,6 +875,7 @@ export function getSmtpTransportConfig(): {
 
   return {
     configured: true,
+    provider,
     user: rawUser,
     host: 'smtp.gmail.com',
     port: 465,
@@ -849,55 +910,804 @@ export function isSmtpAuthError(err: any): boolean {
 }
 
 const EMAIL_FORMAT_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+// Synthetic/placeholder domains excluded from outbound delivery.
+// Note: shikshantar.edu.np is the legacy synthetic student username alias domain (no real mailboxes),
+// whereas shikshantaracademy.edu.np is the approved official academy domain and is explicitly ALLOWED.
 const PLACEHOLDER_EMAIL_DOMAINS = new Set([
   'example.com',
   'example.org',
   'example.net',
   'shikshantar.local',
+  'shikshantar.edu.np',
   'test.local',
   'localhost',
   'invalid'
 ]);
 
-function isDeliverableEmailAddress(raw: any): string {
-  const clean = String(raw || '').trim();
-  if (!clean || !EMAIL_FORMAT_REGEX.test(clean)) return '';
-  const domain = clean.split('@')[1]?.toLowerCase() || '';
-  if (!domain || PLACEHOLDER_EMAIL_DOMAINS.has(domain)) return '';
-  return clean;
-}
+export type RecipientEmailDiagnosticStatus =
+  | 'VALID'
+  | 'MISSING'
+  | 'INVALID_FORMAT'
+  | 'PLACEHOLDER_DOMAIN';
 
 export function resolveResultNotificationRecipientEmail(
   data: Record<string, any> | null | undefined
-): { email: string; source: 'guardian' | 'student' | '' } {
+): {
+  email: string;
+  source: 'guardian' | '';
+  diagnosticStatus: RecipientEmailDiagnosticStatus;
+  diagnosticReason: string | null;
+} {
   if (!data || typeof data !== 'object') {
-    return { email: '', source: '' };
+    return {
+      email: '',
+      source: '',
+      diagnosticStatus: 'MISSING',
+      diagnosticReason: 'No guardian profile data available'
+    };
   }
 
+  // Strictly use authoritative guardian email ONLY.
+  // Never fall back to student login email or synthetic student address.
   const guardianCandidates = [
     data.guardianEmail,
     data.parentEmail,
     data.fatherEmail,
     data.motherEmail
   ];
+
+  let sawInvalidFormat = false;
+  let sawPlaceholderDomain = false;
+
   for (const candidate of guardianCandidates) {
-    const valid = isDeliverableEmailAddress(candidate);
-    if (valid) {
-      return { email: valid, source: 'guardian' };
+    const clean = String(candidate || '').trim().toLowerCase();
+    if (!clean) continue;
+
+    if (!EMAIL_FORMAT_REGEX.test(clean)) {
+      sawInvalidFormat = true;
+      continue;
     }
+
+    const domain = clean.split('@')[1] || '';
+    if (!domain || PLACEHOLDER_EMAIL_DOMAINS.has(domain)) {
+      sawPlaceholderDomain = true;
+      continue;
+    }
+
+    return {
+      email: clean,
+      source: 'guardian',
+      diagnosticStatus: 'VALID',
+      diagnosticReason: null
+    };
   }
 
-  const studentCandidates = [
-    data.registeredEmail,
-    data.email,
-    data.studentEmail
-  ];
-  for (const candidate of studentCandidates) {
-    const valid = isDeliverableEmailAddress(candidate);
-    if (valid) {
-      return { email: valid, source: 'student' };
-    }
+  if (sawPlaceholderDomain) {
+    return {
+      email: '',
+      source: '',
+      diagnosticStatus: 'PLACEHOLDER_DOMAIN',
+      diagnosticReason: 'Guardian email uses a placeholder or synthetic non-deliverable domain'
+    };
   }
 
-  return { email: '', source: '' };
+  if (sawInvalidFormat) {
+    return {
+      email: '',
+      source: '',
+      diagnosticStatus: 'INVALID_FORMAT',
+      diagnosticReason: 'Guardian email address has invalid format'
+    };
+  }
+
+  return {
+    email: '',
+    source: '',
+    diagnosticStatus: 'MISSING',
+    diagnosticReason: null
+  };
 }
+
+export function escapeEmailHtml(raw: any): string {
+  return String(raw ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+export function resolveSafePortalResultUrl(): string {
+  const defaultBase = 'https://shikshantaracademy.edu.np';
+  const rawBase = String(process.env.APP_URL || '').trim();
+  if (rawBase) {
+    try {
+      const parsed = new URL(rawBase);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        const cleanOrigin = `${parsed.protocol}//${parsed.host}${parsed.pathname.replace(/\/+$/, '')}`;
+        return `${cleanOrigin}/result`;
+      }
+    } catch {
+      // Fallback to official domain
+    }
+  }
+  return `${defaultBase}/result`;
+}
+
+export function buildResultPublicationEmailContent(params: {
+  studentName: string;
+  guardianName: string;
+  className: string;
+  section?: string;
+  examName: string;
+  academicYear?: string;
+  preparationCycle?: number;
+}): {
+  subject: string;
+  text: string;
+  html: string;
+  portalLink: string;
+  academicYearLabel: string;
+} {
+  const cleanStudentName = String(params.studentName || 'Student').trim() || 'Student';
+  const cleanGuardianName = String(params.guardianName || 'Parent / Guardian').trim() || 'Parent / Guardian';
+  const cleanClass = String(params.className || '').replace(/^Class\s+/i, '').trim() || 'Assigned';
+  const rawSection = String(params.section || '').trim();
+  const sectionSuffix =
+    rawSection && rawSection.toLowerCase() !== 'all' ? ` (Section ${rawSection})` : '';
+  const classDisplay = `Class ${cleanClass}${sectionSuffix}`;
+  const cleanExamName = String(params.examName || 'Examination').trim() || 'Examination';
+  const rawYear = String(params.academicYear || '').trim();
+  const academicYearLabel = rawYear
+    ? (/\bBS\b/i.test(rawYear) ? rawYear : `${rawYear} BS`)
+    : 'Current Academic Session';
+  const isRepublish = Number(params.preparationCycle || 1) > 1;
+  const portalLink = resolveSafePortalResultUrl();
+
+  const publicationSentence = isRepublish
+    ? `The updated official ${cleanExamName} examination results for ${cleanStudentName} (${classDisplay}, Academic Year ${academicYearLabel}) have been republished by Shikshantar Academy.`
+    : `The official ${cleanExamName} examination results for ${cleanStudentName} (${classDisplay}, Academic Year ${academicYearLabel}) have been published by Shikshantar Academy.`;
+
+  const text = [
+    `Dear ${cleanGuardianName},`,
+    '',
+    publicationSentence,
+    '',
+    `Student Name: ${cleanStudentName}`,
+    `Class: ${classDisplay}`,
+    `Examination: ${cleanExamName}`,
+    `Academic Year: ${academicYearLabel}`,
+    '',
+    'For student privacy, marks, grades, and GPA are never included in email notifications. Please sign in to the secure Shikshantar Academy portal to view the official progress report:',
+    portalLink,
+    '',
+    'Best regards,',
+    'Examination Committee',
+    'Shikshantar Academy, Bastipur, Karjanha-05, Siraha, Nepal'
+  ].join('\n');
+
+  const safeGuardian = escapeEmailHtml(cleanGuardianName);
+  const safeStudent = escapeEmailHtml(cleanStudentName);
+  const safeClass = escapeEmailHtml(classDisplay);
+  const safeExam = escapeEmailHtml(cleanExamName);
+  const safeYear = escapeEmailHtml(academicYearLabel);
+  const safeSentence = escapeEmailHtml(publicationSentence);
+  const safePortalLink = escapeEmailHtml(portalLink);
+
+  const html = [
+    `<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;max-width:600px;margin:0 auto;padding:24px;border:1px solid #e2e8f0;border-radius:12px;background:#ffffff;color:#1e293b;">`,
+    `<div style="text-align:center;border-bottom:2px solid #1e40af;padding-bottom:16px;margin-bottom:20px;">`,
+    `<h2 style="color:#1e3a8a;margin:0;font-size:20px;font-weight:800;">SHIKSHANTAR ACADEMY</h2>`,
+    `<p style="color:#64748b;font-size:12px;margin:4px 0 0 0;">Bastipur, Karjanha-05, Siraha, Nepal</p>`,
+    `</div>`,
+    `<p style="font-size:15px;margin:0 0 12px 0;">Dear <strong>${safeGuardian}</strong>,</p>`,
+    `<p style="font-size:14px;line-height:1.6;color:#334155;margin:0 0 16px 0;">${safeSentence}</p>`,
+    `<table style="width:100%;border-collapse:collapse;margin:0 0 18px 0;font-size:13px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;">`,
+    `<tr><td style="padding:8px 12px;color:#64748b;width:40%;border-bottom:1px solid #e2e8f0;">Student Name</td><td style="padding:8px 12px;font-weight:600;border-bottom:1px solid #e2e8f0;">${safeStudent}</td></tr>`,
+    `<tr><td style="padding:8px 12px;color:#64748b;border-bottom:1px solid #e2e8f0;">Class</td><td style="padding:8px 12px;font-weight:600;border-bottom:1px solid #e2e8f0;">${safeClass}</td></tr>`,
+    `<tr><td style="padding:8px 12px;color:#64748b;border-bottom:1px solid #e2e8f0;">Examination</td><td style="padding:8px 12px;font-weight:600;border-bottom:1px solid #e2e8f0;">${safeExam}</td></tr>`,
+    `<tr><td style="padding:8px 12px;color:#64748b;">Academic Year</td><td style="padding:8px 12px;font-weight:600;">${safeYear}</td></tr>`,
+    `</table>`,
+    `<p style="font-size:13px;line-height:1.5;color:#475569;margin:0 0 20px 0;">For student privacy, marks, grades, and GPA are never included in email notifications. Please sign in to the secure portal to view the official progress report.</p>`,
+    `<div style="margin:24px 0;text-align:center;">`,
+    `<a href="${safePortalLink}" style="background:#1e40af;color:#ffffff;padding:12px 28px;font-weight:700;font-size:14px;text-decoration:none;border-radius:8px;display:inline-block;">View Official Result</a>`,
+    `</div>`,
+    `<p style="font-size:12px;color:#64748b;margin:16px 0 0 0;border-top:1px solid #f1f5f9;padding-top:14px;">Regards,<br/><strong>Examination Committee, Shikshantar Academy</strong></p>`,
+    `</div>`
+  ].join('');
+
+  return {
+    subject: OFFICIAL_RESULTS_EMAIL_SUBJECT,
+    text,
+    html,
+    portalLink,
+    academicYearLabel
+  };
+}
+
+export const OFFICIAL_SCHOOL_NAME_NE = 'शिक्षान्तर एकेडेमी';
+export const OFFICIAL_SCHOOL_NAME_EN = 'Shikshantar Academy';
+export const OFFICIAL_SCHOOL_ADDRESS_NE = 'बस्तिपुर, कर्जन्हा–०५, सिरहा, नेपाल';
+export const OFFICIAL_SCHOOL_ADDRESS_EN = 'Bastipur, Karjanha-05, Siraha, Nepal';
+export const OFFICIAL_RESULTS_DIGEST_SUBJECT =
+  'परीक्षाफल प्रकाशित भएको सूचना | Examination Result Published';
+
+export function resolveCanonicalExamTypeKey(rawExamName?: string, category?: string): string {
+  const cleaned = String(rawExamName || '').trim().toLowerCase().replace(/_/g, ' ');
+  const isTest =
+    String(category || '').toUpperCase() === 'TEST' ||
+    cleaned.startsWith('test ') ||
+    cleaned.includes('unit test') ||
+    cleaned.includes('class test') ||
+    cleaned.includes('weekly test') ||
+    cleaned.includes('monthly test');
+
+  if (!isTest) {
+    if (cleaned.includes('first')) return 'FIRST_TERMINAL';
+    if (cleaned.includes('second')) return 'SECOND_TERMINAL';
+    if (cleaned.includes('third')) return 'THIRD_TERMINAL';
+    if (cleaned.includes('final')) return 'FINAL_TERMINAL';
+  }
+
+  const slug = String(rawExamName || 'EXAMINATION')
+    .trim()
+    .replace(/^TEST_/i, '')
+    .replace(/[^a-zA-Z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .toUpperCase();
+  return isTest ? `TEST_${slug || 'EXAM'}` : (slug || 'EXAMINATION');
+}
+
+export function resolveCanonicalExamCycleKey(params: {
+  academicYear?: string;
+  examName?: string;
+  examType?: string;
+  terminalExamType?: string;
+  category?: string;
+}): string {
+  const rawYear = String(params.academicYear || '').trim();
+  const yearMatch = rawYear.match(/\b(20\d{2}|21\d{2})\b/);
+  const yearKey = yearMatch ? yearMatch[1] : (rawYear.replace(/[^a-zA-Z0-9]/g, '') || 'SESSION');
+  const rawName = params.terminalExamType || params.examType || params.examName || '';
+  const typeKey = resolveCanonicalExamTypeKey(rawName, params.category);
+  return `${yearKey}_${typeKey}`;
+}
+
+export function resolveOfficialPortalOrigin(): string {
+  const defaultBase = 'https://shikshantaracademy.edu.np';
+  const rawBase = String(process.env.APP_URL || '').trim();
+  if (rawBase) {
+    try {
+      const parsed = new URL(rawBase);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        return `${parsed.protocol}//${parsed.host}${parsed.pathname.replace(/\/+$/, '')}`;
+      }
+    } catch {
+      // Fallback to official domain
+    }
+  }
+  return defaultBase;
+}
+
+export function resolveOfficialEmailLogoUrl(): string {
+  return `${resolveOfficialPortalOrigin()}/logo.png`;
+}
+
+export function formatNepaliDigits(input: string): string {
+  const map: Record<string, string> = {
+    '0': '०',
+    '1': '१',
+    '2': '२',
+    '3': '३',
+    '4': '४',
+    '5': '५',
+    '6': '६',
+    '7': '७',
+    '8': '८',
+    '9': '९'
+  };
+  return String(input || '').replace(/[0-9]/g, (d) => map[d] || d);
+}
+
+export interface DigestChildEmailEntry {
+  studentName: string;
+  className: string;
+  section?: string;
+  examName: string;
+  academicYear: string;
+  preparationCycle?: number;
+  isRepublish?: boolean;
+}
+
+export type ParentDigestType = 'PRIMARY' | 'SUPPLEMENTAL' | 'REPUBLISH';
+
+export interface ParentDigestLocalizedNotice {
+  subject: string;
+  greeting: string;
+  salutation: string;
+  introParagraph: string;
+  tableHeaders: [string, string, string, string];
+  rows: Array<{
+    studentName: string;
+    classDisplay: string;
+    examDisplay: string;
+    academicYearDisplay: string;
+    isRepublish: boolean;
+  }>;
+  privacyNote: string;
+  closingParagraph: string;
+  ctaLabel: string;
+  signOffLine: string;
+  schoolName: string;
+  schoolAddress: string;
+}
+
+export function buildParentResultDigestEmailContent(params: {
+  guardianName?: string;
+  children: DigestChildEmailEntry[];
+  digestType?: ParentDigestType;
+}): {
+  subject: string;
+  text: string;
+  html: string;
+  portalLink: string;
+  englishPortalLink: string;
+  logoUrl: string;
+  nepaliNotice: ParentDigestLocalizedNotice;
+  englishNotice: ParentDigestLocalizedNotice;
+} {
+  const portalOrigin = resolveOfficialPortalOrigin();
+  const portalLink = `${portalOrigin}/result`;
+  const englishPortalLink = `${portalOrigin}/result?lang=en`;
+  const logoUrl = resolveOfficialEmailLogoUrl();
+
+  const rawGuardian = String(params.guardianName || '').trim();
+  const isGenericGuardian =
+    !rawGuardian ||
+    /^parent\s*\/?\s*guardian$/i.test(rawGuardian) ||
+    /^guardian$/i.test(rawGuardian);
+
+  const digestType: ParentDigestType = params.digestType || 'PRIMARY';
+  const normalizedChildren = (params.children || []).map((c) => {
+    const studentName = String(c.studentName || 'Student').trim() || 'Student';
+    const cleanClass = String(c.className || '').replace(/^Class\s+/i, '').trim() || 'Assigned';
+    const rawSec = String(c.section || '').trim();
+    const hasSec = Boolean(rawSec && rawSec.toLowerCase() !== 'all');
+    const examName = String(c.examName || 'Examination').trim() || 'Examination';
+    const rawYear = String(c.academicYear || '').trim();
+    const yearEn = rawYear
+      ? (/\bBS\b/i.test(rawYear) ? rawYear : `${rawYear} BS`)
+      : 'Current Academic Session';
+    const yearDigitsMatch = rawYear.match(/\b(20\d{2}|21\d{2})\b/);
+    const yearNe = yearDigitsMatch
+      ? `${formatNepaliDigits(yearDigitsMatch[1])} वि.सं. (${yearDigitsMatch[1]} BS)`
+      : (rawYear || 'चालु शैक्षिक सत्र');
+    const isRepublish = Boolean(c.isRepublish || Number(c.preparationCycle || 1) > 1);
+
+    return {
+      studentName,
+      classDisplayNe: hasSec ? `कक्षा ${cleanClass} (सेक्सन ${rawSec})` : `कक्षा ${cleanClass}`,
+      classDisplayEn: hasSec ? `Class ${cleanClass} (Section ${rawSec})` : `Class ${cleanClass}`,
+      examDisplayNe: isRepublish ? `${examName} (अद्यावधिक)` : examName,
+      examDisplayEn: isRepublish ? `${examName} (Updated)` : examName,
+      yearNe,
+      yearEn,
+      isRepublish
+    };
+  });
+
+  const isMulti = normalizedChildren.length > 1;
+  const guardianGreetingNe = isGenericGuardian
+    ? 'आदरणीय अभिभावकज्यू,'
+    : `आदरणीय अभिभावकज्यू (${rawGuardian}),`;
+  const guardianGreetingEn = isGenericGuardian
+    ? 'Dear Parent / Guardian,'
+    : `Dear ${rawGuardian},`;
+
+  let introNe =
+    'शिक्षान्तर एकेडेमीमा अध्ययनरत तपाईंका छोराछोरीहरूको परीक्षाफल प्रकाशित भएको जानकारी गराउन पाउँदा हामीलाई खुशी लागेको छ।';
+  let introEn = isMulti
+    ? 'We are pleased to inform you that the official examination results for your children studying at Shikshantar Academy have been published.'
+    : 'We are pleased to inform you that the official examination result for your child studying at Shikshantar Academy has been published.';
+
+  if (digestType === 'REPUBLISH') {
+    introNe =
+      'शिक्षान्तर एकेडेमीमा अध्ययनरत तपाईंका छोराछोरीहरूको अद्यावधिक गरिएको आधिकारिक परीक्षाफल पुनः प्रकाशित भएको जानकारी गराउँदछौँ।';
+    introEn = isMulti
+      ? 'We are writing to inform you that the updated official examination results for your children studying at Shikshantar Academy have been republished.'
+      : 'We are writing to inform you that the updated official examination result for your child studying at Shikshantar Academy has been republished.';
+  } else if (digestType === 'SUPPLEMENTAL') {
+    introNe =
+      'शिक्षान्तर एकेडेमीमा अध्ययनरत तपाईंका थप विद्यार्थीको आधिकारिक परीक्षाफल प्रकाशित भएको जानकारी गराउन पाउँदा हामीलाई खुशी लागेको छ।';
+    introEn =
+      'We are pleased to inform you that an additional official examination result for your child studying at Shikshantar Academy has been published.';
+  }
+
+  const privacyNoteNe =
+    'विद्यार्थीको गोपनीयताको सुरक्षाका लागि प्राप्ताङ्क, ग्रेड वा जिपिए (GPA) इमेलमा समावेश गरिएको छैन।';
+  const privacyNoteEn =
+    'To protect student privacy, marks, grades, and GPA are never included in email notifications.';
+
+  const closingNe =
+    'विद्यार्थीहरूको शैक्षिक प्रगतिबारे जानकारी प्राप्त गर्न कृपया आफ्नो सुरक्षित अभिभावक/विद्यार्थी पोर्टलमा लगइन गरी परीक्षाफल हेर्नुहोस्।';
+  const closingEn =
+    'To review academic progress and view the official report card, please sign in to the secure Shikshantar Academy parent/student portal.';
+
+  const nepaliNotice: ParentDigestLocalizedNotice = {
+    subject: OFFICIAL_RESULTS_DIGEST_SUBJECT,
+    greeting: guardianGreetingNe,
+    salutation: 'नमस्कार!',
+    introParagraph: introNe,
+    tableHeaders: ['विद्यार्थीको नाम', 'कक्षा', 'परीक्षा', 'शैक्षिक सत्र'],
+    rows: normalizedChildren.map((c) => ({
+      studentName: c.studentName,
+      classDisplay: c.classDisplayNe,
+      examDisplay: c.examDisplayNe,
+      academicYearDisplay: c.yearNe,
+      isRepublish: c.isRepublish
+    })),
+    privacyNote: privacyNoteNe,
+    closingParagraph: closingNe,
+    ctaLabel: 'आधिकारिक परीक्षाफल हेर्नुहोस्',
+    signOffLine: 'सादर,',
+    schoolName: `${OFFICIAL_SCHOOL_NAME_NE} परिवार`,
+    schoolAddress: OFFICIAL_SCHOOL_ADDRESS_NE
+  };
+
+  const englishNotice: ParentDigestLocalizedNotice = {
+    subject: OFFICIAL_RESULTS_DIGEST_SUBJECT,
+    greeting: guardianGreetingEn,
+    salutation: 'Namaskar!',
+    introParagraph: introEn,
+    tableHeaders: ['Student Name', 'Class', 'Examination', 'Academic Year'],
+    rows: normalizedChildren.map((c) => ({
+      studentName: c.studentName,
+      classDisplay: c.classDisplayEn,
+      examDisplay: c.examDisplayEn,
+      academicYearDisplay: c.yearEn,
+      isRepublish: c.isRepublish
+    })),
+    privacyNote: privacyNoteEn,
+    closingParagraph: closingEn,
+    ctaLabel: 'View Official Result',
+    signOffLine: 'Sincerely,',
+    schoolName: `${OFFICIAL_SCHOOL_NAME_EN} Family`,
+    schoolAddress: OFFICIAL_SCHOOL_ADDRESS_EN
+  };
+
+  const textRowsNe = nepaliNotice.rows.map(
+    (r, idx) =>
+      `${idx + 1}. विद्यार्थीको नाम: ${r.studentName} | कक्षा: ${r.classDisplay} | परीक्षा: ${r.examDisplay} | शैक्षिक सत्र: ${r.academicYearDisplay}`
+  );
+
+  const text = [
+    `${OFFICIAL_SCHOOL_NAME_NE} (${OFFICIAL_SCHOOL_NAME_EN})`,
+    OFFICIAL_SCHOOL_ADDRESS_NE,
+    '',
+    nepaliNotice.greeting,
+    nepaliNotice.salutation,
+    '',
+    nepaliNotice.introParagraph,
+    '',
+    ...textRowsNe,
+    '',
+    nepaliNotice.privacyNote,
+    nepaliNotice.closingParagraph,
+    '',
+    `आधिकारिक परीक्षाफल पोर्टल: ${portalLink}`,
+    `View in English (Secure Portal): ${englishPortalLink}`,
+    '',
+    nepaliNotice.signOffLine,
+    nepaliNotice.schoolName,
+    OFFICIAL_SCHOOL_ADDRESS_NE,
+    OFFICIAL_SCHOOL_ADDRESS_EN
+  ].join('\n');
+
+  const safeLogoUrl = escapeEmailHtml(logoUrl);
+  const safePortalLink = escapeEmailHtml(portalLink);
+  const safeEnglishPortalLink = escapeEmailHtml(englishPortalLink);
+  const safeGreetingNe = escapeEmailHtml(nepaliNotice.greeting);
+  const safeIntroNe = escapeEmailHtml(nepaliNotice.introParagraph);
+  const safePrivacyNe = escapeEmailHtml(nepaliNotice.privacyNote);
+  const safeClosingNe = escapeEmailHtml(nepaliNotice.closingParagraph);
+
+  const htmlRows = nepaliNotice.rows
+    .map(
+      (r) =>
+        `<tr>` +
+        `<td style="padding:10px 12px;border-bottom:1px solid #e2e8f0;font-weight:600;color:#0f172a;">${escapeEmailHtml(r.studentName)}</td>` +
+        `<td style="padding:10px 12px;border-bottom:1px solid #e2e8f0;color:#334155;">${escapeEmailHtml(r.classDisplay)}</td>` +
+        `<td style="padding:10px 12px;border-bottom:1px solid #e2e8f0;color:#334155;">${escapeEmailHtml(r.examDisplay)}</td>` +
+        `<td style="padding:10px 12px;border-bottom:1px solid #e2e8f0;color:#334155;">${escapeEmailHtml(r.academicYearDisplay)}</td>` +
+        `</tr>`
+    )
+    .join('');
+
+  const html = [
+    `<!DOCTYPE html><html lang="ne"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1.0"></head><body style="margin:0;padding:16px;background-color:#f8fafc;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans Devanagari',Roboto,Helvetica,Arial,sans-serif;color:#1e293b;">`,
+    `<table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="max-width:620px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:12px;overflow:hidden;">`,
+    `<tr><td style="padding:24px 24px 18px 24px;border-bottom:2px solid #1e3a8a;background:#ffffff;">`,
+    `<table role="presentation" cellpadding="0" cellspacing="0" width="100%"><tr>`,
+    `<td width="64" valign="middle" style="padding-right:14px;">`,
+    `<img src="${safeLogoUrl}" alt="${escapeEmailHtml(OFFICIAL_SCHOOL_NAME_NE)} | ${escapeEmailHtml(OFFICIAL_SCHOOL_NAME_EN)}" width="56" height="56" style="display:block;width:56px;height:56px;border-radius:8px;border:1px solid #e2e8f0;object-fit:contain;background:#f8fafc;color:#1e3a8a;font-size:11px;font-weight:700;text-align:center;" />`,
+    `</td>`,
+    `<td valign="middle">`,
+    `<div style="font-size:20px;font-weight:800;color:#1e3a8a;line-height:1.25;">${escapeEmailHtml(OFFICIAL_SCHOOL_NAME_NE)}</div>`,
+    `<div style="font-size:12px;font-weight:700;color:#334155;letter-spacing:0.03em;margin-top:2px;">SHIKSHANTAR ACADEMY</div>`,
+    `<div style="font-size:12px;color:#64748b;margin-top:2px;">${escapeEmailHtml(OFFICIAL_SCHOOL_ADDRESS_NE)}</div>`,
+    `</td>`,
+    `</tr></table>`,
+    `</td></tr>`,
+    `<tr><td style="padding:24px;">`,
+    `<p style="font-size:15px;font-weight:700;color:#0f172a;margin:0 0 6px 0;">${safeGreetingNe}</p>`,
+    `<p style="font-size:14px;color:#1e293b;margin:0 0 14px 0;">${escapeEmailHtml(nepaliNotice.salutation)}</p>`,
+    `<p style="font-size:14px;line-height:1.7;color:#334155;margin:0 0 18px 0;">${safeIntroNe}</p>`,
+    `<table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="border-collapse:collapse;margin:0 0 18px 0;font-size:13px;border:1px solid #e2e8f0;border-radius:8px;">`,
+    `<thead><tr style="background:#f1f5f9;">`,
+    `<th align="left" style="padding:10px 12px;border-bottom:1px solid #cbd5e1;color:#334155;font-weight:700;">विद्यार्थीको नाम</th>`,
+    `<th align="left" style="padding:10px 12px;border-bottom:1px solid #cbd5e1;color:#334155;font-weight:700;">कक्षा</th>`,
+    `<th align="left" style="padding:10px 12px;border-bottom:1px solid #cbd5e1;color:#334155;font-weight:700;">परीक्षा</th>`,
+    `<th align="left" style="padding:10px 12px;border-bottom:1px solid #cbd5e1;color:#334155;font-weight:700;">शैक्षिक सत्र</th>`,
+    `</tr></thead>`,
+    `<tbody>${htmlRows}</tbody>`,
+    `</table>`,
+    `<p style="font-size:13px;line-height:1.65;color:#475569;margin:0 0 12px 0;">${safePrivacyNe}</p>`,
+    `<p style="font-size:13px;line-height:1.65;color:#334155;margin:0 0 22px 0;">${safeClosingNe}</p>`,
+    `<div style="text-align:center;margin:0 0 14px 0;">`,
+    `<a href="${safePortalLink}" style="display:inline-block;background:#1e3a8a;color:#ffffff;padding:12px 26px;border-radius:8px;font-size:14px;font-weight:700;text-decoration:none;">${escapeEmailHtml(nepaliNotice.ctaLabel)}</a>`,
+    `</div>`,
+    `<div style="text-align:center;margin:0 0 20px 0;">`,
+    `<a href="${safeEnglishPortalLink}" style="font-size:13px;font-weight:600;color:#1d4ed8;text-decoration:underline;">View in English</a>`,
+    `</div>`,
+    `<div style="border-top:1px solid #e2e8f0;padding-top:16px;font-size:13px;line-height:1.6;color:#475569;">`,
+    `<p style="margin:0;">${escapeEmailHtml(nepaliNotice.signOffLine)}</p>`,
+    `<p style="margin:2px 0 0 0;font-weight:700;color:#0f172a;">${escapeEmailHtml(nepaliNotice.schoolName)}</p>`,
+    `<p style="margin:2px 0 0 0;font-size:12px;color:#64748b;">${escapeEmailHtml(OFFICIAL_SCHOOL_ADDRESS_NE)} · ${escapeEmailHtml(OFFICIAL_SCHOOL_ADDRESS_EN)}</p>`,
+    `</div>`,
+    `</td></tr>`,
+    `</table>`,
+    `</body></html>`
+  ].join('');
+
+  return {
+    subject: OFFICIAL_RESULTS_DIGEST_SUBJECT,
+    text,
+    html,
+    portalLink,
+    englishPortalLink,
+    logoUrl,
+    nepaliNotice,
+    englishNotice
+  };
+}
+
+export type EmailDispatchStatus =
+  | 'ACCEPTED'
+  | 'BOUNCED'
+  | 'FAILED'
+  | 'UNCONFIGURED';
+
+export interface ResultEmailDispatchOutcome {
+  ok: boolean;
+  status: EmailDispatchStatus;
+  deliveryConfirmed: false;
+  provider: 'resend' | 'smtp' | 'none';
+  senderEmail: string;
+  providerMessageId: string | null;
+  providerResponse: string | null;
+  retryable: boolean;
+  error: string | null;
+  errorCode: string | null;
+}
+
+function resolveResendEmailsEndpoint(): string {
+  const defaultEndpoint = 'https://api.resend.com/emails';
+  const override = String(process.env.RESEND_API_URL || '').trim();
+  const isLocalTestRuntime =
+    process.env.NODE_ENV === 'test' || process.env.USE_FIREBASE_EMULATOR === 'true';
+  if (override && isLocalTestRuntime) {
+    try {
+      const parsed = new URL(override);
+      if (
+        (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+        (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost')
+      ) {
+        return parsed.toString();
+      }
+    } catch {
+      // Ignore invalid test override
+    }
+  }
+  return defaultEndpoint;
+}
+
+export async function dispatchResultPublicationEmail(params: {
+  toEmail: string;
+  subject: string;
+  text: string;
+  html: string;
+  smtpTransporter?: any;
+}): Promise<ResultEmailDispatchOutcome> {
+  const smtpConfig = getSmtpTransportConfig();
+  const senderEmail = smtpConfig.fromResults || OFFICIAL_RESULTS_SENDER_EMAIL;
+  const formattedFrom = `"Shikshantar Academy Results" <${senderEmail}>`;
+  const isTestOrEmulator =
+    process.env.NODE_ENV === 'test' || process.env.USE_FIREBASE_EMULATOR === 'true';
+  const dispatchTimeoutMs =
+    isTestOrEmulator && Number(process.env.EMAIL_DISPATCH_TIMEOUT_MS) > 0
+      ? Math.max(100, Math.min(8000, Number(process.env.EMAIL_DISPATCH_TIMEOUT_MS)))
+      : 8000;
+
+  // 1. Primary path: Resend HTTPS API when RESEND_API_KEY is configured
+  if (smtpConfig.resendApiKey) {
+    const endpoint = resolveResendEmailsEndpoint();
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), dispatchTimeoutMs);
+      const rRes = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${smtpConfig.resendApiKey}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          from: formattedFrom,
+          reply_to: senderEmail,
+          to: [params.toEmail],
+          subject: params.subject,
+          text: params.text,
+          html: params.html
+        }),
+        signal: controller.signal
+      });
+      clearTimeout(timeoutId);
+
+      const rawText = await rRes.text().catch(() => '');
+      let parsedBody: any = null;
+      try {
+        parsedBody = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        parsedBody = null;
+      }
+
+      if (rRes.ok) {
+        return {
+          ok: true,
+          status: 'ACCEPTED',
+          deliveryConfirmed: false,
+          provider: 'resend',
+          senderEmail,
+          providerMessageId: String(parsedBody?.id || '').trim() || null,
+          providerResponse: `HTTP ${rRes.status}`,
+          retryable: false,
+          error: null,
+          errorCode: null
+        };
+      }
+
+      const errMsg = String(parsedBody?.message || parsedBody?.error || rawText || `Resend HTTP ${rRes.status}`).slice(0, 240);
+      const isRecipientBounce =
+        (rRes.status === 400 || rRes.status === 422) &&
+        /recipient|suppressed|bounced|mailbox|invalid.*to/i.test(errMsg);
+      const isRetryableHttp = rRes.status === 429 || rRes.status >= 500 || rRes.status === 401 || rRes.status === 403;
+
+      // Fall through to SMTP only if SMTP transport is also configured and not a permanent recipient bounce
+      if (!smtpConfig.transportOptions || isRecipientBounce) {
+        return {
+          ok: false,
+          status: isRecipientBounce ? 'BOUNCED' : 'FAILED',
+          deliveryConfirmed: false,
+          provider: 'resend',
+          senderEmail,
+          providerMessageId: null,
+          providerResponse: `HTTP ${rRes.status}: ${errMsg}`.slice(0, 240),
+          retryable: !isRecipientBounce && isRetryableHttp,
+          error: errMsg,
+          errorCode: `RESEND_${rRes.status}`
+        };
+      }
+    } catch (resendErr: any) {
+      const errMsg = String(resendErr?.message || 'Resend request error').slice(0, 240);
+      if (!smtpConfig.transportOptions) {
+        return {
+          ok: false,
+          status: 'FAILED',
+          deliveryConfirmed: false,
+          provider: 'resend',
+          senderEmail,
+          providerMessageId: null,
+          providerResponse: errMsg,
+          retryable: true,
+          error: errMsg,
+          errorCode: 'RESEND_NETWORK_ERROR'
+        };
+      }
+    }
+  }
+
+  // 2. SMTP path (primary when SMTP credentials are configured, or fallback after transient Resend failure)
+  if (smtpConfig.transportOptions) {
+    const transporter =
+      params.smtpTransporter || nodemailer.createTransport(smtpConfig.transportOptions as any);
+    try {
+      const info: any = await transporter.sendMail({
+        from: formattedFrom,
+        replyTo: senderEmail,
+        to: params.toEmail,
+        subject: params.subject,
+        text: params.text,
+        html: params.html
+      });
+
+      const acceptedList = Array.isArray(info?.accepted) ? info.accepted : [];
+      const rejectedList = Array.isArray(info?.rejected) ? info.rejected : [];
+      const providerMessageId = String(info?.messageId || '').trim() || null;
+      const providerResponse = String(info?.response || 'SMTP accepted').slice(0, 240);
+
+      if (rejectedList.length > 0 && acceptedList.length === 0) {
+        return {
+          ok: false,
+          status: 'BOUNCED',
+          deliveryConfirmed: false,
+          provider: 'smtp',
+          senderEmail,
+          providerMessageId,
+          providerResponse,
+          retryable: false,
+          error: `Recipient rejected by SMTP server: ${providerResponse}`,
+          errorCode: 'SMTP_RECIPIENT_REJECTED'
+        };
+      }
+
+      return {
+        ok: true,
+        status: 'ACCEPTED',
+        deliveryConfirmed: false,
+        provider: 'smtp',
+        senderEmail,
+        providerMessageId,
+        providerResponse,
+        retryable: false,
+        error: null,
+        errorCode: null
+      };
+    } catch (mailErr: any) {
+      const responseCode = Number(mailErr?.responseCode || 0);
+      const errCode = String(mailErr?.code || '').toUpperCase();
+      const errMsg = String(mailErr?.message || 'SMTP dispatch error').slice(0, 240);
+      const providerResponse = String(mailErr?.response || errMsg).slice(0, 240);
+      const authFailure = isSmtpAuthError(mailErr);
+      const isPermanentBounce =
+        !authFailure &&
+        ((responseCode >= 550 && responseCode <= 559) ||
+          (/\b55[0-4]\b/.test(errMsg) && !/\b535\b/.test(errMsg)));
+
+      return {
+        ok: false,
+        status: isPermanentBounce ? 'BOUNCED' : 'FAILED',
+        deliveryConfirmed: false,
+        provider: 'smtp',
+        senderEmail,
+        providerMessageId: null,
+        providerResponse,
+        retryable: !isPermanentBounce,
+        error: errMsg,
+        errorCode: responseCode ? `SMTP_${responseCode}` : (errCode || 'SMTP_ERROR')
+      };
+    }
+  }
+
+  return {
+    ok: false,
+    status: 'UNCONFIGURED',
+    deliveryConfirmed: false,
+    provider: 'none',
+    senderEmail,
+    providerMessageId: null,
+    providerResponse: null,
+    retryable: false,
+    error: 'Email delivery provider is not configured on the server (set RESEND_API_KEY or SMTP_USER + SMTP_PASSWORD).',
+    errorCode: 'EMAIL_PROVIDER_NOT_CONFIGURED'
+  };
+}
+

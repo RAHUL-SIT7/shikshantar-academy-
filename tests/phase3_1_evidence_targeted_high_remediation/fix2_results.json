@@ -1,0 +1,146 @@
+{
+  "executedAt": "2026-11-28T18:07:46.796Z",
+  "summary": {
+    "total": 17,
+    "pass": 17,
+    "fail": 0,
+    "fix1": {
+      "pass": 0,
+      "total": 0,
+      "status": "PASS"
+    },
+    "fix2": {
+      "pass": 17,
+      "total": 17,
+      "status": "PASS"
+    }
+  },
+  "checks": [
+    {
+      "id": "FIX2-01",
+      "defect": "DEF-P3-SWEEP-RETRY-STRANDED",
+      "title": "Original repro: sibling TRANSFERRED -> Resend 503 -> sweep retry recovers with 1 email",
+      "status": "PASS",
+      "details": "waiting=WAITING_FOR_SIBLINGS -> fail=(FAILED,retryable=true,att=1) -> acc=(ACCEPTED,retryable=false,att=2), mails=1",
+      "evidence": {
+        "waitingStatus": "WAITING_FOR_SIBLINGS",
+        "dFailStatus": "FAILED",
+        "dFailRetryable": true,
+        "dAccStatus": "ACCEPTED",
+        "mails": 1
+      }
+    },
+    {
+      "id": "FIX2-02",
+      "defect": "DEF-P3-SWEEP-RETRY-STRANDED",
+      "title": "SMTP 421 transient failure recovers cleanly to 1 ACCEPTED email after nextRetryAt",
+      "status": "PASS",
+      "details": "fail=(FAILED,retryable=true,code=SMTP_421) -> acc=(ACCEPTED,provider=smtp), smtpMails=1"
+    },
+    {
+      "id": "FIX2-03",
+      "defect": "DEF-P3-SWEEP-RETRY-STRANDED",
+      "title": "Permanent SMTP 550 (BOUNCED) and Resend 400 (non-retryable FAILED) remain terminal on subsequent sweeps",
+      "status": "PASS",
+      "details": "smtp550=(BOUNCED->BOUNCED,att=1,notifs=1:BOUNCED,mails=0); resend400=(FAILED,retryable=false,att=1,notifs=1:FAILED,mails=0)"
+    },
+    {
+      "id": "FIX2-04",
+      "defect": "DEF-P3-SWEEP-RETRY-STRANDED",
+      "title": "Cron sweep BEFORE nextRetryAt respects backoff (0 emails, attempts unchanged)",
+      "status": "PASS",
+      "details": "failAtt=1, earlyAtt=1, earlyMails=0, nextRetryAt=2026-11-28T18:07:41.345Z"
+    },
+    {
+      "id": "FIX2-05",
+      "defect": "DEF-P3-SWEEP-RETRY-STRANDED",
+      "title": "Cron sweep AFTER nextRetryAt delivers 1 email and marks ACCEPTED",
+      "status": "PASS",
+      "details": "dueStatus=ACCEPTED, dueAtt=2, mails=1"
+    },
+    {
+      "id": "FIX2-06",
+      "defect": "DEF-P3-SWEEP-RETRY-STRANDED",
+      "title": "Maximum retry attempts (5) terminates retries permanently even after provider recovers",
+      "status": "PASS",
+      "details": "atMax=(status=FAILED,att=5/5,retryable=false,next=null), postRecoveryMails=0"
+    },
+    {
+      "id": "FIX2-07",
+      "defect": "DEF-P3-SWEEP-RETRY-STRANDED",
+      "title": "Abandoned PROCESSING lease after worker crash is reclaimed and sends 1 email",
+      "status": "PASS",
+      "details": "status=ACCEPTED, att=2, lease=null, mails=1"
+    },
+    {
+      "id": "FIX2-08",
+      "defect": "DEF-P3-SWEEP-RETRY-STRANDED",
+      "title": "5 concurrent cron sweeps on due FAILED digest send exactly 1 email & keep 1 notification doc (transactional lease lock)",
+      "status": "PASS",
+      "details": "httpStatuses=200,200,200,200,200, digestStatus=ACCEPTED, notifs=1:ACCEPTED, mails=1"
+    },
+    {
+      "id": "FIX2-09",
+      "defect": "DEF-P3-SWEEP-RETRY-STRANDED",
+      "title": "Repeated cron sweeps on already ACCEPTED digest send 0 additional emails & create 0 extra notifications",
+      "status": "PASS",
+      "details": "mailsBefore=1, mailsAfter=1, notifsBefore=1, notifsAfter=1"
+    },
+    {
+      "id": "FIX2-10",
+      "defect": "DEF-P3-SWEEP-RETRY-STRANDED",
+      "title": "Unpublish before retry halts dispatch (0 emails) and updates same notification doc to HALTED_UNPUBLISHED",
+      "status": "PASS",
+      "details": "before=FAILED -> unpub=200 -> after=(HALTED_UNPUBLISHED,retryable=false), notif=HALTED_UNPUBLISHED sameDoc=true count=1, mails=0"
+    },
+    {
+      "id": "FIX2-11",
+      "defect": "DEF-P3-SWEEP-RETRY-STRANDED",
+      "title": "Retry after sibling WITHDRAWN recovers with 1 email listing only active sibling",
+      "status": "PASS",
+      "details": "mid=FAILED -> final=ACCEPTED, mails=1"
+    },
+    {
+      "id": "FIX2-12",
+      "defect": "DEF-P3-SWEEP-RETRY-STRANDED",
+      "title": "Authoritative single notification doc reused across publish -> 503 FAILED -> 200 ACCEPTED (same ID, deliveryConfirmed: false)",
+      "status": "PASS",
+      "details": "notifCounts=(1/1/1), sameId=true, states=(DIGEST_PENDING->FAILED[att=1,retryable=true]->ACCEPTED), disp=ACCEPTED, deliveryConfirmed=false, mails=1"
+    },
+    {
+      "id": "FIX2-13",
+      "defect": "DEF-P3-SWEEP-RETRY-STRANDED",
+      "title": "Repeated cron sweeps create 0 duplicate notification records and preserve original doc ID",
+      "status": "PASS",
+      "details": "notifCount=1, sameId=true, mails=1"
+    },
+    {
+      "id": "FIX2-14",
+      "defect": "DEF-P3-SWEEP-RETRY-STRANDED",
+      "title": "Cycle-2 republication preserves Cycle-1 notification record and creates distinct Cycle-2 notification record",
+      "status": "PASS",
+      "details": "c1Count=1, totalAfterC2=2, c1Status=ACCEPTED, c2Cycle=2, c2Status=ACCEPTED, mails=2"
+    },
+    {
+      "id": "FIX2-15",
+      "defect": "DEF-P3-SWEEP-RETRY-STRANDED",
+      "title": "Multiple students in same exam/cycle maintain separate non-colliding notification doc IDs",
+      "status": "PASS",
+      "details": "n1=1(94aed095a4), n2=1(e3156bda85), distinct=true, mails=2"
+    },
+    {
+      "id": "FIX2-16",
+      "defect": "DEF-P3-SWEEP-RETRY-STRANDED",
+      "title": "Legacy single notification doc is reused in place without creating duplicates and preserves audit fields",
+      "status": "PASS",
+      "details": "count=1, docId=legacy_pub_notif_single_r16, status=ACCEPTED, readPreserved=true, mails=1"
+    },
+    {
+      "id": "FIX2-17",
+      "defect": "DEF-P3-SWEEP-RETRY-STRANDED",
+      "title": "Multiple conflicting legacy notification docs detected & reported without silent arbitrary overwrite",
+      "status": "PASS",
+      "details": "ambigCount=1, notifCount=2, docA=FAILED, docB=DIGEST_PENDING, auditLogs=1"
+    }
+  ]
+}

@@ -4,7 +4,11 @@ import {
   verifyVercelCaller,
   getVercelAdminDb,
   getSmtpTransportConfig,
-  resolveResultNotificationRecipientEmail
+  isUserProfileInactive,
+  resolveResultNotificationRecipientEmail,
+  buildResultPublicationEmailContent,
+  dispatchResultPublicationEmail,
+  OFFICIAL_RESULTS_SENDER_EMAIL
 } from '../../_lib/auth';
 
 export default async function handler(req: any, res: any) {
@@ -43,116 +47,246 @@ export default async function handler(req: any, res: any) {
     }
 
     const smtpConfig = getSmtpTransportConfig();
-
-    if (!smtpConfig.configured || !smtpConfig.transportOptions) {
+    if (!smtpConfig.configured) {
       return res.status(503).json({
         success: false,
-        error: 'Email delivery service (SMTP) is not configured on the server.',
-        code: 'SMTP_NOT_CONFIGURED'
+        error: 'Email delivery provider is not configured on the server (set RESEND_API_KEY or SMTP_USER + SMTP_PASSWORD).',
+        code: 'EMAIL_PROVIDER_NOT_CONFIGURED'
       });
     }
 
-    const transporter = nodemailer.createTransport(smtpConfig.transportOptions as any);
+    const reusableSmtpTransporter = smtpConfig.transportOptions
+      ? nodemailer.createTransport(smtpConfig.transportOptions as any)
+      : undefined;
 
-    let sentCount = 0;
+    const preparationCycle = Math.max(1, Number(examData.preparationCycle || 1));
+    const cycleSegment = preparationCycle > 1 ? `_c${preparationCycle}` : '';
+    const canonicalAcademicYear = String(
+      examData.canonicalAcademicYearId || examData.academicYear || academicYear || ''
+    ).trim();
+    const canonicalClassName = String(examData.class || className || '').trim();
+    const canonicalSection = String(examData.section || '').trim();
+    const canonicalExamName = String(examData.name || examData.examType || examType || 'Examination').trim();
+
+    let acceptedCount = 0;
     let skippedCount = 0;
+    let bouncedCount = 0;
     let failedCount = 0;
     const resultsSummary: any[] = [];
 
     for (const std of students) {
-      const studentName = String(std?.name || std?.studentName || 'Student').trim();
-      const guardianName = String(std?.guardianName || 'Parent / Guardian').trim();
-      const studentUid = String(std?.studentUid || '').trim();
-      const studentIdentifier = String(std?.studentId || studentUid || '').trim();
+      const rawStudentUid = String(std?.studentUid || '').trim();
+      const rawStudentId = String(std?.studentId || '').trim();
 
-      let mergedEmailLookup: Record<string, any> = {
-        guardianEmail: std?.guardianEmail || '',
-        parentEmail: std?.parentEmail || '',
-        fatherEmail: std?.fatherEmail || '',
-        motherEmail: std?.motherEmail || '',
-        registeredEmail: std?.registeredEmail || '',
-        email: std?.email || ''
-      };
+      // Strictly resolve student & guardian email from authoritative Firestore /users record — never trust request-body emails.
+      let verifiedUserUid = rawStudentUid;
+      let verifiedUserData: Record<string, any> | null = null;
 
-      let resolved = resolveResultNotificationRecipientEmail(mergedEmailLookup);
-      if (!resolved.email && studentUid) {
+      if (verifiedUserUid) {
         try {
-          const userSnap = await db.collection('users').doc(studentUid).get();
+          const userSnap = await db.collection('users').doc(verifiedUserUid).get();
           if (userSnap.exists) {
-            mergedEmailLookup = { ...(userSnap.data() || {}), ...mergedEmailLookup };
-            resolved = resolveResultNotificationRecipientEmail(mergedEmailLookup);
+            verifiedUserData = userSnap.data() || {};
           }
         } catch (_) {}
       }
 
+      if (!verifiedUserData && rawStudentId) {
+        try {
+          const byPerm = await db.collection('users').where('permanentStudentId', '==', rawStudentId).limit(1).get();
+          if (!byPerm.empty) {
+            verifiedUserUid = byPerm.docs[0].id;
+            verifiedUserData = byPerm.docs[0].data() || {};
+          } else {
+            const bySid = await db.collection('users').where('studentId', '==', rawStudentId).limit(1).get();
+            if (!bySid.empty) {
+              verifiedUserUid = bySid.docs[0].id;
+              verifiedUserData = bySid.docs[0].data() || {};
+            }
+          }
+        } catch (_) {}
+      }
+
+      const studentIdentifier = String(
+        verifiedUserData?.permanentStudentId || verifiedUserData?.studentId || rawStudentId || verifiedUserUid || ''
+      ).trim();
+
+      if (!verifiedUserData || verifiedUserData.deleted === true || isUserProfileInactive(verifiedUserData)) {
+        skippedCount++;
+        resultsSummary.push({
+          studentId: studentIdentifier,
+          email: '',
+          status: 'SKIPPED_UNVERIFIED_STUDENT',
+          reason: 'No active verified student record found in Firestore.'
+        });
+        continue;
+      }
+
+      const studentName = String(verifiedUserData.fullName || verifiedUserData.name || 'Student').trim();
+      const guardianName = String(
+        verifiedUserData.guardianName || verifiedUserData.fatherName || verifiedUserData.motherName || 'Parent / Guardian'
+      ).trim();
+
+      const resolved = resolveResultNotificationRecipientEmail(verifiedUserData);
       const targetEmail = resolved.email;
-      const recipientSource = resolved.source;
 
       if (!targetEmail) {
         skippedCount++;
-        resultsSummary.push({ studentId: studentIdentifier, email: '', status: 'SKIPPED_NO_RECIPIENT_EMAIL' });
+        const skipStatus =
+          resolved.diagnosticStatus === 'INVALID_FORMAT' || resolved.diagnosticStatus === 'PLACEHOLDER_DOMAIN'
+            ? 'SKIPPED_INVALID_GUARDIAN_EMAIL'
+            : 'SKIPPED_NO_GUARDIAN_EMAIL';
+        resultsSummary.push({
+          studentId: studentIdentifier,
+          email: '',
+          status: skipStatus,
+          diagnosticStatus: resolved.diagnosticStatus,
+          reason: resolved.diagnosticReason || 'No registered guardian email address.'
+        });
         continue;
       }
 
-      const idempotencyKey = `${examId}_${studentIdentifier || targetEmail}_${targetEmail}`.replace(/[^a-zA-Z0-9_-]/g, '_');
-      const uidDispatchKey = studentUid
-        ? `${examId}_${studentUid}_${targetEmail}`.replace(/[^a-zA-Z0-9_-]/g, '_')
+      const idempotencyKey = `${examId}${cycleSegment}_${studentIdentifier || targetEmail}_${targetEmail}`.replace(/[^a-zA-Z0-9_-]/g, '_');
+      const uidDispatchKey = verifiedUserUid
+        ? `${examId}${cycleSegment}_${verifiedUserUid}_${targetEmail}`.replace(/[^a-zA-Z0-9_-]/g, '_')
         : '';
-      const dispatchDoc = await db.collection('publication_email_dispatches').doc(idempotencyKey).get();
+      const lockRef = db.collection('publication_email_dispatches').doc(idempotencyKey);
       const uidDispatchDoc = (uidDispatchKey && uidDispatchKey !== idempotencyKey)
         ? await db.collection('publication_email_dispatches').doc(uidDispatchKey).get()
         : null;
-      if (dispatchDoc.exists || uidDispatchDoc?.exists) {
-        skippedCount++;
-        resultsSummary.push({ studentId: studentIdentifier, email: targetEmail, source: recipientSource, status: 'SKIPPED_ALREADY_SENT' });
-        continue;
+      if (uidDispatchDoc?.exists) {
+        const existingStatus = String(uidDispatchDoc.data()?.status || '');
+        if (existingStatus === 'ACCEPTED' || existingStatus === 'SENT' || existingStatus === 'SENDING') {
+          skippedCount++;
+          resultsSummary.push({
+            studentId: studentIdentifier,
+            email: targetEmail,
+            source: 'guardian',
+            status: 'SKIPPED_ALREADY_ACCEPTED'
+          });
+          continue;
+        }
       }
 
-      const portalLink = `${process.env.APP_URL || 'https://shikshantaracademy.edu.np'}/result`;
-      const greetingName = recipientSource === 'student' ? studentName : guardianName;
-      const subject = `Academic Result Published: ${studentName} — Shikshantar Academy`;
-      const htmlBody = `<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;max-width:600px;margin:0 auto;padding:24px;border:1px solid #e2e8f0;border-radius:12px;background:#ffffff;"><div style="text-align:center;border-bottom:2px solid #3b82f6;padding-bottom:16px;margin-bottom:20px;"><h2 style="color:#1e3a8a;margin:0;font-size:22px;font-weight:800;">SHIKSHANTAR ACADEMY</h2><p style="color:#64748b;font-size:13px;margin:4px 0 0 0;">Bastipur, Karjanha-05, Siraha, Nepal</p></div><p style="font-size:15px;color:#1e293b;">Dear <strong>${greetingName}</strong>,</p><p style="font-size:14px;color:#334155;">The official <strong>${examType}</strong> academic results for <strong>${studentName}</strong> (Class ${className}, Session ${academicYear || 'Current Session'}) have been officially published.</p><div style="margin:28px 0;text-align:center;"><a href="${portalLink}" style="background:#1e40af;color:#ffffff;padding:12px 28px;font-weight:700;font-size:14px;text-decoration:none;border-radius:8px;display:inline-block;">View Official Result</a></div></div>`;
+      const dispatchPayload = {
+        examId: String(examId),
+        preparationCycle,
+        studentUid: verifiedUserUid || '',
+        studentIdentifier,
+        recipientEmail: targetEmail,
+        recipientSource: 'guardian',
+        guardianEmail: targetEmail,
+        guardianName,
+        studentName,
+        className: canonicalClassName,
+        academicYear: canonicalAcademicYear,
+        dispatchedByUid: caller.uid,
+        senderEmail: smtpConfig.fromResults || OFFICIAL_RESULTS_SENDER_EMAIL,
+        status: 'SENDING',
+        deliveryConfirmed: false,
+        claimedAt: new Date().toISOString()
+      };
 
       try {
-        await transporter.sendMail({
-          from: `"Shikshantar Academy Results" <${smtpConfig.fromResults}>`,
-          to: targetEmail,
-          replyTo: smtpConfig.fromResults,
-          subject,
-          html: htmlBody
-        });
-        sentCount++;
-        resultsSummary.push({ studentId: studentIdentifier, email: targetEmail, source: recipientSource, status: 'DELIVERED' });
-        const dispatchPayload = {
-          examId,
-          studentUid: studentUid || '',
-          studentIdentifier,
-          recipientEmail: targetEmail,
-          recipientSource,
-          guardianEmail: recipientSource === 'guardian' ? targetEmail : (mergedEmailLookup.guardianEmail || ''),
-          guardianName,
-          studentName,
-          className,
-          academicYear: academicYear || '',
-          dispatchedByUid: caller.uid,
-          sentAt: new Date().toISOString()
-        };
-        await db.collection('publication_email_dispatches').doc(idempotencyKey).set(dispatchPayload);
-        if (uidDispatchKey && uidDispatchKey !== idempotencyKey) {
-          await db.collection('publication_email_dispatches').doc(uidDispatchKey).set(dispatchPayload);
+        await lockRef.create(dispatchPayload);
+      } catch (lockErr: any) {
+        if (lockErr?.code === 6 || String(lockErr?.message || '').toLowerCase().includes('already exists')) {
+          skippedCount++;
+          resultsSummary.push({
+            studentId: studentIdentifier,
+            email: targetEmail,
+            source: 'guardian',
+            status: 'SKIPPED_ALREADY_ACCEPTED'
+          });
+          continue;
         }
-      } catch (sendErr: any) {
+        throw lockErr;
+      }
+
+      const emailContent = buildResultPublicationEmailContent({
+        studentName,
+        guardianName,
+        className: canonicalClassName,
+        section: canonicalSection,
+        examName: canonicalExamName,
+        academicYear: canonicalAcademicYear,
+        preparationCycle
+      });
+
+      const outcome = await dispatchResultPublicationEmail({
+        toEmail: targetEmail,
+        subject: emailContent.subject,
+        text: emailContent.text,
+        html: emailContent.html,
+        smtpTransporter: reusableSmtpTransporter
+      });
+
+      if (outcome.ok) {
+        acceptedCount++;
+        const acceptedAt = new Date().toISOString();
+        const acceptedPayload = {
+          ...dispatchPayload,
+          status: 'ACCEPTED',
+          deliveryConfirmed: false,
+          provider: outcome.provider,
+          senderEmail: outcome.senderEmail,
+          providerMessageId: outcome.providerMessageId,
+          providerResponse: outcome.providerResponse,
+          acceptedAt,
+          sentAt: acceptedAt
+        };
+        await lockRef.set(acceptedPayload, { merge: true });
+        if (uidDispatchKey && uidDispatchKey !== idempotencyKey) {
+          await db.collection('publication_email_dispatches').doc(uidDispatchKey).set(acceptedPayload, { merge: true });
+        }
+        resultsSummary.push({
+          studentId: studentIdentifier,
+          email: targetEmail,
+          source: 'guardian',
+          status: 'ACCEPTED',
+          deliveryConfirmed: false,
+          provider: outcome.provider,
+          providerMessageId: outcome.providerMessageId
+        });
+      } else if (outcome.status === 'BOUNCED') {
+        await lockRef.delete().catch(() => {});
+        bouncedCount++;
+        resultsSummary.push({
+          studentId: studentIdentifier,
+          email: targetEmail,
+          source: 'guardian',
+          status: 'BOUNCED',
+          deliveryConfirmed: false,
+          provider: outcome.provider,
+          errorCode: outcome.errorCode,
+          error: outcome.error
+        });
+      } else {
+        await lockRef.delete().catch(() => {});
         failedCount++;
-        resultsSummary.push({ studentId: studentIdentifier, email: targetEmail, status: 'FAILED', error: sendErr.message });
+        resultsSummary.push({
+          studentId: studentIdentifier,
+          email: targetEmail,
+          source: 'guardian',
+          status: outcome.status,
+          deliveryConfirmed: false,
+          provider: outcome.provider,
+          errorCode: outcome.errorCode,
+          error: outcome.error
+        });
       }
     }
 
     return res.status(200).json({
       success: true,
       examId,
-      totalSent: sentCount,
+      preparationCycle,
+      totalAccepted: acceptedCount,
+      totalSent: acceptedCount,
       skippedCount,
+      bouncedCount,
       failedCount,
+      deliveryConfirmed: false,
       results: resultsSummary
     });
   } catch (err: any) {

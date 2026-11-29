@@ -226,6 +226,45 @@ export function getGrade(marks: number | 'AB' | null | undefined, fm: number, pm
   return getNepalGradePoint(pct).grade;
 }
 
+export const ALLOWED_SCHOOL_CLASSES = [
+  'PG',
+  'Nursery',
+  'LKG',
+  'UKG',
+  '1',
+  '2',
+  '3',
+  '4',
+  '5',
+  '6',
+  '7',
+  '8',
+  '9',
+  '10'
+] as const;
+
+/**
+ * School-specific class allowlist validator for Shikshantar Academy (Play Group through Grade 10 only).
+ * Rejects Grades 11, 12, and unknown labels without altering getAcademicTier's general contract.
+ */
+export function isValidSchoolClass(className: string): boolean {
+  const clean = String(className || '').replace(/^Class\s+/i, '').trim().toUpperCase();
+  if (!clean) return false;
+  if (['PG', 'PLAY GROUP', 'PLAYGROUP', 'NURSERY', 'LKG', 'UKG'].includes(clean)) {
+    return true;
+  }
+  return ['1', '2', '3', '4', '5', '6', '7', '8', '9', '10'].includes(clean);
+}
+
+/**
+ * Computes exact 35% Nepal CDC component passing marks from actual full marks
+ * (e.g. 75 -> 26.25, 25 -> 8.75, 100 -> 35, 50 -> 17.5).
+ */
+export function computeMinPassMarks(fullMarks: number): number {
+  if (!Number.isFinite(fullMarks) || fullMarks <= 0) return 0;
+  return Math.round(fullMarks * 0.35 * 100) / 100;
+}
+
 /**
  * Normalizes class string to standard academic tier (Play Group through Grade 10 only).
  */
@@ -264,12 +303,12 @@ export function calculateSubjectResult(
   const prFull = hasPr ? Number(config.prFullMarks ?? 25) : 0;
   const totalFullMarks = thFull + prFull;
 
-  // Nepal CDC 35% threshold (exact percentage check >= 35%, plus configured pass mark if higher)
+  // Nepal CDC 35% threshold (exact percentage check >= 35%, plus configured pass mark if explicitly set higher)
   const thPass = hasTh
-    ? (config.thPassMarks !== undefined && Number(config.thPassMarks) > 0 ? Number(config.thPassMarks) : Math.ceil(thFull * 0.35))
+    ? (config.thPassMarks !== undefined && Number(config.thPassMarks) > 0 ? Number(config.thPassMarks) : computeMinPassMarks(thFull))
     : 0;
   const prPass = hasPr
-    ? (config.prPassMarks !== undefined && Number(config.prPassMarks) > 0 ? Number(config.prPassMarks) : Math.ceil(prFull * 0.35))
+    ? (config.prPassMarks !== undefined && Number(config.prPassMarks) > 0 ? Number(config.prPassMarks) : computeMinPassMarks(prFull))
     : 0;
 
   const thCheck = validateMarkValue(input.theoryMarks, thFull, Boolean(input.isAbsentTheory), hasTh);

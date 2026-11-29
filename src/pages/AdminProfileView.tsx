@@ -1,11 +1,12 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { Camera, Edit2, Lock, MonitorSmartphone, Shield, CheckCircle2, ChevronRight, CircleUserRound, Check, X, Activity, GraduationCap, AlertCircle, Eye, EyeOff, Banknote } from 'lucide-react';
+import { Camera, Edit2, Lock, MonitorSmartphone, Shield, CheckCircle2, ChevronRight, CircleUserRound, Check, X, Activity, GraduationCap, AlertCircle, Eye, EyeOff, Banknote, Copy } from 'lucide-react';
 import { auth, db } from '../firebase';
 import { updatePassword, EmailAuthProvider, reauthenticateWithCredential } from 'firebase/auth';
-import { doc, getDoc, updateDoc, collection, query, orderBy, limit, getDocs } from 'firebase/firestore';
+import { doc, getDoc, updateDoc, setDoc, collection, query, orderBy, limit, getDocs } from 'firebase/firestore';
 import { getStorage, ref, uploadBytes, getDownloadURL } from 'firebase/storage';
 import SecuritySessionsPanel, { SecuritySessionsSummary } from '../components/SecuritySessionsPanel';
 import { formatBSDateTime } from '../lib/nepaliDate';
+import { normalizePermanentUserId } from '../lib/permanentIdentityEngine';
 
 interface ActivityItem {
   id: string;
@@ -71,6 +72,8 @@ export default function AdminProfileView() {
   const [successToast, setSuccessToast] = useState('');
   
   // User data state
+  const [adminId, setAdminId] = useState('ADM000001');
+  const [copiedId, setCopiedId] = useState(false);
   const [avatarUrl, setAvatarUrl] = useState('');
   const [fullName, setFullName] = useState('Rahul Sah');
   const [email, setEmail] = useState('');
@@ -119,6 +122,15 @@ export default function AdminProfileView() {
           const docSnap = await getDoc(docRef);
           if (docSnap.exists()) {
             const data = docSnap.data();
+            const rawAdminId = normalizePermanentUserId(data.permanentAdminId || data.adminId || '');
+            const canonicalAdminId = /^ADM[A-Z0-9]{4,8}$/i.test(rawAdminId) ? rawAdminId.toUpperCase() : 'ADM000001';
+            setAdminId(canonicalAdminId);
+            if (data.permanentAdminId !== canonicalAdminId || data.adminId !== canonicalAdminId) {
+              updateDoc(docRef, {
+                permanentAdminId: canonicalAdminId,
+                adminId: canonicalAdminId,
+              }).catch(() => {});
+            }
             setFullName(data.fullName || data.name || 'Rahul Sah');
             setPhone(data.phone || '');
             setDob(data.dob || '');
@@ -132,6 +144,15 @@ export default function AdminProfileView() {
             } else {
               setPasswordLastChanged('Unknown');
             }
+          } else {
+            setAdminId('ADM000001');
+            setDoc(docRef, {
+              permanentAdminId: 'ADM000001',
+              adminId: 'ADM000001',
+              role: 'admin',
+              email: auth.currentUser.email || '',
+              fullName: 'Rahul Sah',
+            }, { merge: true }).catch(() => {});
           }
         } catch (e) {
           console.error("Error fetching admin profile", e);
@@ -423,6 +444,20 @@ export default function AdminProfileView() {
                <span className="bg-white border-primary text-primary text-[10px] uppercase font-black tracking-widest px-2.5 py-1 rounded-full border border-gray-200 shadow-sm w-max">
                  ADMIN
                </span>
+               <button
+                 type="button"
+                 onClick={() => {
+                   navigator.clipboard.writeText(adminId);
+                   setCopiedId(true);
+                   showToast(`Copied Unique User ID: ${adminId}`);
+                   setTimeout(() => setCopiedId(false), 2000);
+                 }}
+                 className="inline-flex items-center gap-1.5 bg-amber-400/20 hover:bg-amber-400/30 text-amber-200 border border-amber-300/40 text-xs font-mono font-black tracking-wider px-3 py-1 rounded-full transition-colors cursor-pointer w-max"
+                 title="Click to copy your Permanent Login User ID"
+               >
+                 <span>USER ID: {adminId}</span>
+                 {copiedId ? <Check className="w-3.5 h-3.5 text-emerald-300" /> : <Copy className="w-3.5 h-3.5 opacity-80" />}
+               </button>
             </div>
             <p className="text-gray-300 font-medium text-sm mb-4">School Administrator • Shikshantar Academy | Siraha</p>
 
@@ -524,6 +559,10 @@ export default function AdminProfileView() {
              ) : (
                <div className="grid grid-cols-1 md:grid-cols-2 gap-y-6 gap-x-4">
                   <div>
+                    <p className="text-[11px] font-bold text-gray-400 uppercase tracking-wider mb-1">Unique User ID (Login ID)</p>
+                    <p className="text-sm font-mono font-black text-blue-700 bg-blue-50 border border-blue-200 px-2.5 py-1 rounded inline-block">{adminId}</p>
+                  </div>
+                  <div>
                     <p className="text-[11px] font-bold text-gray-400 uppercase tracking-wider mb-1">Full Name</p>
                     <p className="text-sm font-bold text-gray-900">{fullName}</p>
                   </div>
@@ -543,7 +582,7 @@ export default function AdminProfileView() {
                      <p className="text-[11px] font-bold text-gray-400 uppercase tracking-wider mb-1">Gender</p>
                      <p className="text-sm font-bold text-gray-900">{gender}</p>
                   </div>
-                  <div>
+                  <div className="col-span-full">
                     <p className="text-[11px] font-bold text-gray-400 uppercase tracking-wider mb-1">Address</p>
                     <p className="text-sm font-bold text-gray-900">{address || '-'}</p>
                   </div>
@@ -566,8 +605,8 @@ export default function AdminProfileView() {
                  <span className="text-xs font-bold border-primary text-primary bg-blue-50 border border-blue-100 px-2 py-0.5 rounded uppercase">Admin</span>
                </div>
                <div>
-                 <p className="text-[11px] font-bold text-gray-400 uppercase tracking-wider mb-1">Employee ID</p>
-                 <p className="text-sm font-bold text-gray-900">EMP-001</p>
+                 <p className="text-[11px] font-bold text-gray-400 uppercase tracking-wider mb-1">Permanent User ID</p>
+                 <p className="text-sm font-mono font-black text-gray-900">{adminId}</p>
                </div>
                <div>
                  <p className="text-[11px] font-bold text-gray-400 uppercase tracking-wider mb-1">Position</p>

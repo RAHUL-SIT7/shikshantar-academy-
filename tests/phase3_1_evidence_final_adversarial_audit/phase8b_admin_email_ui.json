@@ -1,0 +1,12 @@
+{
+  "overflowMap": {
+    "admin_bulk_desktop_1440x900": 0,
+    "admin_bulk_laptop_1280x800": 0,
+    "admin_bulk_tablet_768x1024": 0,
+    "admin_bulk_mobile_390x844": 0,
+    "admin_bulk_small_mobile_360x800": 0
+  },
+  "overlapObservations": [],
+  "logoEnabledOk": true,
+  "logoBlockedAltOk": true
+}

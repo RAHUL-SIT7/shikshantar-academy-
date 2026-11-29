@@ -1,0 +1,300 @@
+{
+  "generatedAt": "2026-11-28T04:57:24.726Z",
+  "environment": "ISOLATED_LOCAL_EMULATOR_AND_LOOPBACK_SMTP_ONLY",
+  "externalEmailsSent": 0,
+  "realParentsContacted": 0,
+  "initialEnvPresence": {
+    "SMTP_HOST": false,
+    "SMTP_PORT": false,
+    "SMTP_USER": false,
+    "SMTP_PASSWORD": false,
+    "SMTP_PASS": false,
+    "SMTP_SECURE": false,
+    "SMTP_FROM": false,
+    "SMTP_FROM_RESULTS": false,
+    "RESEND_API_KEY": false,
+    "SENDGRID_API_KEY": false,
+    "MAILGUN_API_KEY": false,
+    "APP_URL": true,
+    "VERCEL": false,
+    "FIREBASE_SERVICE_ACCOUNT_KEY": false
+  },
+  "summaryCounts": {
+    "total": 16,
+    "PASS": 9,
+    "WARN": 3,
+    "FAIL": 4,
+    "NOT_IMPLEMENTED": 0
+  },
+  "results": [
+    {
+      "id": "CONFIG-01",
+      "name": "Runtime Email Provider Configuration & Resend Compatibility",
+      "category": "CONFIG",
+      "status": "FAIL",
+      "summary": "Current environment has NO SMTP credentials configured ({\"SMTP_HOST\":false,\"SMTP_USER\":false,\"SMTP_PASSWORD\":false,\"RESEND_API_KEY\":false}). Furthermore, configuring ONLY RESEND_API_KEY (recommended in .env.example) returns configured=true but transportOptions=null, causing BOTH processNotificationOutbox() and /api/results/send-publication-emails to fail as UNCONFIGURED/503.",
+      "evidence": {
+        "initialEnvPresence": {
+          "SMTP_HOST": false,
+          "SMTP_PORT": false,
+          "SMTP_USER": false,
+          "SMTP_PASSWORD": false,
+          "SMTP_PASS": false,
+          "SMTP_SECURE": false,
+          "SMTP_FROM": false,
+          "SMTP_FROM_RESULTS": false,
+          "RESEND_API_KEY": false,
+          "SENDGRID_API_KEY": false,
+          "MAILGUN_API_KEY": false,
+          "APP_URL": true,
+          "VERCEL": false,
+          "FIREBASE_SERVICE_ACCOUNT_KEY": false
+        },
+        "hasAnyLiveEmailEnv": false,
+        "resendOnlyConfigResult": {
+          "configured": true,
+          "hasTransportOptions": false,
+          "resendUsedByResultPipeline": false
+        }
+      }
+    },
+    {
+      "id": "TEST-01",
+      "name": "Publish Result Triggers Outbox & Local SMTP Acceptance",
+      "category": "FUNCTIONAL",
+      "status": "WARN",
+      "summary": "Publish returned HTTP 200, outbox pub_exam_audit_c8a_t1_2082_8_A transitioned PENDING->COMPLETED, local SMTP accepted 2 parent emails. WARN: Provider messageId/SMTP response is discarded (not recorded in publication_email_dispatches or notifications), and on Vercel serverless void processNotificationOutbox() is unawaited with skipOutboxWorker=true.",
+      "evidence": {
+        "httpStatus": 200,
+        "outboxStatus": "COMPLETED",
+        "capturedEmailCount": 2,
+        "notifAEmailStatus": "SENT",
+        "notifBEmailStatus": "SENT",
+        "notifCEmailStatus": "NO_GUARDIAN_EMAIL",
+        "dispatchDocCount": 4,
+        "providerMessageIdRecorded": false
+      }
+    },
+    {
+      "id": "TEST-02",
+      "name": "Correct Recipient (Strictly Parent/Guardian Email, Never Student Login)",
+      "category": "FUNCTIONAL",
+      "status": "PASS",
+      "summary": "Emails routed exclusively to registered guardianEmail addresses; student login emails never received publication mail even when guardianEmail was missing.",
+      "evidence": {
+        "capturedRecipientsRedacted": [
+          [
+            "pa***@audit-sink.test"
+          ],
+          [
+            "pa***@audit-sink.test"
+          ]
+        ],
+        "anyStudentLoginSent": false,
+        "studentWithoutGuardianStatus": "NO_GUARDIAN_EMAIL"
+      }
+    },
+    {
+      "id": "TEST-03",
+      "name": "Correct Email Content (Student, Class, Exam, Academic Year, Privacy)",
+      "category": "FUNCTIONAL",
+      "status": "FAIL",
+      "summary": "Student name=true, guardian=true, exam=true, class=true, login-protected /result link=true, no marks leaked=true. DEFECT: Academic year (\"2082\") is MISSING from subject, text, and HTML in processNotificationOutbox() (server.ts:9594-9596), and HTML greeting awkwardly nests \"Dear Aarav Sharma, your result...\" right beneath \"Dear Ramesh Sharma,\".",
+      "evidence": {
+        "subject": "Academic Result Published: Aarav Sharma — Shikshantar Academy",
+        "hasStudentName": true,
+        "hasGuardianName": true,
+        "hasExamName": true,
+        "hasClass": true,
+        "hasAcademicYear": false,
+        "hasPortalLink": true,
+        "leaksMarksOrGrade": false,
+        "hasDoubleDearBug": true
+      }
+    },
+    {
+      "id": "TEST-04",
+      "name": "Missing Parent Email Handled Safely Without Blocking Class",
+      "category": "FUNCTIONAL",
+      "status": "PASS",
+      "summary": "Student C (empty guardianEmail) safely recorded emailStatus=\"NO_GUARDIAN_EMAIL\" with zero crash and did not block delivery to Students A & B.",
+      "evidence": {
+        "studentCNotificationStatus": "NO_GUARDIAN_EMAIL",
+        "studentCNotificationError": null,
+        "otherStudentsAcceptedCount": 2
+      }
+    },
+    {
+      "id": "TEST-10",
+      "name": "Two Different Students Receive Strictly Isolated Parent Emails",
+      "category": "FUNCTIONAL",
+      "status": "PASS",
+      "summary": "Parent A received ONLY Student A details; Parent B received ONLY Student B details; zero cross-student data leakage.",
+      "evidence": {
+        "aLeaksB": false,
+        "bLeaksA": false
+      }
+    },
+    {
+      "id": "TEST-05",
+      "name": "Invalid Parent Email Safely Rejected Without Crash",
+      "category": "FUNCTIONAL",
+      "status": "WARN",
+      "summary": "Invalid syntax (\"not-an-email-address@@bad\") and placeholder domain (\"@example.com\") caused 0 SMTP attempts and 0 crashes. WARN: Both are silently collapsed into emailStatus=\"NO_GUARDIAN_EMAIL\" with emailError=null rather than recording INVALID_GUARDIAN_EMAIL, making malformed parent emails invisible in diagnostics. Also @shikshantar.edu.np is blocked by PLACEHOLDER_EMAIL_DOMAINS (resolver returned \"\").",
+      "evidence": {
+        "httpStatus": 200,
+        "capturedCount": 0,
+        "invalidSyntaxRecordedStatus": "NO_GUARDIAN_EMAIL",
+        "invalidSyntaxRecordedError": null,
+        "placeholderDomainRecordedStatus": "NO_GUARDIAN_EMAIL",
+        "schoolDomainBlocked": true
+      }
+    },
+    {
+      "id": "TEST-06",
+      "name": "Provider Failure Handled, Logged & Retried",
+      "category": "FUNCTIONAL",
+      "status": "FAIL",
+      "summary": "Publication succeeded (HTTP 200), SMTP 550 rejection was logged on notifications doc (emailStatus=\"FAILED\", emailError=\"Can't send mail - all recipients were rejected: 550 5.1.1 Mailbox unavailable (simulated SMTP rejection)\"), and idempotency lock was released (0 docs). DEFECT: notification_outbox/pub_exam_audit_c7a_t1_2082_7_A was marked status=\"COMPLETED\" with lastError=null and attempts=0, so failed parent emails are NEVER automatically retried by the outbox worker.",
+      "evidence": {
+        "httpStatus": 200,
+        "smtpRejectedAttempts": 1,
+        "notifEmailStatus": "FAILED",
+        "notifEmailError": "Can't send mail - all recipients were rejected: 550 5.1.1 Mailbox unavailable (simulated SMTP rejection)",
+        "idempotencyLockReleased": true,
+        "outboxFinalStatus": "COMPLETED",
+        "outboxAttempts": 0,
+        "outboxLastError": null
+      }
+    },
+    {
+      "id": "TEST-07",
+      "name": "Duplicate Publication Request Prevents Duplicate Emails",
+      "category": "FUNCTIONAL",
+      "status": "PASS",
+      "summary": "Second /api/results/publish rejected with HTTP 409; direct /api/results/send-publication-emails skipped 2/2 via publication_email_dispatches idempotency lock; 0 duplicate emails sent.",
+      "evidence": {
+        "duplicatePublishHttpStatus": 409,
+        "duplicateDirectEmailResponse": {
+          "success": true,
+          "examId": "exam_audit_c8a_t1_2082",
+          "totalSent": 0,
+          "skippedCount": 2,
+          "failedCount": 0,
+          "results": [
+            {
+              "studentId": "SA-2082-001",
+              "email": "pa***@audit-sink.test",
+              "source": "guardian",
+              "status": "SKIPPED_ALREADY_SENT"
+            },
+            {
+              "studentId": "SA-2082-002",
+              "email": "pa***@audit-sink.test",
+              "source": "guardian",
+              "status": "SKIPPED_ALREADY_SENT"
+            }
+          ]
+        },
+        "capturedDuplicateEmails": 0
+      }
+    },
+    {
+      "id": "TEST-09",
+      "name": "Unpublish Result Does Not Trigger Publication Emails",
+      "category": "FUNCTIONAL",
+      "status": "PASS",
+      "summary": "Unpublishing Exam 1 returned HTTP 200 and triggered 0 emails and 0 new outbox events.",
+      "evidence": {
+        "unpublishHttpStatus": 200,
+        "preparationCycleAfterUnpublish": 2,
+        "emailsSentDuringUnpublish": 0
+      }
+    },
+    {
+      "id": "TEST-08",
+      "name": "Republish After Unpublish — Observed Idempotency Behavior",
+      "category": "FUNCTIONAL",
+      "status": "WARN",
+      "summary": "Re-approve (HTTP 200) and republish (HTTP 200) succeeded and reset notification_outbox/pub_exam_audit_c8a_t1_2082_8_A to PENDING->COMPLETED, sending 0 emails. Because publication_email_dispatches is keyed solely by examId+studentUid+email (without preparationCycle) and notifications.emailStatus remains \"SENT\", republish permanently suppresses re-notification even after marks are corrected.",
+      "evidence": {
+        "reapproveHttpStatus": 200,
+        "republishHttpStatus": 200,
+        "outboxStatusAfterRepublish": "COMPLETED",
+        "emailsSentOnRepublish": 0
+      }
+    },
+    {
+      "id": "SEC-01",
+      "name": "Students and Teachers Blocked From Triggering Publication Emails",
+      "category": "SECURITY",
+      "status": "PASS",
+      "summary": "Both /api/results/publish and /api/results/send-publication-emails returned HTTP 403 for student and teacher tokens with 0 emails sent.",
+      "evidence": {
+        "studentPublishStatus": 403,
+        "teacherPublishStatus": 403,
+        "studentDirectEmailStatus": 403,
+        "teacherDirectEmailStatus": 403,
+        "emailsSent": 0
+      }
+    },
+    {
+      "id": "SEC-02",
+      "name": "Unpublished / Draft Exam Cannot Trigger Publication Emails",
+      "category": "SECURITY",
+      "status": "PASS",
+      "summary": "Both /api/results/publish and /api/results/send-publication-emails rejected DRAFT exam with HTTP 400 and 0 emails sent.",
+      "evidence": {
+        "draftPublishStatus": 400,
+        "draftDirectEmailStatus": 400,
+        "emailsSent": 0
+      }
+    },
+    {
+      "id": "SEC-03",
+      "name": "Direct Endpoint Recipient Authority, HTML Escaping & Delivery Status Accuracy",
+      "category": "SECURITY",
+      "status": "FAIL",
+      "summary": "Direct /api/results/send-publication-emails trusted request-body guardianEmail over Firestore /users/{uid} (overrideSent=true), interpolated HTML unescaped (htmlInjected=true), and reported status=\"DELIVERED\" on SMTP acceptance without inbox confirmation (reportsDelivered=true).",
+      "evidence": {
+        "httpStatus": 200,
+        "clientOverrideSucceeded": true,
+        "htmlInjectedUnescaped": true,
+        "reportsMisleadingDelivered": true,
+        "actualRecipientRedacted": [
+          "at***@audit-sink.test"
+        ]
+      }
+    },
+    {
+      "id": "SEC-04",
+      "name": "Zero SMTP Secrets Exposed in Firestore Documents or API Responses",
+      "category": "SECURITY",
+      "status": "PASS",
+      "summary": "Scanned notification_outbox, notifications, publication_email_dispatches, audit_logs, and all API responses: 0 SMTP credential leaks.",
+      "evidence": {
+        "collectionsScanned": [
+          "notification_outbox",
+          "notifications",
+          "publication_email_dispatches",
+          "audit_logs"
+        ],
+        "secretHitsCount": 0,
+        "secretInApiResp": false
+      }
+    },
+    {
+      "id": "SEC-05",
+      "name": "Firestore Rules Protect Outbox, Email Dispatches & Cross-Student Notifications",
+      "category": "SECURITY",
+      "status": "PASS",
+      "summary": "Student blocked (403) from reading notification_outbox, publication_email_dispatches, and Student B notifications; allowed (200) to read own notification.",
+      "evidence": {
+        "studentReadOutboxStatus": 403,
+        "studentReadDispatchStatus": 403,
+        "studentReadOwnNotificationStatus": 200,
+        "studentReadOtherNotificationStatus": 403
+      }
+    }
+  ]
+}

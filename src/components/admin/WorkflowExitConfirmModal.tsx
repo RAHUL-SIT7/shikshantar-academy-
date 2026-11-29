@@ -127,7 +127,7 @@ export const WorkflowExitConfirmModal: React.FC<WorkflowExitConfirmModalProps> =
               type="button"
               disabled={isSavingDraft}
               onClick={onStay}
-              className="px-3.5 py-2 rounded-lg text-xs font-semibold bg-white border border-slate-300 text-slate-700 hover:bg-slate-100 transition-colors disabled:opacity-50"
+              className="erp-btn erp-btn-secondary px-3.5 py-2 rounded-lg text-xs font-semibold"
             >
               {hasUnsavedChanges ? 'Stay & Continue' : 'Stay in Workflow'}
             </button>
@@ -136,8 +136,9 @@ export const WorkflowExitConfirmModal: React.FC<WorkflowExitConfirmModalProps> =
               <button
                 type="button"
                 disabled={isSavingDraft}
+                aria-busy={isSavingDraft}
                 onClick={onSaveAndLeave}
-                className="px-3.5 py-2 rounded-lg text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white inline-flex items-center gap-1.5 transition-colors disabled:opacity-50"
+                className="erp-btn erp-btn-success px-3.5 py-2 rounded-lg text-xs font-bold gap-1.5"
               >
                 {isSavingDraft ? (
                   <>
@@ -155,10 +156,10 @@ export const WorkflowExitConfirmModal: React.FC<WorkflowExitConfirmModalProps> =
               type="button"
               disabled={isSavingDraft}
               onClick={onConfirmExit}
-              className={`px-3.5 py-2 rounded-lg text-xs font-bold text-white inline-flex items-center gap-1.5 transition-colors disabled:opacity-50 ${
+              className={`erp-btn px-3.5 py-2 rounded-lg text-xs font-bold gap-1.5 ${
                 hasUnsavedChanges
-                  ? 'bg-rose-600 hover:bg-rose-700'
-                  : 'bg-slate-900 hover:bg-slate-800'
+                  ? 'erp-btn-danger'
+                  : 'erp-btn-primary'
               }`}
             >
               <LogOut className="w-3.5 h-3.5" />

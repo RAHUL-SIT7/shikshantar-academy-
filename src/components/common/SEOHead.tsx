@@ -164,6 +164,19 @@ export default function SEOHead() {
     updateOrCreateMeta('og:description', config.description);
     updateOrCreateMeta('og:url', config.canonical);
 
+    const updateOrCreateNamedMeta = (name: string, content: string) => {
+      let meta = document.querySelector(`meta[name="${name}"]`);
+      if (!meta) {
+        meta = document.createElement('meta');
+        meta.setAttribute('name', name);
+        document.head.appendChild(meta);
+      }
+      meta.setAttribute('content', content);
+    };
+    updateOrCreateNamedMeta('twitter:title', config.title);
+    updateOrCreateNamedMeta('twitter:description', config.description);
+    updateOrCreateNamedMeta('twitter:url', config.canonical);
+
     // 5. Update Robots meta for private vs public routes
     let robotsMeta = document.querySelector('meta[name="robots"]');
     if (!robotsMeta) {

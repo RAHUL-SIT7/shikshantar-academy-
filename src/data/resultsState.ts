@@ -30,13 +30,31 @@ export interface StudentResult {
     prPass?: number
   }>;
   highestMarks?: Record<string, number>;
+  classAverages?: Record<string, number>;
   totalScore?: number;
   total?: number;
+  totalMarks?: number;
   fullTotal?: number;
-  percentage?: number;
+  percentage?: number | null;
   grade?: string;
-  gpa?: number | string;
-  rank?: number;
+  gpa?: number | string | null;
+  gpaDisplay?: string;
+  gpaDisplayText?: string;
+  overallStatus?: 'PASSED' | 'NG' | 'QUALITATIVE' | 'CAS' | 'INCOMPLETE';
+  resultStatus?: string;
+  isNg?: boolean;
+  failedSubjects?: string[];
+  rank?: number | null;
+  rankAuthorized?: boolean;
+  isHistoricalSnapshot?: boolean;
+  registrationNo?: string;
   published: boolean;
+  publishedAt?: any;
   classTeacherRemark?: string;
+  personalizedRemark?: string;
+  teacherRemark?: string;
+  remarks?: string;
+  behavioralAssessments?: any;
+  traits?: any;
+  templateSnapshot?: any;
 }

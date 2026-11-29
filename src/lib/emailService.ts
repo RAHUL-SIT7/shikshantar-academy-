@@ -48,13 +48,17 @@ export async function sendEmailNotification(
       } catch {}
     }
 
+    const payload: Record<string, any> = {
+      templateParams,
+    };
+    if (customConfig?.toEmail) {
+      payload.toEmail = customConfig.toEmail;
+    }
+
     const res = await fetch('/api/public/dispatch-email', {
       method: 'POST',
       headers,
-      body: JSON.stringify({
-        templateParams,
-        toEmail: customConfig?.toEmail || templateParams.to_email || 'academyshikshantar@gmail.com',
-      }),
+      body: JSON.stringify(payload),
     });
 
     const data = await res.json().catch(() => ({}));

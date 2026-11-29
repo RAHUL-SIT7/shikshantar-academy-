@@ -1,0 +1,196 @@
+{
+  "stage": "stage8_grade8a_notification_workflow",
+  "scenario": "Grade 8-A — First Terminal Examination",
+  "timestamp": "2026-11-28T13:42:34.683Z",
+  "total": 26,
+  "passed": 26,
+  "failed": 0,
+  "forbiddenNetworkHits": [],
+  "consoleErrors": [
+    "[teacher-b console.error] Failed to load resource: the server responded with a status of 503 (Service Unavailable)"
+  ],
+  "checks": [
+    {
+      "id": "S8-01-ADMIN-UI-LOGIN",
+      "category": "WORKFLOW",
+      "description": "Admin logs in through the actual /login UI against Firebase Auth Emulator",
+      "passed": true,
+      "detail": "path=/"
+    },
+    {
+      "id": "S8-02-ADMIN-OPENS-G8A-FIRST-TERMINAL-PREP",
+      "category": "WORKFLOW",
+      "description": "Admin opens Result Preparation for Grade 8-A, First Terminal (4 configured subjects: Mathematics, Science, English, Social Studies)",
+      "passed": true,
+      "detail": "examId=FIRST_TERMINAL_8_A_2083, httpStatus=200, cycle=1"
+    },
+    {
+      "id": "S8-03-ASSIGNED-TEACHERS-RECEIVE-PREP-NOTIFS",
+      "category": "WORKFLOW",
+      "description": "Only assigned Class Teacher A (Mathematics, Science) and Subject Teacher B (English, Social Studies) receive RESULT_PREP_REQUIRED notifications",
+      "passed": true,
+      "detail": "teacherA(count=1, subjects=[\"Mathematics\",\"Science\"], isCT=true), teacherB(count=1, subjects=[\"English\",\"Social Studies\"])"
+    },
+    {
+      "id": "S8-04-UNRELATED-TEACHERS-AND-STUDENTS-EXCLUDED",
+      "category": "WORKFLOW",
+      "description": "Unrelated Grade 9 Teacher and Grade 8 Student accounts receive zero RESULT_PREP_REQUIRED notifications (client spoofed recipientUids ignored)",
+      "passed": true,
+      "detail": "unrelatedTeacherCount=0, studentCount=0, adminSelfPrepCount=0"
+    },
+    {
+      "id": "S8-22-NEG-REPEATED-PREPARATION-INITIALIZATION",
+      "category": "NEGATIVE_EDGE",
+      "description": "Repeated preparation initialization and notify-teachers-initialized calls within Cycle 1 keep preparationCycle=1 and create zero duplicate notifications",
+      "passed": true,
+      "detail": "cycle=1, totalPrepNotifs=2"
+    },
+    {
+      "id": "S8-23-NEG-UNAUTHORIZED-TEACHER-NOTIFICATION-ACCESS",
+      "category": "NEGATIVE_EDGE",
+      "description": "Firestore security rules block Unrelated Teacher, Teacher B, and Students from reading Teacher A notification (403) while allowing Teacher A (200)",
+      "passed": true,
+      "detail": "unrelatedRead=403, teacherBRead=403, student1Read=403, teacherAOwnRead=200"
+    },
+    {
+      "id": "S8-24-NEG-UNAUTHORIZED-NOTIFICATION-READ-WRITE",
+      "category": "NEGATIVE_EDGE",
+      "description": "Firestore security rules block client notification creation (403), cross-teacher mark-read (403), title/field tampering (403), and notification deletion (403)",
+      "passed": true,
+      "detail": "create=403, crossUpdate=403, tamperTitle=403, delete=403"
+    },
+    {
+      "id": "S8-05-TEACHERS-SEE-ASSIGNED-SUBJECT-TASKS",
+      "category": "WORKFLOW",
+      "description": "Teacher A sees assigned Mathematics & Science tasks and Teacher B sees assigned English & Social Studies tasks in UI notification bell and Result Preparation",
+      "passed": true,
+      "detail": "teacherASeesMathSci=true, teacherBSeesEngSoc=true, examInDashboard=true"
+    },
+    {
+      "id": "S8-18-NEG-FAILED-AUTOSAVE-AND-UNSAVED-LOCAL-MARKS",
+      "category": "NEGATIVE_EDGE",
+      "description": "Failed autosave (HTTP 503) and unsaved local DOM marks do not persist to Firestore, and submitting an unsaved subject is rejected with 400",
+      "passed": true,
+      "detail": "intercepted503=true, persistedDocs=0, submitUnsavedStatus=400"
+    },
+    {
+      "id": "S8-06-TEACHER-A-SUBMITS-ASSIGNED-SUBJECTS",
+      "category": "WORKFLOW",
+      "description": "Teacher A saves and submits assigned Mathematics and Science marks for Grade 8-A",
+      "passed": true,
+      "detail": "saveMath=200, saveSci=200, subMath=200, subSci=200"
+    },
+    {
+      "id": "S8-07-NO-ADMIN-READY-WHILE-TEACHER-B-PENDING",
+      "category": "WORKFLOW",
+      "description": "Admin does NOT receive CLASS_RESULT_READY while Teacher B still has pending required subjects (English, Social Studies)",
+      "passed": true,
+      "detail": "adminReadyCount=0, pendingSubjects=[\"English\",\"Social Studies\"]"
+    },
+    {
+      "id": "S8-19-EDGE-VALID-ZERO-MARKS",
+      "category": "NEGATIVE_EDGE",
+      "description": "Valid zero mark (0) in English Theory is persisted authoritatively (thMarks=0, isIncomplete=false) and accepted by submit-subject",
+      "passed": true,
+      "detail": "stu1EngThMarks=0, isIncomplete=false"
+    },
+    {
+      "id": "S8-20-EDGE-VALID-AB-STATUS",
+      "category": "NEGATIVE_EDGE",
+      "description": "Valid AB (Absent) status in English Theory is persisted authoritatively (thMarks=\"AB\", isIncomplete=false) and accepted by submit-subject",
+      "passed": true,
+      "detail": "stu2EngThMarks=\"AB\", isIncomplete=false"
+    },
+    {
+      "id": "S8-17-NEG-MISSING-REQUIRED-SUBJECT",
+      "category": "NEGATIVE_EDGE",
+      "description": "When 1 required subject (Social Studies) is still missing/unsubmitted (3 of 4 submitted), pendingSubjects=[\"Social Studies\"] and zero CLASS_RESULT_READY notifications are emitted",
+      "passed": true,
+      "detail": "adminReadyCount=0, pendingSubjects=[\"Social Studies\"]"
+    },
+    {
+      "id": "S8-08-TEACHER-B-SUBMITS-REMAINING-SUBJECTS",
+      "category": "WORKFLOW",
+      "description": "Teacher B saves and submits remaining required subjects (English and Social Studies)",
+      "passed": true,
+      "detail": "subEng=200, saveSoc=200, subSoc=200"
+    },
+    {
+      "id": "S8-09-BACKEND-VERIFIES-AUTHORITATIVE-PERSISTED-MARKS",
+      "category": "WORKFLOW",
+      "description": "Backend authoritatively verifies all 8 student-subject result docs and all 4 subjectStatus entries are SUBMITTED with 0 pendingSubjects",
+      "passed": true,
+      "detail": "persistedResultDocs=8, all4Submitted=true, pending=[]"
+    },
+    {
+      "id": "S8-10-ADMIN-RECEIVES-EXACTLY-ONE-CLASS-RESULT-READY",
+      "category": "WORKFLOW",
+      "description": "Admin receives exactly one CLASS_RESULT_READY notification (\"Class Result Ready to Publish\") when all required subjects are submitted",
+      "passed": true,
+      "detail": "count=1, title=\"Class Result Ready to Publish\", link=\"/admin?tab=prep&examId=FIRST_TERMINAL_8_A_2083\""
+    },
+    {
+      "id": "S8-11-REFRESH-AND-REPEAT-EVENT-IDEMPOTENCY",
+      "category": "WORKFLOW",
+      "description": "Repeating subject submissions and subject review approvals produces zero duplicate CLASS_RESULT_READY or RESULT_PREP_REQUIRED notifications",
+      "passed": true,
+      "detail": "prepNotifs=2, readyNotifs=1"
+    },
+    {
+      "id": "S8-21-NEG-DUPLICATE-EVENT-DELIVERY",
+      "category": "NEGATIVE_EDGE",
+      "description": "Duplicate event delivery uses deterministic SHA-256 notificationId and maintains exactly 1 CLASS_RESULT_READY document in Firestore",
+      "passed": true,
+      "detail": "notificationId=8c8d6d2bed33de269db8f9664d1dd643d3451da1201ed4b65cfdbe8e6b4174e8, count=1"
+    },
+    {
+      "id": "S8-13-ADMIN-CLICK-NOTIFICATION-NAVIGATES-TO-REVIEW",
+      "category": "WORKFLOW",
+      "description": "Clicking the Admin \"Class Result Ready to Publish\" notification navigates directly to the Grade 8-A First Terminal exam review screen",
+      "passed": true,
+      "detail": "visible=true, url=http://127.0.0.1:4174/admin?tab=prep&examId=FIRST_TERMINAL_8_A_2083"
+    },
+    {
+      "id": "S8-12-READ-UNREAD-PERSISTS-AFTER-REFRESH-AND-RELOGIN",
+      "category": "WORKFLOW",
+      "description": "Notification read/unread state persists in Firestore and UI across page refresh and full re-login",
+      "passed": true,
+      "detail": "adminReadAfterReload=true, adminReadAfterRelogin=true, teacherBRead=true"
+    },
+    {
+      "id": "S8-14-ADMIN-CAN-REVIEW-NOT-AUTO-PUBLISHED",
+      "category": "WORKFLOW",
+      "description": "All subjects are ready for Admin review (status=READY_FOR_REVIEW), but the exam is NOT automatically published (published=false, students see 0 published results)",
+      "passed": true,
+      "detail": "examPublished=false, examStatus=READY_FOR_REVIEW, stu1ResultsBeforePub=0"
+    },
+    {
+      "id": "S8-15-ADMIN-EXPLICITLY-PUBLISHES",
+      "category": "WORKFLOW",
+      "description": "Teacher publication attempt is blocked (403), and Admin explicitly approves and publishes Grade 8-A First Terminal",
+      "passed": true,
+      "detail": "teacherPublishStatus=403, approveExam=200, adminPublish=200, published=true"
+    },
+    {
+      "id": "S8-16-STUDENTS-ACCESS-ONLY-OWN-PUBLISHED-RESULTS",
+      "category": "WORKFLOW",
+      "description": "After explicit Admin publication, Grade 8 Student 1 and Student 2 can each access only their own published results in UI and API (cross-student queries rejected 403)",
+      "passed": true,
+      "detail": "stu1Count=1, stu1Cross=403, stu2Count=1, stu2Cross=403"
+    },
+    {
+      "id": "S8-25-EDGE-NEW-PREP-CYCLE-AFTER-UNPUBLISH-REOPEN",
+      "category": "NEGATIVE_EDGE",
+      "description": "Authorized unpublish + reopen increments preparationCycle from 1 to 2, creates 2 new Cycle 2 teacher notifications, and preserves Cycle 1 notification history",
+      "passed": true,
+      "detail": "newCycle=2, cycle1Notifs=2, cycle2Notifs=2"
+    },
+    {
+      "id": "S8-26-SECURITY-PAYLOAD-PRIVACY-AND-ZERO-EXTERNAL",
+      "category": "SECURITY",
+      "description": "Notification payloads expose zero student marks/PII, zero external emails/SMS/WhatsApp were sent, zero production network requests occurred, and zero Firestore assertion errors occurred",
+      "passed": true,
+      "detail": "exposesMarksInNotifs=false, sentExternal=0, forbiddenHits=0, assertionErrors=0"
+    }
+  ]
+}

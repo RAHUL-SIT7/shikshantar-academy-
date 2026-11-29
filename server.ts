@@ -18,10 +18,28 @@ import {
   getSmtpTransportConfig,
   isSmtpAuthError,
   resolveResultNotificationRecipientEmail,
+  buildResultPublicationEmailContent,
+  buildParentResultDigestEmailContent,
+  dispatchResultPublicationEmail,
+  OFFICIAL_RESULTS_SENDER_EMAIL,
+  OFFICIAL_SCHOOL_NAME_NE,
+  OFFICIAL_SCHOOL_NAME_EN,
+  OFFICIAL_SCHOOL_ADDRESS_NE,
+  OFFICIAL_SCHOOL_ADDRESS_EN,
+  resolveOfficialEmailLogoUrl,
+  resolveCanonicalExamCycleKey,
   getFirebaseAdminCredential,
   isFirestoreCredentialUnavailableError,
-  hasValidFirebaseIdTokenFormat
+  hasValidFirebaseIdTokenFormat,
+  isAllowedOriginUrl
 } from './api/_lib/auth.js';
+import {
+  processParentDigestForExams,
+  extractCanonicalYear,
+  sha256Hex,
+  NON_ELIGIBLE_STUDENT_STATUSES,
+  NON_ELIGIBLE_ENROLLMENT_STATUSES
+} from './api/_lib/parentDigestEngine.js';
 import {
   hybridGetDoc,
   hybridSetDoc,
@@ -60,7 +78,17 @@ function parseCookieHeader(req: Request): Record<string, string> {
   return parsed;
 }
 
-const statelessOtpAttempts = new Map<string, { attempts: number; locked: boolean; expiresAtMs: number }>();
+const statelessOtpAttempts = new Map<string, { attempts: number; locked: boolean; used?: boolean; expiresAtMs: number }>();
+
+function getRealClientIp(req: Request): string {
+  const cfIp = req.headers['cf-connecting-ip'];
+  if (typeof cfIp === 'string' && cfIp.trim()) return cfIp.trim();
+  const vercelIp = req.headers['x-vercel-forwarded-for'];
+  if (typeof vercelIp === 'string' && vercelIp.trim()) return vercelIp.split(',')[0].trim();
+  const forwarded = req.headers['x-forwarded-for'];
+  if (typeof forwarded === 'string' && forwarded.trim()) return forwarded.split(',')[0].trim();
+  return req.ip || req.socket.remoteAddress || '127.0.0.1';
+}
 
 async function syncUserSessionState(
   db: FirebaseFirestore.Firestore,
@@ -114,6 +142,12 @@ async function syncUserSessionState(
 }
 
 function loadServerFirebaseConfig(): { projectId: string; firestoreDatabaseId: string } {
+  if (process.env.USE_FIREBASE_EMULATOR === 'true' && process.env.GCLOUD_PROJECT) {
+    return {
+      projectId: String(process.env.GCLOUD_PROJECT).trim(),
+      firestoreDatabaseId: '(default)'
+    };
+  }
   try {
     const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
     if (fs.existsSync(configPath)) {
@@ -162,8 +196,11 @@ import {
 import {
   calculateSubjectResult,
   calculateAggregateResult,
-  validateMarkValue
+  validateMarkValue,
+  computeMinPassMarks,
+  isValidSchoolClass
 } from './src/lib/nepalGradingEngine.js';
+import { resolveStudentRemark } from './src/lib/studentRemarksEngine.js';
 import { normalizeClass, getClassConfiguredSubjects, resolveSubjectTeachersForClass, generateAssignmentKey } from './src/lib/teacherAssignmentEngine.js';
 
 try {
@@ -454,8 +491,9 @@ async function notifyTeachersOfExamInitialization(
     initiatorUid: string;
     initiatorName: string;
     initiatorRole: string;
+    preparationCycle?: number;
   }
-): Promise<{ notifiedCount: number; teacherUids: string[] }> {
+): Promise<{ notifiedCount: number; teacherUids: string[]; sentExternal: number }> {
   const {
     examId,
     examTitle,
@@ -464,7 +502,8 @@ async function notifyTeachersOfExamInitialization(
     normYear,
     initiatorUid,
     initiatorName,
-    initiatorRole
+    initiatorRole,
+    preparationCycle = 1
   } = params;
 
   const teachersSnap = await db
@@ -473,11 +512,12 @@ async function notifyTeachersOfExamInitialization(
     .get();
 
   const notifiedUids: string[] = [];
+  let sentExternal = 0;
   const nowIso = new Date().toISOString();
   const sectionLabel = normSec && normSec.toLowerCase() !== 'all' ? ` (Section ${normSec})` : '';
   const initiatorLabel = initiatorRole === 'admin' ? `Admin (${initiatorName})` : `Class Teacher (${initiatorName})`;
 
-  // Teacher emails are disabled by default to avoid irritating email spam; in-portal bell + app/PWA notifications deliver immediately.
+  // External emails deferred by policy unless explicitly enabled; portal bell delivers immediately.
   const sendOptionalTeacherInitEmail = process.env.ENABLE_TEACHER_INIT_EMAIL === 'true';
   const smtpConfig = sendOptionalTeacherInitEmail
     ? getSmtpTransportConfig()
@@ -496,7 +536,7 @@ async function notifyTeachersOfExamInitialization(
 
     const notificationId = crypto
       .createHash('sha256')
-      .update(JSON.stringify(['EXAM_INITIALIZED', examId, tDoc.id]))
+      .update(JSON.stringify(['RESULT_PREP_REQUIRED', examId, preparationCycle, tDoc.id]))
       .digest('hex');
 
     const notifRef = db.collection('notifications').doc(notificationId);
@@ -514,8 +554,8 @@ async function notifyTeachersOfExamInitialization(
     }
 
     const detailSuffix = roleDetailParts.length > 0 ? ` [${roleDetailParts.join(' | ')}]` : '';
-    const title = `Marks Entry Opened — ${examTitle} (Class ${normClass}${normSec && normSec.toLowerCase() !== 'all' ? `-${normSec}` : ''})`;
-    const message = `${initiatorLabel} initialized ${examTitle} for Class ${normClass}${sectionLabel} (${normYear}). Please prepare and enter marks for your assigned subjects.${detailSuffix}`;
+    const title = `Result Preparation Opened — ${examTitle} (Class ${normClass}${normSec && normSec.toLowerCase() !== 'all' ? `-${normSec}` : ''})`;
+    const message = `${initiatorLabel} opened ${examTitle} for Class ${normClass}${sectionLabel} (${normYear} BS, Cycle ${preparationCycle}). Please prepare and submit marks for your assigned subjects.${detailSuffix}`;
 
     let emailStatus = 'DEFERRED_BY_POLICY';
     if (sendOptionalTeacherInitEmail && transporter) {
@@ -530,6 +570,7 @@ async function notifyTeachersOfExamInitialization(
             text: message
           });
           emailStatus = 'SENT';
+          sentExternal++;
         } catch {
           emailStatus = 'FAILED';
         }
@@ -540,13 +581,14 @@ async function notifyTeachersOfExamInitialization(
       notificationId,
       recipientUid: tDoc.id,
       recipientRole: 'teacher',
-      type: 'MARKS_SUBMISSION_OPEN',
-      eventType: 'EXAM_INITIALIZED',
+      type: 'RESULT_PREP_REQUIRED',
+      eventType: 'RESULT_PREP_REQUIRED',
       eventId: examId,
       examId,
+      preparationCycle,
       title,
       message,
-      link: '/admin?tab=prep',
+      link: `/admin?tab=prep&examId=${encodeURIComponent(examId)}`,
       classId: normClass,
       sectionId: normSec || 'A',
       academicYearId: normYear,
@@ -555,6 +597,7 @@ async function notifyTeachersOfExamInitialization(
         examTitle,
         subjects: assignment.subjects,
         isClassTeacher: assignment.isClassTeacher,
+        preparationCycle,
         initiatedByUid: initiatorUid,
         initiatedByName: initiatorName,
         initiatedByRole: initiatorRole
@@ -571,8 +614,192 @@ async function notifyTeachersOfExamInitialization(
 
   return {
     notifiedCount: notifiedUids.length,
-    teacherUids: notifiedUids
+    teacherUids: notifiedUids,
+    sentExternal
   };
+}
+
+async function notifyAdminsIfAllSubjectsReady(
+  db: FirebaseFirestore.Firestore,
+  params: { examId: string; expectedSubjects?: string[] }
+): Promise<{ ready: boolean; notifiedCount: number; pendingSubjects: string[] }> {
+  const { examId, expectedSubjects } = params;
+  const examSnap = await db.collection('exams').doc(examId).get();
+  if (!examSnap.exists) {
+    return { ready: false, notifiedCount: 0, pendingSubjects: [] };
+  }
+
+  const examData = examSnap.data() || {};
+  if (examData.published === true || examData.status === 'PUBLISHED') {
+    return { ready: false, notifiedCount: 0, pendingSubjects: [] };
+  }
+
+  const normClass = normalizeClass(String(examData.canonicalClassId || examData.class || '')).trim();
+  const normSec = getCanonicalSection(examData.canonicalSectionId || examData.section || 'A');
+  const rawYear = String(examData.canonicalAcademicYearId || examData.academicYear || '').trim();
+  const normYear = parseAndValidateAcademicYear(rawYear) || rawYear;
+  const preparationCycle = Number(examData.preparationCycle || 1);
+  const examTitle = String(examData.name || examData.examType || 'Examination').trim();
+
+  // Resolve configured enabled subjects authoritatively
+  let configuredSubjects: string[] = [];
+  if (Array.isArray(examData.subjectConfigs) && examData.subjectConfigs.length > 0) {
+    configuredSubjects = examData.subjectConfigs
+      .filter((sc: any) => sc.enabled !== false)
+      .map((sc: any) => String(sc.subjectName || sc.subjectKey || '').trim())
+      .filter(Boolean);
+  } else {
+    try {
+      const customSnap = await db.collection('custom_subjects').get();
+      const customList: any[] = customSnap.docs.map(d => ({ id: d.id, ...(d.data() || {}) }));
+      configuredSubjects = getClassConfiguredSubjects(normClass, customList);
+    } catch {
+      configuredSubjects = [];
+    }
+    if (configuredSubjects.length === 0 && Array.isArray(expectedSubjects) && expectedSubjects.length > 0) {
+      configuredSubjects = expectedSubjects.map(s => String(s || '').trim()).filter(Boolean);
+    }
+  }
+
+  if (configuredSubjects.length === 0) {
+    return { ready: false, notifiedCount: 0, pendingSubjects: [] };
+  }
+
+  // Resolve eligible student UIDs
+  const yearPolicy = normYear ? await resolveAcademicYearPolicy(db, normYear) : { currentAcademicYear: '2083' };
+  const [enrollSnap, usersSnap, resultsSnap] = await Promise.all([
+    db.collection('student_enrollments').get(),
+    db.collection('users').where('role', '==', 'student').get(),
+    db.collection('results').where('examId', '==', examId).get()
+  ]);
+
+  const eligible = filterEligibleStudentsFromRaw({
+    academicYear: normYear || '2083',
+    currentAcademicYear: yearPolicy.currentAcademicYear,
+    className: normClass,
+    section: normSec,
+    enrollmentDocs: enrollSnap.docs.map(d => ({ id: d.id, data: d.data() })),
+    userDocs: usersSnap.docs.map(d => ({ id: d.id, data: d.data() }))
+  });
+
+  const targetUids: string[] = (eligible.students || []).map((s: any) => s.studentUid).filter(Boolean);
+  const resultIndex = new Map<string, any>();
+  for (const rDoc of resultsSnap.docs) {
+    const rd = rDoc.data() || {};
+    const uid = String(rd.studentUid || rd.studentId || '').trim();
+    const sKey = String(rd.subject || rd.subjectKey || '').trim().toLowerCase();
+    if (uid && sKey) {
+      resultIndex.set(`${uid}::${sKey}`, rd);
+    }
+  }
+
+  const subjectStatusMap = examData.subjectStatus || {};
+  const pendingSubjects: string[] = [];
+
+  for (const subj of configuredSubjects) {
+    const statusEntry = subjectStatusMap[subj] || Object.entries(subjectStatusMap).find(([k]) => k.trim().toLowerCase() === subj.toLowerCase())?.[1];
+    const wfStatus = String((statusEntry as any)?.status || 'NOT_STARTED').toUpperCase();
+    const isSubmittedState = wfStatus === 'SUBMITTED' || wfStatus === 'RESUBMITTED' || wfStatus === 'APPROVED';
+
+    if (!isSubmittedState) {
+      pendingSubjects.push(subj);
+      continue;
+    }
+
+    if (targetUids.length === 0) {
+      pendingSubjects.push(subj);
+      continue;
+    }
+
+    const subjLower = subj.toLowerCase();
+    const subjCompact = subj.replace(/\s+/g, '').toLowerCase();
+    let allStudentsComplete = true;
+    for (const uid of targetUids) {
+      const rd = resultIndex.get(`${uid}::${subjLower}`) || resultIndex.get(`${uid}::${subjCompact}`);
+      if (!rd || rd.isIncomplete === true) {
+        allStudentsComplete = false;
+        break;
+      }
+      const hasTh = rd.hasTh !== false && (rd.thFull === undefined || Number(rd.thFull) > 0);
+      const hasPr = rd.hasPr === true && Number(rd.prFull || 0) > 0;
+      const thValid = !hasTh || (rd.thMarks !== null && rd.thMarks !== undefined && rd.thMarks !== '');
+      const prValid = !hasPr || (rd.prMarks !== null && rd.prMarks !== undefined && rd.prMarks !== '');
+      if (!thValid || !prValid) {
+        allStudentsComplete = false;
+        break;
+      }
+    }
+
+    if (!allStudentsComplete) {
+      pendingSubjects.push(subj);
+    }
+  }
+
+  if (pendingSubjects.length > 0) {
+    return { ready: false, notifiedCount: 0, pendingSubjects };
+  }
+
+  // All configured subjects are submitted with complete persisted marks -> Notify Admins idempotently (NEVER auto-publish!)
+  const adminsSnap = await db
+    .collection('users')
+    .where('role', 'in', ['admin', 'ADMIN', 'Admin', 'super_admin', 'superadmin'])
+    .get();
+
+  const nowIso = new Date().toISOString();
+  const secLabel = normSec && normSec.toLowerCase() !== 'all' ? `-${normSec}` : '';
+  const title = 'Class Result Ready to Publish';
+  const message = `All ${configuredSubjects.length} subjects for ${examTitle} (Class ${normClass}${secLabel}, ${normYear} BS) have complete submitted marks. Ready for Admin review and explicit publication.`;
+  let notifiedCount = 0;
+
+  for (const adminDoc of adminsSnap.docs) {
+    const aData = adminDoc.data() || {};
+    if (aData.isDeleted === true || isUserProfileInactive(aData)) continue;
+
+    const notificationId = crypto
+      .createHash('sha256')
+      .update(JSON.stringify(['CLASS_RESULT_READY', examId, preparationCycle, adminDoc.id]))
+      .digest('hex');
+
+    const notifRef = db.collection('notifications').doc(notificationId);
+    const existing = await notifRef.get();
+    if (existing.exists) {
+      notifiedCount++;
+      continue;
+    }
+
+    await notifRef.set({
+      notificationId,
+      recipientUid: adminDoc.id,
+      recipientRole: 'admin',
+      type: 'CLASS_RESULT_READY',
+      eventType: 'CLASS_RESULT_READY',
+      eventId: examId,
+      examId,
+      preparationCycle,
+      title,
+      message,
+      link: `/admin?tab=prep&examId=${encodeURIComponent(examId)}`,
+      classId: normClass,
+      sectionId: normSec || 'A',
+      academicYearId: normYear,
+      academicYear: normYear,
+      metadata: {
+        examTitle,
+        subjectCount: configuredSubjects.length,
+        studentCount: targetUids.length,
+        preparationCycle,
+        autoPublished: false
+      },
+      read: false,
+      readAt: null,
+      emailStatus: 'DEFERRED_BY_POLICY',
+      createdAt: nowIso,
+      updatedAt: nowIso
+    });
+    notifiedCount++;
+  }
+
+  return { ready: true, notifiedCount, pendingSubjects: [] };
 }
 
 interface AcademicYearPolicyResult {
@@ -669,28 +896,24 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
 
   app.disable('x-powered-by');
 
-  app.use((_req: Request, res: Response, next: NextFunction) => {
+  app.use((req: Request, res: Response, next: NextFunction) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    if (req.path.startsWith('/api/')) {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+      res.setHeader('Pragma', 'no-cache');
+    }
     next();
   });
 
   app.use((req: Request, res: Response, next: NextFunction) => {
     const origin = req.headers.origin;
-    if (origin) {
-      const isAllowed =
-        origin.startsWith('http://localhost:') ||
-        origin.startsWith('https://localhost:') ||
-        origin.startsWith('http://127.0.0.1:') ||
-        origin.endsWith('.run.app') ||
-        origin.endsWith('.vercel.app') ||
-        origin.includes('shikshantaracademy.edu.np');
-      if (isAllowed) {
-        res.setHeader('Access-Control-Allow-Origin', origin);
-        res.setHeader('Vary', 'Origin');
-        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Operation-ID');
-      }
+    if (origin && isAllowedOriginUrl(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Operation-ID, X-Shikshantar-Session-Id, X-Shikshantar-Device-Token');
     }
     if (req.method === 'OPTIONS') {
       return res.sendStatus(204);
@@ -704,9 +927,14 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
 
   function rateLimiter(limit: number, windowMs: number) {
     return (req: Request, res: Response, next: NextFunction) => {
-      const ip = req.ip || req.socket.remoteAddress || 'unknown';
+      const ip = getRealClientIp(req);
       const key = `${req.path}_${ip}`;
       const now = Date.now();
+      if (rateLimitMap.size > 2000) {
+        for (const [k, v] of rateLimitMap.entries()) {
+          if (now > v.resetTime) rateLimitMap.delete(k);
+        }
+      }
       const entry = rateLimitMap.get(key);
 
       if (!entry || now > entry.resetTime) {
@@ -1137,27 +1365,32 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
 
       const db = getAdminDb();
       const nowMs = getEffectiveNowMs(req);
-      const forwarded = req.headers['x-forwarded-for'];
-      const clientIp = typeof forwarded === 'string' ? forwarded.split(',')[0].trim() : (req.ip || req.socket.remoteAddress || '127.0.0.1');
+      const clientIp = getRealClientIp(req);
 
       const acctKey = `login_acct_${crypto.createHash('sha256').update(normIdentifier).digest('hex').slice(0, 32)}`;
       const ipKey = `login_ip_${crypto.createHash('sha256').update(clientIp).digest('hex').slice(0, 32)}`;
 
       let acctData: Record<string, any> = {};
       let ipData: Record<string, any> = {};
-      try {
-        const [acctSnap, ipSnap] = await Promise.all([
-          db.collection('security_rate_limits').doc(acctKey).get(),
-          db.collection('security_rate_limits').doc(ipKey).get()
-        ]);
-        acctData = acctSnap.exists ? (acctSnap.data() || {}) : {};
-        ipData = ipSnap.exists ? (ipSnap.data() || {}) : {};
-      } catch (dbErr) {
-        if (isFirestoreCredentialUnavailableError(dbErr)) {
-          acctData = memoryLoginLimits.get(acctKey) || {};
-          ipData = memoryLoginLimits.get(ipKey) || {};
-        } else {
-          throw dbErr;
+      if (shouldSkipAdminFirestore()) {
+        acctData = memoryLoginLimits.get(acctKey) || {};
+        ipData = memoryLoginLimits.get(ipKey) || {};
+      } else {
+        try {
+          const [acctSnap, ipSnap] = await Promise.all([
+            db.collection('security_rate_limits').doc(acctKey).get(),
+            db.collection('security_rate_limits').doc(ipKey).get()
+          ]);
+          acctData = acctSnap.exists ? (acctSnap.data() || {}) : {};
+          ipData = ipSnap.exists ? (ipSnap.data() || {}) : {};
+        } catch (dbErr) {
+          if (isFirestoreCredentialUnavailableError(dbErr)) {
+            markAdminCredentialsUnavailable();
+            acctData = memoryLoginLimits.get(acctKey) || {};
+            ipData = memoryLoginLimits.get(ipKey) || {};
+          } else {
+            throw dbErr;
+          }
         }
       }
 
@@ -1222,8 +1455,7 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
 
       const db = getAdminDb();
       const nowMs = getEffectiveNowMs(req);
-      const forwarded = req.headers['x-forwarded-for'];
-      const clientIp = typeof forwarded === 'string' ? forwarded.split(',')[0].trim() : (req.ip || req.socket.remoteAddress || '127.0.0.1');
+      const clientIp = getRealClientIp(req);
 
       const acctKey = `login_acct_${crypto.createHash('sha256').update(normIdentifier).digest('hex').slice(0, 32)}`;
       const ipKey = `login_ip_${crypto.createHash('sha256').update(clientIp).digest('hex').slice(0, 32)}`;
@@ -1236,46 +1468,54 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
         if (!caller) return;
 
         let lockResult = { locked: false, lockedUntilMs: 0 };
-        try {
-          lockResult = await db.runTransaction(async (txn) => {
-            const acctSnap = await txn.get(acctRef);
-            const acctData = acctSnap.exists ? (acctSnap.data() || {}) : {};
-            const curAcctLocked = Number(acctData.lockedUntilMs || 0);
-            if (curAcctLocked > nowMs) {
-              return {
-                locked: true,
-                lockedUntilMs: curAcctLocked
-              };
-            }
-
-            txn.set(acctRef, {
-              identifierHash: acctKey,
-              consecutiveFailures: 0,
-              cooldownTier: 0,
-              lockedUntilMs: 0,
-              lastSuccessAtMs: nowMs,
-              updatedAt: new Date(nowMs).toISOString()
-            }, { merge: true });
-            return { locked: false, lockedUntilMs: 0 };
+        const applyMemoryReset = () => {
+          const acctData = memoryLoginLimits.get(acctKey) || {};
+          const curAcctLocked = Number(acctData.lockedUntilMs || 0);
+          if (curAcctLocked > nowMs) {
+            return { locked: true, lockedUntilMs: curAcctLocked };
+          }
+          memoryLoginLimits.set(acctKey, {
+            identifierHash: acctKey,
+            consecutiveFailures: 0,
+            cooldownTier: 0,
+            lockedUntilMs: 0,
+            lastSuccessAtMs: nowMs
           });
-        } catch (dbErr) {
-          if (isFirestoreCredentialUnavailableError(dbErr)) {
-            const acctData = memoryLoginLimits.get(acctKey) || {};
-            const curAcctLocked = Number(acctData.lockedUntilMs || 0);
-            if (curAcctLocked > nowMs) {
-              lockResult = { locked: true, lockedUntilMs: curAcctLocked };
-            } else {
-              memoryLoginLimits.set(acctKey, {
+          return { locked: false, lockedUntilMs: 0 };
+        };
+
+        if (shouldSkipAdminFirestore()) {
+          lockResult = applyMemoryReset();
+        } else {
+          try {
+            lockResult = await db.runTransaction(async (txn) => {
+              const acctSnap = await txn.get(acctRef);
+              const acctData = acctSnap.exists ? (acctSnap.data() || {}) : {};
+              const curAcctLocked = Number(acctData.lockedUntilMs || 0);
+              if (curAcctLocked > nowMs) {
+                return {
+                  locked: true,
+                  lockedUntilMs: curAcctLocked
+                };
+              }
+
+              txn.set(acctRef, {
                 identifierHash: acctKey,
                 consecutiveFailures: 0,
                 cooldownTier: 0,
                 lockedUntilMs: 0,
-                lastSuccessAtMs: nowMs
-              });
-              lockResult = { locked: false, lockedUntilMs: 0 };
+                lastSuccessAtMs: nowMs,
+                updatedAt: new Date(nowMs).toISOString()
+              }, { merge: true });
+              return { locked: false, lockedUntilMs: 0 };
+            });
+          } catch (dbErr) {
+            if (isFirestoreCredentialUnavailableError(dbErr)) {
+              markAdminCredentialsUnavailable();
+              lockResult = applyMemoryReset();
+            } else {
+              throw dbErr;
             }
-          } else {
-            throw dbErr;
           }
         }
 
@@ -1350,56 +1590,65 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
       };
 
       let lockStatus: { locked: boolean; justLocked: boolean; cooldownTier: number; consecutiveFailures: number; lockedUntilMs: number };
-      try {
-        lockStatus = await db.runTransaction(async (txn) => {
-          const [acctSnap, ipSnap] = await Promise.all([txn.get(acctRef), txn.get(ipRef)]);
-          const acctData = acctSnap.exists ? (acctSnap.data() || {}) : {};
-          const ipData = ipSnap.exists ? (ipSnap.data() || {}) : {};
-          const calc = computeNextLock(acctData, ipData);
-          if (calc.alreadyLocked) return calc;
-
-          txn.set(acctRef, {
+      const applyMemoryFailure = () => {
+        const acctData = memoryLoginLimits.get(acctKey) || {};
+        const ipData = memoryLoginLimits.get(ipKey) || {};
+        const calc = computeNextLock(acctData, ipData);
+        if (!calc.alreadyLocked) {
+          memoryLoginLimits.set(acctKey, {
             identifierHash: acctKey,
             consecutiveFailures: calc.consecutiveFailures,
             cooldownTier: calc.cooldownTier,
             lockedUntilMs: calc.lockedUntilMs,
-            lastFailureAtMs: nowMs,
-            updatedAt: new Date(nowMs).toISOString()
-          }, { merge: true });
-
-          txn.set(ipRef, {
+            lastFailureAtMs: nowMs
+          });
+          memoryLoginLimits.set(ipKey, {
             ipHash: ipKey,
             consecutiveFailures: calc.ipFailures,
             lockedUntilMs: calc.ipLockedUntilMs,
-            lastFailureAtMs: nowMs,
-            updatedAt: new Date(nowMs).toISOString()
-          }, { merge: true });
+            lastFailureAtMs: nowMs
+          });
+        }
+        return calc;
+      };
 
-          return calc;
-        });
-      } catch (dbErr) {
-        if (isFirestoreCredentialUnavailableError(dbErr)) {
-          const acctData = memoryLoginLimits.get(acctKey) || {};
-          const ipData = memoryLoginLimits.get(ipKey) || {};
-          const calc = computeNextLock(acctData, ipData);
-          if (!calc.alreadyLocked) {
-            memoryLoginLimits.set(acctKey, {
+      if (shouldSkipAdminFirestore()) {
+        lockStatus = applyMemoryFailure();
+      } else {
+        try {
+          lockStatus = await db.runTransaction(async (txn) => {
+            const [acctSnap, ipSnap] = await Promise.all([txn.get(acctRef), txn.get(ipRef)]);
+            const acctData = acctSnap.exists ? (acctSnap.data() || {}) : {};
+            const ipData = ipSnap.exists ? (ipSnap.data() || {}) : {};
+            const calc = computeNextLock(acctData, ipData);
+            if (calc.alreadyLocked) return calc;
+
+            txn.set(acctRef, {
               identifierHash: acctKey,
               consecutiveFailures: calc.consecutiveFailures,
               cooldownTier: calc.cooldownTier,
               lockedUntilMs: calc.lockedUntilMs,
-              lastFailureAtMs: nowMs
-            });
-            memoryLoginLimits.set(ipKey, {
+              lastFailureAtMs: nowMs,
+              updatedAt: new Date(nowMs).toISOString()
+            }, { merge: true });
+
+            txn.set(ipRef, {
               ipHash: ipKey,
               consecutiveFailures: calc.ipFailures,
               lockedUntilMs: calc.ipLockedUntilMs,
-              lastFailureAtMs: nowMs
-            });
+              lastFailureAtMs: nowMs,
+              updatedAt: new Date(nowMs).toISOString()
+            }, { merge: true });
+
+            return calc;
+          });
+        } catch (dbErr) {
+          if (isFirestoreCredentialUnavailableError(dbErr)) {
+            markAdminCredentialsUnavailable();
+            lockStatus = applyMemoryFailure();
+          } else {
+            throw dbErr;
           }
-          lockStatus = calc;
-        } else {
-          throw dbErr;
         }
       }
 
@@ -1459,8 +1708,7 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
 
       const db = getAdminDb();
       const nowMs = getEffectiveNowMs(req);
-      const forwarded = req.headers['x-forwarded-for'];
-      const clientIp = typeof forwarded === 'string' ? forwarded.split(',')[0].trim() : (req.ip || req.socket.remoteAddress || '127.0.0.1');
+      const clientIp = getRealClientIp(req);
 
       const tokenToConsume = turnstileToken || verificationToken;
       if (!tokenToConsume || !String(tokenToConsume).trim()) {
@@ -1477,11 +1725,7 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
       const acctRef = db.collection('security_rate_limits').doc(acctKey);
       const ipRef = db.collection('security_rate_limits').doc(ipKey);
 
-      const rateCheck = await db.runTransaction(async (txn) => {
-        const [acctSnap, ipSnap] = await Promise.all([txn.get(acctRef), txn.get(ipRef)]);
-        const acctData = acctSnap.exists ? (acctSnap.data() || {}) : {};
-        const ipData = ipSnap.exists ? (ipSnap.data() || {}) : {};
-
+      const evaluateResetRate = (acctData: Record<string, any>, ipData: Record<string, any>) => {
         const windowStartMs = nowMs - PASSWORD_RESET_WINDOW_MS;
         const acctTimestamps: number[] = Array.isArray(acctData.timestamps)
           ? acctData.timestamps.map(Number).filter((ts: number) => ts > windowStartMs)
@@ -1493,43 +1737,66 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
         if (acctTimestamps.length >= PASSWORD_RESET_MAX_PER_ACCOUNT) {
           const oldestInWindow = Math.min(...acctTimestamps);
           const retryAfterMs = Math.max(1000, (oldestInWindow + PASSWORD_RESET_WINDOW_MS) - nowMs);
-          return {
-            allowed: false,
-            retryAfterSeconds: Math.ceil(retryAfterMs / 1000)
-          };
+          return { allowed: false as const, retryAfterSeconds: Math.ceil(retryAfterMs / 1000), acctTimestamps, ipTimestamps };
         }
-
         if (ipTimestamps.length >= PASSWORD_RESET_MAX_PER_IP) {
           const oldestIpInWindow = Math.min(...ipTimestamps);
           const retryAfterMs = Math.max(1000, (oldestIpInWindow + PASSWORD_RESET_WINDOW_MS) - nowMs);
-          return {
-            allowed: false,
-            retryAfterSeconds: Math.ceil(retryAfterMs / 1000)
-          };
+          return { allowed: false as const, retryAfterSeconds: Math.ceil(retryAfterMs / 1000), acctTimestamps, ipTimestamps };
         }
-
-        const updatedAcctTimestamps = [...acctTimestamps, nowMs];
-        const updatedIpTimestamps = [...ipTimestamps, nowMs];
-
-        txn.set(acctRef, {
-          key: acctKey,
-          type: 'password_reset_account',
-          timestamps: updatedAcctTimestamps,
-          updatedAt: new Date(nowMs).toISOString()
-        }, { merge: true });
-
-        txn.set(ipRef, {
-          key: ipKey,
-          type: 'password_reset_ip',
-          timestamps: updatedIpTimestamps,
-          updatedAt: new Date(nowMs).toISOString()
-        }, { merge: true });
-
         return {
-          allowed: true,
-          requestsInWindow: updatedAcctTimestamps.length
+          allowed: true as const,
+          retryAfterSeconds: 0,
+          acctTimestamps: [...acctTimestamps, nowMs],
+          ipTimestamps: [...ipTimestamps, nowMs]
         };
-      });
+      };
+
+      let rateCheck: { allowed: boolean; retryAfterSeconds?: number; requestsInWindow?: number };
+      const applyMemoryResetRate = () => {
+        const calc = evaluateResetRate(memoryLoginLimits.get(acctKey) || {}, memoryLoginLimits.get(ipKey) || {});
+        if (!calc.allowed) return { allowed: false, retryAfterSeconds: calc.retryAfterSeconds };
+        memoryLoginLimits.set(acctKey, { key: acctKey, type: 'password_reset_account', timestamps: calc.acctTimestamps });
+        memoryLoginLimits.set(ipKey, { key: ipKey, type: 'password_reset_ip', timestamps: calc.ipTimestamps });
+        return { allowed: true, requestsInWindow: calc.acctTimestamps.length };
+      };
+
+      if (shouldSkipAdminFirestore()) {
+        rateCheck = applyMemoryResetRate();
+      } else {
+        try {
+          rateCheck = await db.runTransaction(async (txn) => {
+            const [acctSnap, ipSnap] = await Promise.all([txn.get(acctRef), txn.get(ipRef)]);
+            const calc = evaluateResetRate(
+              acctSnap.exists ? (acctSnap.data() || {}) : {},
+              ipSnap.exists ? (ipSnap.data() || {}) : {}
+            );
+            if (!calc.allowed) {
+              return { allowed: false, retryAfterSeconds: calc.retryAfterSeconds };
+            }
+            txn.set(acctRef, {
+              key: acctKey,
+              type: 'password_reset_account',
+              timestamps: calc.acctTimestamps,
+              updatedAt: new Date(nowMs).toISOString()
+            }, { merge: true });
+            txn.set(ipRef, {
+              key: ipKey,
+              type: 'password_reset_ip',
+              timestamps: calc.ipTimestamps,
+              updatedAt: new Date(nowMs).toISOString()
+            }, { merge: true });
+            return { allowed: true, requestsInWindow: calc.acctTimestamps.length };
+          });
+        } catch (dbErr) {
+          if (isFirestoreCredentialUnavailableError(dbErr)) {
+            markAdminCredentialsUnavailable();
+            rateCheck = applyMemoryResetRate();
+          } else {
+            throw dbErr;
+          }
+        }
+      }
 
       if (!rateCheck.allowed) {
         return res.status(429).json({
@@ -1539,29 +1806,91 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
         });
       }
 
-      // Trigger password reset link dispatch asynchronously / safely without leaking whether the account exists
-      if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawTarget)) {
-        try {
-          const resetLink = await admin.auth().generatePasswordResetLink(rawTarget);
-          const smtpConfig = getSmtpTransportConfig();
-          if (smtpConfig.configured && smtpConfig.transportOptions && resetLink) {
-            const transporter = nodemailer.createTransport(smtpConfig.transportOptions as any);
-            await transporter.sendMail({
-              from: `"Shikshantar Academy Security" <${smtpConfig.fromSecurity}>`,
-              replyTo: smtpConfig.fromSecurity,
-              to: rawTarget,
-              subject: 'Password Reset Request — Shikshantar Academy Portal',
-              html: `<div style="font-family:sans-serif;padding:20px;max-width:560px;margin:0 auto;border:1px solid #e2e8f0;border-radius:12px;"><h2>Password Reset Request</h2><p>A password reset was requested for your Shikshantar Academy account.</p><p><a href="${resetLink}" style="display:inline-block;padding:12px 24px;background:#1d4ed8;color:#ffffff;text-decoration:none;border-radius:8px;font-weight:bold;">Reset Password</a></p><p style="font-size:12px;color:#64748b;">If you did not request this, you can safely ignore this email.</p></div>`
-            }).catch(() => {});
+      // Trigger password reset link dispatch safely without leaking whether the account exists.
+      // Synthetic @shikshantar.edu.np student addresses do NOT have real inboxes: route only to a
+      // verified non-synthetic guardian/recovery email when Admin Firestore is available, and NEVER
+      // trigger duplicate client+server emails.
+      const genericResetMessage =
+        'If an account is registered with those details, password reset instructions have been sent. Student accounts without a linked guardian recovery email should contact the school administration office for assistance.';
+
+      const isSyntheticTarget = !rawTarget.includes('@') || rawTarget.endsWith('@shikshantar.edu.np');
+      const normalizedLoginEmail = rawTarget.includes('@')
+        ? rawTarget
+        : `${rawTarget}@shikshantar.edu.np`;
+
+      const isDeliverableRecoveryEmail = (candidate: unknown): candidate is string => {
+        const clean = String(candidate || '').trim().toLowerCase();
+        return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean) && !clean.endsWith('@shikshantar.edu.np');
+      };
+
+      let serverDispatched = false;
+      let allowClientFallback = false;
+
+      if (isSyntheticTarget) {
+        // Never allow client fallback to email a non-existent @shikshantar.edu.np address
+        serverDispatched = true;
+        allowClientFallback = false;
+        if (!shouldSkipAdminFirestore()) {
+          try {
+            const studentSnap = await db
+              .collection('users')
+              .where('email', '==', normalizedLoginEmail)
+              .limit(1)
+              .get();
+            if (!studentSnap.empty) {
+              const studentData = studentSnap.docs[0].data() || {};
+              const recoveryEmail = isDeliverableRecoveryEmail(studentData.guardianEmail)
+                ? String(studentData.guardianEmail).trim().toLowerCase()
+                : isDeliverableRecoveryEmail(studentData.recoveryEmail)
+                  ? String(studentData.recoveryEmail).trim().toLowerCase()
+                  : '';
+              if (recoveryEmail) {
+                const resetLink = await admin.auth().generatePasswordResetLink(normalizedLoginEmail);
+                if (resetLink) {
+                  await dispatchSecurityEmail({
+                    toEmail: recoveryEmail,
+                    subject: 'Shikshantar Academy – Student Portal Password Reset',
+                    textBody: `Shikshantar Academy\nKarjanha Municipality, Bastipur-05, Siraha, Nepal\n\nA password reset was requested for the student portal account linked to your guardian contact.\nReset link: ${resetLink}\n\nNo password is ever sent via email. If you did not request this, safely ignore this message.\nSupport: +977 9709867048 | https://shikshantaracademy.edu.np`,
+                    htmlBody: `<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;max-width:560px;margin:0 auto;border:1px solid #e2e8f0;border-radius:14px;overflow:hidden;background:#ffffff;"><div style="background:#0a2540;padding:20px 24px;border-bottom:3px solid #f1c40f;"><table style="width:100%;border-collapse:collapse;"><tr><td style="width:52px;vertical-align:middle;"><img src="https://shikshantaracademy.edu.np/logo.png" alt="Shikshantar Academy" width="44" height="44" style="display:block;width:44px;height:44px;object-fit:contain;background:#ffffff;border-radius:10px;padding:4px;" /></td><td style="padding-left:12px;vertical-align:middle;"><div style="font-size:16px;font-weight:800;color:#ffffff;letter-spacing:0.4px;">SHIKSHANTAR ACADEMY</div><div style="font-size:11px;color:#cbd5e1;margin-top:2px;">Karjanha Municipality, Bastipur-05, Siraha, Nepal</div></td></tr></table></div><div style="padding:24px;"><h2 style="margin:0 0 10px 0;font-size:18px;color:#0f172a;">Student Account Password Reset</h2><p style="font-size:14px;color:#475569;line-height:1.55;">A password reset was requested for the Shikshantar Academy Student Portal account linked to your guardian recovery email. Click below to choose a new password:</p><p style="margin:22px 0;text-align:center;"><a href="${escapeHtml(resetLink)}" style="display:inline-block;padding:12px 26px;background:#0a2540;color:#ffffff;text-decoration:none;border-radius:10px;font-weight:700;font-size:14px;">Reset Password</a></p><p style="font-size:12px;color:#64748b;line-height:1.5;">If you did not request this password reset, you can safely ignore this email.</p><div style="margin-top:18px;padding-top:14px;border-top:1px solid #f1f5f9;font-size:11px;color:#64748b;text-align:center;line-height:1.6;"><strong style="color:#0a2540;">Shikshantar Academy</strong> &bull; Karjanha Municipality, Bastipur-05, Siraha, Nepal<br/>Phone: +977 9709867048, +977 9807790805 &bull; shikshantaracademy.edu.np</div></div></div>`,
+                    logPrefix: 'PASSWORD RESET (STUDENT RECOVERY)'
+                  }).catch(() => {});
+                }
+              }
+            }
+          } catch {
+            // Intentionally swallow errors to avoid account enumeration
           }
-        } catch {
-          // Intentionally swallow user-not-found or Firebase errors so response is identical
+        }
+      } else if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawTarget)) {
+        if (!shouldSkipAdminFirestore()) {
+          serverDispatched = true;
+          allowClientFallback = false;
+          try {
+            const resetLink = await admin.auth().generatePasswordResetLink(rawTarget);
+            if (resetLink) {
+              await dispatchSecurityEmail({
+                toEmail: rawTarget,
+                subject: 'Shikshantar Academy – Password Reset Request',
+                textBody: `Shikshantar Academy\nKarjanha Municipality, Bastipur-05, Siraha, Nepal\n\nA password reset was requested for your account.\nReset link: ${resetLink}\n\nIf you did not request this, safely ignore this email.\nSupport: +977 9709867048 | https://shikshantaracademy.edu.np`,
+                htmlBody: `<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;max-width:560px;margin:0 auto;border:1px solid #e2e8f0;border-radius:14px;overflow:hidden;background:#ffffff;"><div style="background:#0a2540;padding:20px 24px;border-bottom:3px solid #f1c40f;"><table style="width:100%;border-collapse:collapse;"><tr><td style="width:52px;vertical-align:middle;"><img src="https://shikshantaracademy.edu.np/logo.png" alt="Shikshantar Academy" width="44" height="44" style="display:block;width:44px;height:44px;object-fit:contain;background:#ffffff;border-radius:10px;padding:4px;" /></td><td style="padding-left:12px;vertical-align:middle;"><div style="font-size:16px;font-weight:800;color:#ffffff;letter-spacing:0.4px;">SHIKSHANTAR ACADEMY</div><div style="font-size:11px;color:#cbd5e1;margin-top:2px;">Karjanha Municipality, Bastipur-05, Siraha, Nepal</div></td></tr></table></div><div style="padding:24px;"><h2 style="margin:0 0 10px 0;font-size:18px;color:#0f172a;">Password Reset Request</h2><p style="font-size:14px;color:#475569;line-height:1.55;">A password reset was requested for your Shikshantar Academy Portal account. Click below to choose a new password:</p><p style="margin:22px 0;text-align:center;"><a href="${escapeHtml(resetLink)}" style="display:inline-block;padding:12px 26px;background:#0a2540;color:#ffffff;text-decoration:none;border-radius:10px;font-weight:700;font-size:14px;">Reset Password</a></p><p style="font-size:12px;color:#64748b;line-height:1.5;">If you did not request this password reset, you can safely ignore this email.</p><div style="margin-top:18px;padding-top:14px;border-top:1px solid #f1f5f9;font-size:11px;color:#64748b;text-align:center;line-height:1.6;"><strong style="color:#0a2540;">Shikshantar Academy</strong> &bull; Karjanha Municipality, Bastipur-05, Siraha, Nepal<br/>Phone: +977 9709867048, +977 9807790805 &bull; shikshantaracademy.edu.np</div></div></div>`,
+                logPrefix: 'PASSWORD RESET'
+              }).catch(() => {});
+            }
+          } catch {
+            // Intentionally swallow user-not-found or Firebase errors so response is identical
+          }
+        } else {
+          // Serverless environment without Firebase Admin credentials: delegate single email dispatch to Firebase Auth client SDK
+          serverDispatched = false;
+          allowClientFallback = true;
         }
       }
 
       return res.json({
         success: true,
-        message: 'If an account is registered with those details, password reset instructions have been sent.'
+        serverDispatched,
+        allowClientFallback,
+        message: genericResetMessage
       });
     } catch (err: any) {
       console.error('[SECURITY] Error in /api/auth/password-reset:', err);
@@ -1569,39 +1898,155 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
     }
   });
 
-  // Server-Side Delegated Email Notification Route (eliminates client VITE_EMAILJS_* / VITE_SMTP_* secrets)
-  app.post('/api/public/dispatch-email', rateLimiter(20, 60000), async (req: Request, res: Response) => {
+  // Constrained School Administrative Inbox Notification Route (NO open SMTP relay!)
+  // Public callers may ONLY deliver validated contact/admission/enquiry/alumni submissions to the
+  // configured school administrative inbox. Any external recipient strictly requires verified Admin auth.
+  app.post('/api/public/dispatch-email', rateLimiter(10, 60000), async (req: Request, res: Response) => {
     try {
-      const { templateParams, toEmail } = req.body || {};
-      if (!templateParams || typeof templateParams !== 'object') {
-        return res.status(400).json({ success: false, error: 'Missing email notification payload.' });
+      const { templateParams, toEmail, turnstileToken } = req.body || {};
+      if (!templateParams || typeof templateParams !== 'object' || Array.isArray(templateParams)) {
+        return res.status(400).json({ success: false, error: 'Missing or invalid email notification payload.' });
       }
 
-      const recipient = String(toEmail || templateParams.to_email || process.env.ADMIN_NOTIFICATION_EMAIL || 'academyshikshantar@gmail.com').trim();
+      const sanitizeHeader = (val: unknown, maxLen: number) =>
+        String(val ?? '')
+          .replace(/[\r\n\0]+/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, maxLen);
+
+      const schoolAdminInbox = String(
+        process.env.ADMIN_NOTIFICATION_EMAIL || 'academyshikshantar@gmail.com'
+      )
+        .trim()
+        .toLowerCase();
+
+      const requestedToRaw = String(toEmail ?? templateParams.to_email ?? '').trim().toLowerCase();
+      const isRequestingExternalRecipient =
+        Boolean(requestedToRaw) && requestedToRaw !== schoolAdminInbox;
+
+      let finalRecipient = schoolAdminInbox;
+
+      if (isRequestingExternalRecipient) {
+        // Strictly block anonymous/non-admin callers from sending to any external recipient
+        const authHeader = req.headers.authorization;
+        if (!authHeader || !authHeader.startsWith('Bearer ')) {
+          return res.status(403).json({
+            success: false,
+            error: 'Forbidden: Public form notifications may only be delivered to the official school inbox.'
+          });
+        }
+        const adminUser = await requireAdminAuth(req, res);
+        if (!adminUser) return;
+        const cleanExternal = sanitizeHeader(requestedToRaw, 254);
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanExternal)) {
+          return res.status(400).json({ success: false, error: 'Invalid recipient email address.' });
+        }
+        finalRecipient = cleanExternal;
+      } else {
+        // Public workflow: validate allowed notification type and optional Turnstile token
+        const allowedPublicTypes = new Set(['ADMISSION', 'ENQUIRY', 'ALUMNI', 'CONTACT']);
+        const rawType = sanitizeHeader(templateParams.type || '', 40).toUpperCase();
+        if (!allowedPublicTypes.has(rawType)) {
+          return res.status(400).json({
+            success: false,
+            error: 'Invalid notification type for public submission.'
+          });
+        }
+
+        if (turnstileToken && String(turnstileToken).trim()) {
+          const db = getAdminDb();
+          const nowMs = getEffectiveNowMs(req);
+          const clientIp = getRealClientIp(req);
+          const captchaCheck = await consumeVerificationToken(
+            db,
+            String(turnstileToken),
+            nowMs,
+            clientIp,
+            'public_contact'
+          );
+          if (!captchaCheck.valid) {
+            return res.status(captchaCheck.statusCode || 400).json({
+              success: false,
+              error: captchaCheck.error || 'Security verification failed.'
+            });
+          }
+        }
+      }
+
+      const rawSubject = String(templateParams.subject || 'Notification from Shikshantar Academy');
+      const rawMessage = String(templateParams.message || '');
+      if (rawMessage.length > 4000 || rawSubject.length > 250) {
+        return res.status(400).json({
+          success: false,
+          error: 'Message or subject exceeds maximum permitted length.'
+        });
+      }
+      if (
+        /[\r\n\0]/.test(String(toEmail || '')) ||
+        /[\r\n\0]/.test(String(templateParams.to_email || '')) ||
+        /[\r\n\0]/.test(rawSubject)
+      ) {
+        return res.status(400).json({
+          success: false,
+          error: 'Invalid characters detected in email header fields.'
+        });
+      }
+
+      const cleanSubject = sanitizeHeader(rawSubject, 180);
+      const cleanMessage = rawMessage.replace(/\0/g, '').trim().slice(0, 4000);
+      if (!cleanMessage) {
+        return res.status(400).json({ success: false, error: 'Notification message body cannot be empty.' });
+      }
+
       const smtpConfig = getSmtpTransportConfig();
 
-      if (smtpConfig.configured && smtpConfig.transportOptions && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipient)) {
+      if (smtpConfig.resendApiKey) {
+        try {
+          const fromGeneral = smtpConfig.fromGeneral || 'info@shikshantaracademy.edu.np';
+          const resendResp = await fetch('https://api.resend.com/emails', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${smtpConfig.resendApiKey}`
+            },
+            body: JSON.stringify({
+              from: `Shikshantar Academy <${fromGeneral}>`,
+              to: [finalRecipient],
+              subject: cleanSubject,
+              text: cleanMessage
+            })
+          });
+          if (resendResp.ok) {
+            return res.json({ success: true, isConfigured: true, message: 'Notification delivered to school administration.' });
+          }
+        } catch {
+          // Fall through to SMTP fallback if configured
+        }
+      }
+
+      if (smtpConfig.configured && smtpConfig.transportOptions && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(finalRecipient)) {
         try {
           const transporter = nodemailer.createTransport(smtpConfig.transportOptions as any);
           await transporter.sendMail({
             from: `"Shikshantar Academy" <${smtpConfig.fromGeneral}>`,
             replyTo: smtpConfig.fromGeneral,
-            to: recipient,
-            subject: String(templateParams.subject || 'Notification from Shikshantar Academy').slice(0, 200),
-            text: String(templateParams.message || '').slice(0, 5000)
+            to: finalRecipient,
+            subject: cleanSubject,
+            text: cleanMessage
           });
-          return res.json({ success: true, isConfigured: true, message: 'Notification email sent via server SMTP.' });
-        } catch (err: any) {
-          return res.json({ success: false, isConfigured: true, message: 'Server SMTP dispatch failed safely.' });
+          return res.json({ success: true, isConfigured: true, message: 'Notification delivered to school administration.' });
+        } catch {
+          return res.status(502).json({ success: false, isConfigured: true, message: 'Server email dispatch failed safely.' });
         }
       }
 
       return res.json({
         success: true,
         isConfigured: false,
-        message: 'Notification recorded on server (external SMTP not configured).'
+        message: 'Notification recorded on server (external email delivery not configured).'
       });
-    } catch (err: any) {
+    } catch {
       return res.status(500).json({ success: false, error: 'Failed to process email dispatch.' });
     }
   });
@@ -1666,7 +2111,7 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
   // Idempotency cache for published emails
   const sentResultPublicationEmails = new Set<string>();
 
-  // Result Publication Email Notification Route (Admin-only, Published exam required, Guardian Email ONLY)
+  // Result Publication Email Notification Route (Admin-only, Published exam required, Verified Firestore Guardian Email ONLY)
   app.post('/api/results/send-publication-emails', rateLimiter(30, 60000), async (req: Request, res: Response) => {
     try {
       const adminUser = await requireAdminAuth(req, res);
@@ -1688,132 +2133,268 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
       }
 
       const smtpConfig = getSmtpTransportConfig();
-
-      if (!smtpConfig.configured || !smtpConfig.transportOptions) {
+      if (!smtpConfig.configured) {
         return res.status(503).json({
           success: false,
-          error: 'Email delivery service (SMTP) is not configured on the server.',
-          code: 'SMTP_NOT_CONFIGURED'
+          error: 'Email delivery provider is not configured on the server (set RESEND_API_KEY or SMTP_USER + SMTP_PASSWORD).',
+          code: 'EMAIL_PROVIDER_NOT_CONFIGURED'
         });
       }
 
-      const transporter = nodemailer.createTransport(smtpConfig.transportOptions as any);
+      const reusableSmtpTransporter = smtpConfig.transportOptions
+        ? nodemailer.createTransport(smtpConfig.transportOptions as any)
+        : undefined;
 
-      let sentCount = 0;
+      const preparationCycle = Math.max(1, Number(examData.preparationCycle || 1));
+      const cycleSegment = preparationCycle > 1 ? `_c${preparationCycle}` : '';
+      const canonicalAcademicYear = String(
+        examData.canonicalAcademicYearId || examData.academicYear || academicYear || ''
+      ).trim();
+      const canonicalClassName = String(examData.class || className || '').trim();
+      const canonicalSection = String(examData.section || '').trim();
+      const canonicalExamName = String(examData.name || examData.examType || examType || 'Examination').trim();
+
+      let acceptedCount = 0;
       let skippedCount = 0;
+      let bouncedCount = 0;
       let failedCount = 0;
       const resultsSummary: any[] = [];
 
       for (const std of students) {
-        const studentName = String(std?.name || std?.studentName || 'Student').trim();
-        const guardianName = String(std?.guardianName || 'Parent / Guardian').trim();
-        const studentUid = String(std?.studentUid || '').trim();
-        const studentIdentifier = String(std?.studentId || studentUid || '').trim();
+        const rawStudentUid = String(std?.studentUid || '').trim();
+        const rawStudentId = String(std?.studentId || '').trim();
 
-        let mergedEmailLookup: Record<string, any> = {
-          guardianEmail: std?.guardianEmail || '',
-          parentEmail: std?.parentEmail || '',
-          fatherEmail: std?.fatherEmail || '',
-          motherEmail: std?.motherEmail || '',
-          registeredEmail: std?.registeredEmail || '',
-          email: std?.email || ''
-        };
+        // Strictly load authoritative student/guardian profile from Firestore — NEVER trust request-body emails.
+        let verifiedUserUid = rawStudentUid;
+        let verifiedUserData: Record<string, any> | null = null;
 
-        let resolved = resolveResultNotificationRecipientEmail(mergedEmailLookup);
-        if (!resolved.email && studentUid) {
+        if (verifiedUserUid) {
           try {
-            const userSnap = await db.collection('users').doc(studentUid).get();
+            const userSnap = await db.collection('users').doc(verifiedUserUid).get();
             if (userSnap.exists) {
-              mergedEmailLookup = { ...(userSnap.data() || {}), ...mergedEmailLookup };
-              resolved = resolveResultNotificationRecipientEmail(mergedEmailLookup);
+              verifiedUserData = userSnap.data() || {};
             }
           } catch (_) {}
         }
 
+        if (!verifiedUserData && rawStudentId) {
+          try {
+            const byPerm = await db.collection('users').where('permanentStudentId', '==', rawStudentId).limit(1).get();
+            if (!byPerm.empty) {
+              verifiedUserUid = byPerm.docs[0].id;
+              verifiedUserData = byPerm.docs[0].data() || {};
+            } else {
+              const bySid = await db.collection('users').where('studentId', '==', rawStudentId).limit(1).get();
+              if (!bySid.empty) {
+                verifiedUserUid = bySid.docs[0].id;
+                verifiedUserData = bySid.docs[0].data() || {};
+              }
+            }
+          } catch (_) {}
+        }
+
+        const studentIdentifier = String(
+          verifiedUserData?.permanentStudentId || verifiedUserData?.studentId || rawStudentId || verifiedUserUid || ''
+        ).trim();
+
+        if (!verifiedUserData || verifiedUserData.deleted === true || isUserProfileInactive(verifiedUserData)) {
+          skippedCount++;
+          resultsSummary.push({
+            studentId: studentIdentifier,
+            email: '',
+            status: 'SKIPPED_UNVERIFIED_STUDENT',
+            reason: 'No active verified student record found in Firestore.'
+          });
+          continue;
+        }
+
+        const studentName = String(verifiedUserData.fullName || verifiedUserData.name || 'Student').trim();
+        const guardianName = String(
+          verifiedUserData.guardianName || verifiedUserData.fatherName || verifiedUserData.motherName || 'Parent / Guardian'
+        ).trim();
+
+        const resolved = resolveResultNotificationRecipientEmail(verifiedUserData);
         const targetEmail = resolved.email;
-        const recipientSource = resolved.source;
 
         if (!targetEmail) {
           skippedCount++;
-          resultsSummary.push({ studentId: studentIdentifier, email: '', status: 'SKIPPED_NO_RECIPIENT_EMAIL' });
+          const skipStatus =
+            resolved.diagnosticStatus === 'INVALID_FORMAT' || resolved.diagnosticStatus === 'PLACEHOLDER_DOMAIN'
+              ? 'SKIPPED_INVALID_GUARDIAN_EMAIL'
+              : 'SKIPPED_NO_GUARDIAN_EMAIL';
+          resultsSummary.push({
+            studentId: studentIdentifier,
+            email: '',
+            status: skipStatus,
+            diagnosticStatus: resolved.diagnosticStatus,
+            reason: resolved.diagnosticReason || 'No registered guardian email address.'
+          });
           continue;
         }
 
-        const idempotencyKey = `${examId}_${studentIdentifier || targetEmail}_${targetEmail}`;
+        const idempotencyKey = `${examId}${cycleSegment}_${studentIdentifier || targetEmail}_${targetEmail}`;
         const cleanKey = idempotencyKey.replace(/[^a-zA-Z0-9_-]/g, '_');
-        const uidKey = studentUid ? `${examId}_${studentUid}_${targetEmail}`.replace(/[^a-zA-Z0-9_-]/g, '_') : '';
+        const uidKey = verifiedUserUid
+          ? `${examId}${cycleSegment}_${verifiedUserUid}_${targetEmail}`.replace(/[^a-zA-Z0-9_-]/g, '_')
+          : '';
 
         if (sentResultPublicationEmails.has(idempotencyKey) || (uidKey && sentResultPublicationEmails.has(uidKey))) {
           skippedCount++;
-          resultsSummary.push({ studentId: studentIdentifier, email: targetEmail, source: recipientSource, status: 'SKIPPED_ALREADY_SENT' });
+          resultsSummary.push({
+            studentId: studentIdentifier,
+            email: targetEmail,
+            source: 'guardian',
+            status: 'SKIPPED_ALREADY_ACCEPTED'
+          });
           continue;
         }
 
+        const dispatchRef = db.collection('publication_email_dispatches').doc(cleanKey);
+        const uidDispatchRef = (uidKey && uidKey !== cleanKey)
+          ? db.collection('publication_email_dispatches').doc(uidKey)
+          : null;
+
+        const claimPayload = {
+          examId: String(examId),
+          preparationCycle,
+          studentUid: verifiedUserUid || '',
+          studentIdentifier,
+          recipientEmail: targetEmail,
+          recipientSource: 'guardian',
+          guardianEmail: targetEmail,
+          guardianName,
+          studentName,
+          className: canonicalClassName,
+          academicYear: canonicalAcademicYear,
+          dispatchedByUid: adminUser.uid,
+          senderEmail: smtpConfig.fromResults || OFFICIAL_RESULTS_SENDER_EMAIL,
+          status: 'SENDING',
+          deliveryConfirmed: false,
+          claimedAt: new Date().toISOString()
+        };
+
         try {
-          const dispatchDoc = await db.collection('publication_email_dispatches').doc(cleanKey).get();
-          const uidDispatchDoc = (uidKey && uidKey !== cleanKey)
-            ? await db.collection('publication_email_dispatches').doc(uidKey).get()
-            : null;
-          if (dispatchDoc.exists || uidDispatchDoc?.exists) {
+          if (uidDispatchRef) {
+            const existingUidSnap = await uidDispatchRef.get();
+            if (existingUidSnap.exists) {
+              const existingStatus = String(existingUidSnap.data()?.status || '');
+              if (existingStatus === 'ACCEPTED' || existingStatus === 'SENT' || existingStatus === 'SENDING') {
+                sentResultPublicationEmails.add(idempotencyKey);
+                sentResultPublicationEmails.add(uidKey);
+                skippedCount++;
+                resultsSummary.push({
+                  studentId: studentIdentifier,
+                  email: targetEmail,
+                  source: 'guardian',
+                  status: 'SKIPPED_ALREADY_ACCEPTED'
+                });
+                continue;
+              }
+            }
+          }
+          await dispatchRef.create(claimPayload);
+        } catch (claimErr: any) {
+          if (claimErr?.code === 6 || String(claimErr?.message || '').toLowerCase().includes('already exists')) {
             sentResultPublicationEmails.add(idempotencyKey);
             if (uidKey) sentResultPublicationEmails.add(uidKey);
             skippedCount++;
-            resultsSummary.push({ studentId: studentIdentifier, email: targetEmail, source: recipientSource, status: 'SKIPPED_ALREADY_SENT' });
+            resultsSummary.push({
+              studentId: studentIdentifier,
+              email: targetEmail,
+              source: 'guardian',
+              status: 'SKIPPED_ALREADY_ACCEPTED'
+            });
             continue;
           }
-        } catch (_) {}
+          throw claimErr;
+        }
 
-        const portalLink = `${process.env.APP_URL || 'https://shikshantaracademy.edu.np'}/result`;
-        const greetingName = recipientSource === 'student' ? studentName : guardianName;
-        const subject = `Academic Result Published: ${studentName} — Shikshantar Academy`;
-        const textBody = `Dear ${greetingName},\n\nThe official ${examType} results for ${studentName} (Class ${className}) have been published by Shikshantar Academy for Academic Session ${academicYear || 'Current Session'}.\n\nPortal Link: ${portalLink}\n\nBest regards,\nExamination Committee\nShikshantar Academy, Bastipur, Siraha, Nepal`;
-        const htmlBody = `<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;max-width:600px;margin:0 auto;padding:24px;border:1px solid #e2e8f0;border-radius:12px;background:#ffffff;"><div style="text-align:center;border-bottom:2px solid #3b82f6;padding-bottom:16px;margin-bottom:20px;"><h2 style="color:#1e3a8a;margin:0;font-size:22px;font-weight:800;">SHIKSHANTAR ACADEMY</h2><p style="color:#64748b;font-size:13px;margin:4px 0 0 0;">Bastipur, Karjanha-05, Siraha, Nepal</p></div><p style="font-size:15px;color:#1e293b;">Dear <strong>${greetingName}</strong>,</p><p style="font-size:14px;color:#334155;">The official <strong>${examType}</strong> academic results for <strong>${studentName}</strong> (Class ${className}) have been officially published.</p><p style="font-size:14px;color:#334155;">To protect student privacy, marks are not sent in plain email. Please sign in to view the official grade sheet.</p><div style="margin:28px 0;text-align:center;"><a href="${portalLink}" style="background:#1e40af;color:#ffffff;padding:12px 28px;font-weight:700;font-size:14px;text-decoration:none;border-radius:8px;display:inline-block;">View Official Result</a></div></div>`;
+        const emailContent = buildResultPublicationEmailContent({
+          studentName,
+          guardianName,
+          className: canonicalClassName,
+          section: canonicalSection,
+          examName: canonicalExamName,
+          academicYear: canonicalAcademicYear,
+          preparationCycle
+        });
 
-        try {
-          await transporter.sendMail({
-            from: `"Shikshantar Academy Results" <${smtpConfig.fromResults}>`,
-            replyTo: smtpConfig.fromResults,
-            to: targetEmail,
-            subject,
-            text: textBody,
-            html: htmlBody
-          });
+        const dispatchOutcome = await dispatchResultPublicationEmail({
+          toEmail: targetEmail,
+          subject: emailContent.subject,
+          text: emailContent.text,
+          html: emailContent.html,
+          smtpTransporter: reusableSmtpTransporter
+        });
+
+        if (dispatchOutcome.ok) {
           sentResultPublicationEmails.add(idempotencyKey);
           if (uidKey) sentResultPublicationEmails.add(uidKey);
-          sentCount++;
-          resultsSummary.push({ studentId: studentIdentifier, email: targetEmail, source: recipientSource, status: 'DELIVERED' });
-
-          const dispatchPayload = {
-            examId,
-            studentUid: studentUid || '',
-            studentIdentifier,
-            recipientEmail: targetEmail,
-            recipientSource,
-            guardianEmail: recipientSource === 'guardian' ? targetEmail : (mergedEmailLookup.guardianEmail || ''),
-            guardianName,
-            studentName,
-            className,
-            academicYear: academicYear || '',
-            dispatchedByUid: adminUser.uid,
-            sentAt: new Date().toISOString()
+          acceptedCount++;
+          const acceptedAt = new Date().toISOString();
+          const acceptedPayload = {
+            ...claimPayload,
+            status: 'ACCEPTED',
+            deliveryConfirmed: false,
+            provider: dispatchOutcome.provider,
+            senderEmail: dispatchOutcome.senderEmail,
+            providerMessageId: dispatchOutcome.providerMessageId,
+            providerResponse: dispatchOutcome.providerResponse,
+            acceptedAt,
+            sentAt: acceptedAt
           };
-          await db.collection('publication_email_dispatches').doc(cleanKey).set(dispatchPayload);
-          if (uidKey && uidKey !== cleanKey) {
-            await db.collection('publication_email_dispatches').doc(uidKey).set(dispatchPayload);
+          await dispatchRef.set(acceptedPayload, { merge: true });
+          if (uidDispatchRef) {
+            await uidDispatchRef.set(acceptedPayload, { merge: true });
           }
-        } catch (mailErr: any) {
-          console.warn(`[RESULT EMAIL ERROR] Failed for ${targetEmail}:`, mailErr.message);
+          resultsSummary.push({
+            studentId: studentIdentifier,
+            email: targetEmail,
+            source: 'guardian',
+            status: 'ACCEPTED',
+            deliveryConfirmed: false,
+            provider: dispatchOutcome.provider,
+            providerMessageId: dispatchOutcome.providerMessageId
+          });
+        } else if (dispatchOutcome.status === 'BOUNCED') {
+          await dispatchRef.delete().catch(() => {});
+          bouncedCount++;
+          resultsSummary.push({
+            studentId: studentIdentifier,
+            email: targetEmail,
+            source: 'guardian',
+            status: 'BOUNCED',
+            deliveryConfirmed: false,
+            provider: dispatchOutcome.provider,
+            errorCode: dispatchOutcome.errorCode,
+            error: dispatchOutcome.error
+          });
+        } else {
+          await dispatchRef.delete().catch(() => {});
           failedCount++;
-          resultsSummary.push({ studentId: studentIdentifier, email: targetEmail, status: 'FAILED', error: mailErr.message });
+          resultsSummary.push({
+            studentId: studentIdentifier,
+            email: targetEmail,
+            source: 'guardian',
+            status: dispatchOutcome.status,
+            deliveryConfirmed: false,
+            provider: dispatchOutcome.provider,
+            errorCode: dispatchOutcome.errorCode,
+            error: dispatchOutcome.error
+          });
         }
       }
 
       return res.json({
         success: true,
         examId,
-        totalSent: sentCount,
+        preparationCycle,
+        totalAccepted: acceptedCount,
+        totalSent: acceptedCount,
         skippedCount,
+        bouncedCount,
         failedCount,
+        deliveryConfirmed: false,
         results: resultsSummary
       });
     } catch (err: any) {
@@ -2126,6 +2707,7 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
           selectedAcademicYear: normYear,
           published: false,
           status: 'DRAFT',
+          preparationCycle: 1,
           configVersion: 1,
           subjectConfigs: validatedConfigs,
           subjectStatus: {},
@@ -2166,7 +2748,7 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
       }
 
       let teacherNotificationsSent = 0;
-      if (!txnResult.resumed && txnResult.exam?.id) {
+      if (txnResult.exam?.id && txnResult.exam?.published !== true && txnResult.exam?.status !== 'PUBLISHED') {
         try {
           const notifResult = await notifyTeachersOfExamInitialization(db, {
             examId: String(txnResult.exam.id),
@@ -2176,7 +2758,8 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
             normYear,
             initiatorUid: authUser.uid,
             initiatorName: String(authUser.userData?.fullName || authUser.userData?.name || authUser.email || 'Coordinator'),
-            initiatorRole: authUser.role
+            initiatorRole: authUser.role,
+            preparationCycle: Number(txnResult.exam?.preparationCycle || 1)
           });
           teacherNotificationsSent = notifResult.notifiedCount;
         } catch (notifErr: any) {
@@ -2194,7 +2777,7 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
     }
   });
 
-  // Trusted Endpoint 1B: Dispatch In-Portal Bell + App/PWA Notifications to Assigned Teachers When Exam Is Initialized
+  // Trusted Endpoint 1B: Dispatch In-Portal Bell + App/PWA Notifications to Assigned Teachers When Exam Is Initialized/Reopened
   app.post('/api/exams/notify-teachers-initialized', rateLimiter(60, 60000), async (req: Request, res: Response) => {
     try {
       const authUser = await verifyUserAuth(req, res);
@@ -2213,11 +2796,15 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
       }
 
       const examData = examSnap.data() || {};
+      if (examData.published === true || examData.status === 'PUBLISHED') {
+        return res.json({ success: true, examId: cleanExamId, notifiedCount: 0, teacherUids: [], skippedReason: 'ALREADY_PUBLISHED' });
+      }
       const normClass = normalizeClass(String(examData.canonicalClassId || examData.class || req.body?.className || ''));
       const normSec = String(examData.canonicalSectionId || examData.section || req.body?.section || 'A').trim() || 'A';
       const rawYear = String(examData.canonicalAcademicYearId || examData.academicYear || req.body?.academicYear || '').trim();
       const normYear = parseAndValidateAcademicYear(rawYear) || rawYear;
       const examTitle = String(examData.name || examData.type || examData.examType || 'Examination').trim();
+      const preparationCycle = Number(examData.preparationCycle || 1);
 
       if (!normClass || !normYear) {
         return res.status(400).json({ error: 'Examination metadata incomplete (missing class or academicYear).' });
@@ -2242,14 +2829,17 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
         normYear,
         initiatorUid: authUser.uid,
         initiatorName: String(authUser.userData?.fullName || authUser.userData?.name || authUser.email || 'Coordinator'),
-        initiatorRole: isAdmin ? 'admin' : 'teacher'
+        initiatorRole: isAdmin ? 'admin' : 'teacher',
+        preparationCycle
       });
 
       return res.json({
         success: true,
         examId: cleanExamId,
+        preparationCycle,
         notifiedCount: notifResult.notifiedCount,
-        teacherUids: notifResult.teacherUids
+        teacherUids: notifResult.teacherUids,
+        sentExternal: notifResult.sentExternal
       });
     } catch (err: any) {
       console.error('[TEACHER INIT NOTIF] Error in /api/exams/notify-teachers-initialized:', err);
@@ -2692,6 +3282,7 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
         studentUid: s.studentUid,
         studentId: s.permanentStudentId || s.studentId || s.studentUid,
         permanentStudentId: s.permanentStudentId || s.studentId || s.studentUid,
+        registrationNo: s.registrationNo || '',
         studentEmis: s.studentEmis || '',
         studentName: s.studentName || 'Student',
         rollNo: s.rollNo || '',
@@ -3134,6 +3725,9 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
       const {
         operationId,
         examId,
+        examType: rawExamType,
+        examInstanceId: rawExamInstanceId,
+        category: rawExamCategory,
         selectedClass,
         selectedSection,
         selectedAcademicYear,
@@ -3154,6 +3748,11 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
       }
       if (!examId || !selectedClass || !subjectToSave || !Array.isArray(students) || students.length === 0) {
         return res.status(400).json({ error: 'Missing required parameters (examId, selectedClass, subjectToSave, students array).' });
+      }
+      if (!isValidSchoolClass(String(selectedClass))) {
+        return res.status(400).json({
+          error: `Unsupported class "${selectedClass}". Shikshantar Academy supports Play Group (PG) through Grade 10 only.`
+        });
       }
       if (students.length > 100) {
         return res.status(400).json({ error: 'Payload exceeds maximum allowed limit of 100 students per transaction.' });
@@ -3354,41 +3953,49 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
             };
           }
 
-          // Check four-terminal publication lock before auto-initialization
-          let publishedTerminalsCount = 0;
-          for (const t of CANONICAL_TERMINAL_EXAMS) {
-            const tId = buildCanonicalExamId(t.id, rawNormClass, cleanCanonicalSection, rawNormYear, { category: 'TERMINAL' });
-            let tDocSnap = await transaction.get(db.collection('exams').doc(tId));
-            if (!tDocSnap.exists && t.id === 'FINAL_TERMINAL') {
-              const legacyTId = `FINAL_${rawNormClass}_${cleanCanonicalSection}_${rawNormYear}`;
-              const legSnap = await transaction.get(db.collection('exams').doc(legacyTId));
-              if (legSnap.exists) tDocSnap = legSnap;
-            }
-            if (tDocSnap.exists) {
-              const td = tDocSnap.data() || {};
-              if (td.published === true || td.status === 'PUBLISHED') {
-                publishedTerminalsCount++;
+          const isTestExam =
+            String(rawExamCategory || '').toUpperCase() === 'TEST' ||
+            examId.toUpperCase().startsWith('TEST_');
+
+          if (!isTestExam) {
+            // Check four-terminal publication lock before auto-initialization (TEST exams are exempt)
+            let publishedTerminalsCount = 0;
+            for (const t of CANONICAL_TERMINAL_EXAMS) {
+              const tId = buildCanonicalExamId(t.id, rawNormClass, cleanCanonicalSection, rawNormYear, { category: 'TERMINAL' });
+              let tDocSnap = await transaction.get(db.collection('exams').doc(tId));
+              if (!tDocSnap.exists && t.id === 'FINAL_TERMINAL') {
+                const legacyTId = `FINAL_${rawNormClass}_${cleanCanonicalSection}_${rawNormYear}`;
+                const legSnap = await transaction.get(db.collection('exams').doc(legacyTId));
+                if (legSnap.exists) tDocSnap = legSnap;
+              }
+              if (tDocSnap.exists) {
+                const td = tDocSnap.data() || {};
+                if (td.published === true || td.status === 'PUBLISHED') {
+                  publishedTerminalsCount++;
+                }
               }
             }
-          }
-          if (publishedTerminalsCount >= 4) {
-            return {
-              statusCode: 409,
-              error: `All four Terminal examinations have already been published for Class ${rawNormClass} Section ${cleanCanonicalSection} in Academic Year ${rawNormYear}. Cannot create or update examination.`
-            };
+            if (publishedTerminalsCount >= 4) {
+              return {
+                statusCode: 409,
+                error: `All four Terminal examinations have already been published for Class ${rawNormClass} Section ${cleanCanonicalSection} in Academic Year ${rawNormYear}. Cannot create or update examination.`
+              };
+            }
           }
 
-          const isTestExam = examId.toUpperCase().startsWith('TEST_');
           const normTermType = isTestExam ? null : (normalizeTerminalExamType(examId) || 'FIRST_TERMINAL');
+          const cleanDisplayExamType = String(rawExamType || '').trim();
           const displayTitle = isTestExam
-            ? examId.replace(/^TEST_/i, '').replace(/_/g, ' ')
+            ? (cleanDisplayExamType || examId.replace(/^TEST_/i, '').replace(/_/g, ' '))
             : (CANONICAL_TERMINAL_EXAMS.find(t => t.id === normTermType)?.name || 'Terminal Examination');
 
           autoExamDataToCreate = {
             id: examId,
             examId,
+            examInstanceId: isTestExam ? (String(rawExamInstanceId || '').trim() || examId) : null,
             workflowMode: requestedWorkflowMode || 'STANDALONE',
             name: displayTitle,
+            examType: displayTitle,
             type: normTermType || 'TEST',
             terminalExamType: normTermType,
             category: isTestExam ? 'TEST' : 'TERMINAL',
@@ -3473,8 +4080,8 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
               prFull: existingDoc.prFull,
               hasTh: existingDoc.thFull > 0,
               hasPr: existingDoc.prFull > 0,
-              thPass: typeof existingDoc.thPass === 'number' ? existingDoc.thPass : Math.ceil(existingDoc.thFull * 0.35),
-              prPass: typeof existingDoc.prPass === 'number' ? existingDoc.prPass : Math.ceil(existingDoc.prFull * 0.35)
+              thPass: typeof existingDoc.thPass === 'number' ? existingDoc.thPass : computeMinPassMarks(existingDoc.thFull),
+              prPass: typeof existingDoc.prPass === 'number' ? existingDoc.prPass : computeMinPassMarks(existingDoc.prFull)
             };
             break;
           }
@@ -3482,8 +4089,8 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
 
         let thFull = 75;
         let prFull = 25;
-        let thPass = 27;
-        let prPass = 9;
+        let thPass = computeMinPassMarks(75);
+        let prPass = computeMinPassMarks(25);
         let hasTh = true;
         let hasPr = true;
 
@@ -3492,8 +4099,8 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
           hasPr = configuredSubjectItem.hasPr === true && Number(configuredSubjectItem.prFullMarks ?? configuredSubjectItem.practicalFullMarks ?? 0) > 0;
           thFull = hasTh ? Number(configuredSubjectItem.thFullMarks ?? configuredSubjectItem.theoryFullMarks ?? 75) : 0;
           prFull = hasPr ? Number(configuredSubjectItem.prFullMarks ?? configuredSubjectItem.practicalFullMarks ?? 25) : 0;
-          thPass = hasTh ? Number(configuredSubjectItem.thPassMarks ?? configuredSubjectItem.theoryPassMarks ?? Math.ceil(thFull * 0.35)) : 0;
-          prPass = hasPr ? Number(configuredSubjectItem.prPassMarks ?? configuredSubjectItem.practicalPassMarks ?? Math.ceil(prFull * 0.35)) : 0;
+          thPass = hasTh ? Number(configuredSubjectItem.thPassMarks ?? configuredSubjectItem.theoryPassMarks ?? computeMinPassMarks(thFull)) : 0;
+          prPass = hasPr ? Number(configuredSubjectItem.prPassMarks ?? configuredSubjectItem.practicalPassMarks ?? computeMinPassMarks(prFull)) : 0;
         } else if (historicalSnapshot) {
           hasTh = historicalSnapshot.hasTh;
           hasPr = historicalSnapshot.hasPr;
@@ -3515,8 +4122,8 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
           hasPr = customSubDoc.hasPr === true && typeof customSubDoc.prFullMarks === 'number' && customSubDoc.prFullMarks > 0;
           thFull = hasTh ? (typeof customSubDoc.thFullMarks === 'number' ? customSubDoc.thFullMarks : 75) : 0;
           prFull = hasPr ? (typeof customSubDoc.prFullMarks === 'number' ? customSubDoc.prFullMarks : 25) : 0;
-          thPass = hasTh ? (typeof customSubDoc.thPassMarks === 'number' ? customSubDoc.thPassMarks : Math.ceil(thFull * 0.35)) : 0;
-          prPass = hasPr ? (typeof customSubDoc.prPassMarks === 'number' ? customSubDoc.prPassMarks : Math.ceil(prFull * 0.35)) : 0;
+          thPass = hasTh ? (typeof customSubDoc.thPassMarks === 'number' ? customSubDoc.thPassMarks : computeMinPassMarks(thFull)) : 0;
+          prPass = hasPr ? (typeof customSubDoc.prPassMarks === 'number' ? customSubDoc.prPassMarks : computeMinPassMarks(prFull)) : 0;
         } else {
           // Standard Curriculum Subject Verification (Play Group – Grade 10 only)
           const CLASS_CURRICULUM: Record<string, string[]> = {
@@ -3569,13 +4176,13 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
           if (!isMatch) {
             return { statusCode: 400, error: `Subject "${subjectToSave}" is not in the authoritative curriculum for Class ${rawNormClass}.` };
           }
-          // Default 75/25 with 35% Nepal CDC pass marks (27 & 9)
+          // Default 75/25 with exact 35% Nepal CDC pass marks (26.25 & 8.75)
           hasTh = true;
           hasPr = true;
           thFull = 75;
           prFull = 25;
-          thPass = 27;
-          prPass = 9;
+          thPass = computeMinPassMarks(75);
+          prPass = computeMinPassMarks(25);
         }
 
         let requiresCorrectionReason = false;
@@ -3977,6 +4584,19 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
         });
       }
 
+      let fallbackConfiguredSubjects: string[] = Array.isArray(expectedSubjects)
+        ? expectedSubjects.map((s: any) => String(s || '').trim()).filter(Boolean)
+        : [];
+      if (fallbackConfiguredSubjects.length === 0) {
+        try {
+          const customSnap = await db.collection('custom_subjects').get();
+          const customList: any[] = customSnap.docs.map(d => ({ id: d.id, ...(d.data() || {}) }));
+          fallbackConfiguredSubjects = getClassConfiguredSubjects(rawNormClass, customList);
+        } catch {
+          fallbackConfiguredSubjects = [];
+        }
+      }
+
       const txnResult: any = await db.runTransaction(async (transaction) => {
         const examSnap = await transaction.get(examRef);
         if (!examSnap.exists) {
@@ -4011,7 +4631,7 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
         // Determine configured subject list to check if entire exam is READY_FOR_REVIEW
         const configuredSubjectNames: string[] = Array.isArray(examData.subjectConfigs) && examData.subjectConfigs.length > 0
           ? examData.subjectConfigs.filter((sc: any) => sc.enabled !== false).map((sc: any) => sc.subjectName || sc.subjectKey)
-          : (Array.isArray(expectedSubjects) && expectedSubjects.length > 0 ? expectedSubjects : Object.keys(updatedSubjectStatusMap));
+          : (fallbackConfiguredSubjects.length > 0 ? fallbackConfiguredSubjects : Object.keys(updatedSubjectStatusMap));
 
         const allReady = configuredSubjectNames.length > 0 && configuredSubjectNames.every((sName) => {
           const st = updatedSubjectStatusMap[sName]?.status;
@@ -4062,7 +4682,17 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
         reason: `${txnResult.data.subjectStatus} marks for ${subject} (${studentUidList.length} students) in exam ${examId}`
       });
 
-      return res.json(txnResult.data);
+      const readyNotify = await notifyAdminsIfAllSubjectsReady(db, {
+        examId,
+        expectedSubjects: Array.isArray(expectedSubjects) ? expectedSubjects : undefined
+      });
+
+      return res.json({
+        ...txnResult.data,
+        readyToPublishNotified: readyNotify.ready,
+        adminNotificationsSent: readyNotify.notifiedCount,
+        pendingSubjects: readyNotify.pendingSubjects
+      });
     } catch (err: any) {
       console.error('[SECURITY] Error in /api/results/submit-subject:', err);
       return res.status(500).json({ error: 'Internal server error submitting subject marks: ' + err.message });
@@ -4088,6 +4718,23 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
 
       const db = getAdminDb();
       const examRef = db.collection('exams').doc(examId);
+
+      let fallbackConfiguredSubjects: string[] = Array.isArray(expectedSubjects)
+        ? expectedSubjects.map((s: any) => String(s || '').trim()).filter(Boolean)
+        : [];
+      if (fallbackConfiguredSubjects.length === 0) {
+        try {
+          const examPre = await examRef.get();
+          const preClass = normalizeClass(String(examPre.data()?.canonicalClassId || examPre.data()?.class || '')).trim();
+          if (preClass) {
+            const customSnap = await db.collection('custom_subjects').get();
+            const customList: any[] = customSnap.docs.map(d => ({ id: d.id, ...(d.data() || {}) }));
+            fallbackConfiguredSubjects = getClassConfiguredSubjects(preClass, customList);
+          }
+        } catch {
+          fallbackConfiguredSubjects = [];
+        }
+      }
 
       const txnResult: any = await db.runTransaction(async (transaction) => {
         const examSnap = await transaction.get(examRef);
@@ -4119,7 +4766,7 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
           const updatedMap = { ...(examData.subjectStatus || {}), [subject]: updatedSubj };
           const configuredSubjectNames: string[] = Array.isArray(examData.subjectConfigs) && examData.subjectConfigs.length > 0
             ? examData.subjectConfigs.filter((sc: any) => sc.enabled !== false).map((sc: any) => sc.subjectName || sc.subjectKey)
-            : (Array.isArray(expectedSubjects) && expectedSubjects.length > 0 ? expectedSubjects : Object.keys(updatedMap));
+            : (fallbackConfiguredSubjects.length > 0 ? fallbackConfiguredSubjects : Object.keys(updatedMap));
 
           const allReadyOrApproved = configuredSubjectNames.length > 0 && configuredSubjectNames.every((sName) => {
             const st = updatedMap[sName]?.status;
@@ -4189,7 +4836,17 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
           : `Requested correction for ${subject} in exam ${examId}: ${cleanNote}`
       });
 
-      return res.json(txnResult.data);
+      const readyNotify = await notifyAdminsIfAllSubjectsReady(db, {
+        examId,
+        expectedSubjects: Array.isArray(expectedSubjects) ? expectedSubjects : undefined
+      });
+
+      return res.json({
+        ...txnResult.data,
+        readyToPublishNotified: readyNotify.ready,
+        adminNotificationsSent: readyNotify.notifiedCount,
+        pendingSubjects: readyNotify.pendingSubjects
+      });
     } catch (err: any) {
       console.error('[SECURITY] Error in /api/results/review-subject:', err);
       return res.status(500).json({ error: 'Internal server error reviewing subject: ' + err.message });
@@ -4376,9 +5033,9 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
               hasTh: rd.hasTh !== false && (rd.thFull === undefined || rd.thFull > 0),
               hasPr: rd.hasPr === true && Number(rd.prFull || 0) > 0,
               thFullMarks: Number(rd.thFull ?? 75),
-              thPassMarks: Number(rd.thPass ?? Math.ceil((rd.thFull ?? 75) * 0.35)),
+              thPassMarks: Number(rd.thPass ?? computeMinPassMarks(rd.thFull ?? 75)),
               prFullMarks: Number(rd.prFull ?? 0),
-              prPassMarks: Number(rd.prPass ?? Math.ceil((rd.prFull ?? 0) * 0.35))
+              prPassMarks: Number(rd.prPass ?? computeMinPassMarks(rd.prFull ?? 0))
             }
           )
         );
@@ -4409,10 +5066,37 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
           };
         }
 
+        const rawCustomRemark =
+          (typeof clientSummary.personalizedRemark === 'string' && clientSummary.personalizedRemark.trim()) ||
+          (typeof clientSummary.classTeacherRemark === 'string' && clientSummary.classTeacherRemark.trim()) ||
+          (typeof clientSummary.remarks === 'string' && clientSummary.remarks.trim()) ||
+          '';
+        const resolvedRemark = resolveStudentRemark(rawCustomRemark, {
+          isComplete: !aggregate.isIncomplete,
+          evaluatedSubjectCount: subjectOutputs.length,
+          overallStatus: aggregate.overallStatus,
+          aggregatePercentage: aggregate.isNg ? null : aggregate.aggregatePercentage,
+          aggregateGpa: aggregate.overallGpa,
+          failedSubjects: aggregate.failedSubjects,
+        });
+
+        let resolvedRegNo = String(clientSummary.registrationNo || persistedDocs.find((pd: any) => pd.registrationNo)?.registrationNo || '').trim();
+        if (!resolvedRegNo) {
+          try {
+            const uSnap = await db.collection('users').doc(studentUid).get();
+            if (uSnap.exists) resolvedRegNo = String(uSnap.data()?.registrationNo || '').trim();
+            if (!resolvedRegNo) {
+              const sSnap = await db.collection('students').doc(studentUid).get();
+              if (sSnap.exists) resolvedRegNo = String(sSnap.data()?.registrationNo || '').trim();
+            }
+          } catch (_) {}
+        }
+
         authoritativeSummaries.push({
           studentUid,
           studentId: clientSummary.studentId || clientSummary.permanentStudentId || '',
           permanentStudentId: clientSummary.permanentStudentId || clientSummary.studentId || '',
+          registrationNo: resolvedRegNo,
           studentEmis: clientSummary.studentEmis || '',
           studentName: clientSummary.studentName || '',
           rollNo: clientSummary.rollNo || clientSummary.rollNumberSnapshot || '',
@@ -4420,19 +5104,22 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
           totalMarks: aggregate.totalObtainedMarks,
           total: aggregate.totalObtainedMarks,
           fullTotal: aggregate.totalFullMarks,
-          percentage: aggregate.aggregatePercentage,
+          // Owner Policy 1A: Do not calculate or expose overall percentage when any subject is NG
+          percentage: aggregate.isNg ? null : aggregate.aggregatePercentage,
           gpa: aggregate.overallGpa, // Strictly null when ANY subject is NG
           gpaDisplayText: aggregate.gpaDisplayText, // '-' when NG
           grade: aggregate.overallGrade,
           resultStatus: aggregate.overallStatus,
+          overallStatus: aggregate.overallStatus,
           isNg: aggregate.isNg,
           failedSubjects: aggregate.failedSubjects,
           // Ranking Policy: NEVER compute or fabricate new ranks
           rank: null,
           isHistoricalSnapshot: false,
           attendance: clientSummary.attendance || 0,
-          remarks: typeof clientSummary.remarks === 'string' ? clientSummary.remarks.trim() : '',
-          classTeacherRemark: typeof clientSummary.classTeacherRemark === 'string' ? clientSummary.classTeacherRemark.trim() : '',
+          personalizedRemark: resolvedRemark,
+          remarks: resolvedRemark,
+          classTeacherRemark: resolvedRemark,
           subjects: subjectsSnapshot,
           templateSnapshot
         });
@@ -4522,10 +5209,21 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
         }
       }
 
-      // Phase 2: Create durable outbox notification event
-      const outboxEventId = `pub_${examId}_${normClass}_${cleanSection}`;
+      // Phase 2: Create durable outbox notification event (scoped by preparationCycle for republish support)
+      const publicationBatchId =
+        typeof req.body?.publicationBatchId === 'string' && /^[a-zA-Z0-9_-]{4,80}$/.test(req.body.publicationBatchId.trim())
+          ? req.body.publicationBatchId.trim()
+          : `batch_${crypto.randomUUID()}`;
+      const preparationCycle = Math.max(1, Number(publishedExamData.preparationCycle || 1));
+      const outboxEventId =
+        preparationCycle > 1
+          ? `pub_${examId}_c${preparationCycle}_${normClass}_${cleanSection}`
+          : `pub_${examId}_${normClass}_${cleanSection}`;
       const outboxRef = db.collection('notification_outbox').doc(outboxEventId);
       const canonicalExamYearId = resolveCanonicalAcademicYearId(publishedExamData) || resolveCanonicalAcademicYearId({ academicYear: targetAcademicYear }) || targetAcademicYear || '';
+
+      batch.update(examRef, { publicationBatchId });
+      opCount++;
 
       batch.set(outboxRef, {
         eventId: outboxEventId,
@@ -4536,7 +5234,9 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
           className: normClass,
           section: cleanSection,
           academicYearId: canonicalExamYearId,
-          academicYear: canonicalExamYearId
+          academicYear: canonicalExamYearId,
+          preparationCycle,
+          publicationBatchId
         },
         status: 'PENDING',
         attempts: 0,
@@ -4562,23 +5262,1147 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
         action: 'EXAM_PUBLISHED',
         category: 'academic',
         result: 'SUCCESS',
-        reason: `Officially published results for Class ${normClass} (${examId}) by Admin (${authoritativeSummaries.length} students, server-verified Nepal CDC grades)`
+        reason: `Officially published results for Class ${normClass} (${examId}, cycle ${preparationCycle}) by Admin (${authoritativeSummaries.length} students, server-verified Nepal CDC grades)`
       });
 
-      // Trigger immediate outbox processing non-blockingly so student bell notifications & guardian/student emails dispatch right away
-      void processNotificationOutbox().catch((outboxErr: any) => {
-        console.warn('[OUTBOX] Non-blocking publish trigger warning:', outboxErr?.message || outboxErr);
-      });
+      // Bounded inline outbox flush ensures serverless runtimes (e.g. Vercel with skipOutboxWorker=true)
+      // complete notification dispatch before response freeze without losing pending outbox events.
+      const isLocalTestEnv = process.env.NODE_ENV === 'test' || process.env.USE_FIREBASE_EMULATOR === 'true';
+      const minInlineMs = isLocalTestEnv ? 20 : 1000;
+      const inlineTimeoutMs = Math.max(minInlineMs, Math.min(15000, Number(process.env.OUTBOX_INLINE_FLUSH_MS || 8000)));
+      let outboxProcessedInline = false;
+      try {
+        let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+        const resultFlag = await Promise.race([
+          processNotificationOutbox({ targetEventId: outboxEventId }).then(() => 'DONE'),
+          new Promise<string>((resolve) => {
+            timeoutHandle = setTimeout(() => resolve('TIMEOUT'), inlineTimeoutMs);
+          })
+        ]);
+        if (timeoutHandle) clearTimeout(timeoutHandle);
+        outboxProcessedInline = resultFlag === 'DONE';
+      } catch (outboxErr: any) {
+        console.warn('[OUTBOX] Inline publish flush warning:', outboxErr?.message || outboxErr);
+      }
 
       return res.json({
         success: true,
         publishedCount: authoritativeSummaries.length,
         publishedAt: publishedAtIso,
+        preparationCycle,
+        publicationBatchId,
+        outboxEventId,
+        outboxProcessedInline,
         message: 'Class results published successfully.'
       });
     } catch (err: any) {
       console.error('[SECURITY] Error in /api/results/publish:', err);
       return res.status(500).json({ error: 'Internal server error publishing results: ' + err.message });
+    }
+  });
+
+  // --- HELPER: Server-Authoritative Exam Completeness & Nepal CDC Validator (Share + Standalone Bulk/Single Publish) ---
+  async function validateExamForAuthoritativePublish(params: {
+    db: admin.firestore.Firestore;
+    examId: string;
+    examData: Record<string, any>;
+    templateSnapshot: any;
+    targetStudentUids?: string[];
+    allowStandaloneDirectApproval?: boolean;
+  }): Promise<
+    | {
+        ok: true;
+        normClass: string;
+        cleanSection: string;
+        canonicalExamYearId: string;
+        examName: string;
+        workflowMode: string;
+        preparationCycle: number;
+        authoritativeSummaries: any[];
+        resultsDocs: admin.firestore.QueryDocumentSnapshot[];
+      }
+    | {
+        ok: false;
+        statusCode: number;
+        error: string;
+        code: string;
+        incompleteErrors?: string[];
+      }
+  > {
+    const { db, examId, examData, templateSnapshot, targetStudentUids, allowStandaloneDirectApproval } = params;
+    const workflowMode = String(examData.workflowMode || 'CONNECTED').trim().toUpperCase();
+    const normClass = normalizeClass(String(examData.class || examData.targetClass || '')).trim();
+    const cleanSection = getCanonicalSection(examData.section || examData.targetSection || 'A');
+    const canonicalExamYearId =
+      resolveCanonicalAcademicYearId(examData) || extractCanonicalYear(examData) || '';
+    const examName = String(examData.name || examData.examType || examData.terminalExamType || 'Examination').trim();
+    const preparationCycle = Math.max(1, Number(examData.preparationCycle || 1));
+
+    if (!normClass) {
+      return { ok: false, statusCode: 400, code: 'MISSING_CLASS', error: `Exam ${examId} is missing class metadata.` };
+    }
+
+    const publishYear = parseAndValidateAcademicYear(canonicalExamYearId);
+    if (publishYear) {
+      const yearPolicy = await resolveAcademicYearPolicy(db, publishYear);
+      if (!yearPolicy.canMutate) {
+        return {
+          ok: false,
+          statusCode: 403,
+          code: 'ACADEMIC_YEAR_NOT_ACTIVE',
+          error: yearPolicy.blockReason || `Academic Year ${publishYear} BS is not active.`
+        };
+      }
+    }
+
+    if (!targetStudentUids || targetStudentUids.length === 0) {
+      if (examData.published === true || examData.status === 'PUBLISHED') {
+        return {
+          ok: false,
+          statusCode: 409,
+          code: 'ALREADY_PUBLISHED',
+          error: 'Examination has already been published. Duplicate publication is prohibited.'
+        };
+      }
+      const rawStatus = String(examData.status || 'DRAFT').trim().toUpperCase();
+      if (rawStatus !== 'APPROVED') {
+        const canAutoApproveStandalone =
+          workflowMode === 'STANDALONE' &&
+          allowStandaloneDirectApproval === true &&
+          (rawStatus === 'READY_FOR_REVIEW' || rawStatus === 'DRAFT');
+        if (!canAutoApproveStandalone) {
+          return {
+            ok: false,
+            statusCode: 400,
+            code: 'NOT_APPROVED',
+            error: `Exam must be explicitly APPROVED before publication (current status: ${rawStatus}, mode: ${workflowMode}).`
+          };
+        }
+      }
+    } else {
+      // Single-student publish: permitted for Standalone exams or already-approved exams
+      const rawStatus = String(examData.status || 'DRAFT').trim().toUpperCase();
+      if (workflowMode !== 'STANDALONE' && rawStatus !== 'APPROVED') {
+        return {
+          ok: false,
+          statusCode: 400,
+          code: 'SINGLE_PUBLISH_REQUIRES_STANDALONE_OR_APPROVED',
+          error: `Single-student publication requires Standalone mode or an APPROVED examination (current status: ${rawStatus}, mode: ${workflowMode}).`
+        };
+      }
+    }
+
+    const [resultsSnap, usersSnap, enrollmentsSnap] = await Promise.all([
+      db.collection('results').where('examId', '==', examId).get(),
+      db.collection('users').where('role', '==', 'student').get(),
+      db.collection('student_enrollments').get()
+    ]);
+
+    const studentRecordsMap = new Map<string, admin.firestore.QueryDocumentSnapshot[]>();
+    for (const docSnap of resultsSnap.docs) {
+      const rd = docSnap.data();
+      const sUid = String(rd.studentUid || '').trim();
+      if (!sUid) continue;
+      if (!studentRecordsMap.has(sUid)) studentRecordsMap.set(sUid, []);
+      studentRecordsMap.get(sUid)!.push(docSnap);
+    }
+
+    const enrollmentsByUid = new Map<string, Record<string, any>[]>();
+    for (const eDoc of enrollmentsSnap.docs) {
+      const ed = eDoc.data() || {};
+      const uid = String(ed.studentUid || '').trim();
+      if (!uid) continue;
+      if (!enrollmentsByUid.has(uid)) enrollmentsByUid.set(uid, []);
+      enrollmentsByUid.get(uid)!.push(ed);
+    }
+
+    const studentsByUid = new Map<string, Record<string, any>>();
+    for (const uDoc of usersSnap.docs) {
+      studentsByUid.set(uDoc.id, { uid: uDoc.id, ...(uDoc.data() || {}) });
+    }
+
+    const isAllSection = cleanSection.toLowerCase() === 'all';
+    const normClassLower = normClass.toLowerCase();
+    const normSecLower = cleanSection.toLowerCase();
+    const cycleKey = resolveCanonicalExamCycleKey({
+      academicYear: canonicalExamYearId,
+      examName: examData.name,
+      examType: examData.examType,
+      terminalExamType: examData.terminalExamType,
+      category: examData.category
+    });
+
+    const isEligibleEnrolledForExam = (studentUid: string, uData: Record<string, any>): boolean => {
+      if (!uData || uData.deleted === true || uData.active === false) return false;
+      const uStatus = String(uData.status || '').trim().toUpperCase();
+      if (uStatus && NON_ELIGIBLE_STUDENT_STATUSES.has(uStatus)) return false;
+      if (uData.examExemptions && uData.examExemptions[cycleKey] === true) return false;
+
+      const enrs = (enrollmentsByUid.get(studentUid) || []).filter(
+        (e) => !canonicalExamYearId || extractCanonicalYear(e) === canonicalExamYearId
+      );
+      if (enrs.length > 0) {
+        const activeEnr = enrs.find((e) => {
+          const st = String(e.status || 'active').trim().toLowerCase();
+          if (NON_ELIGIBLE_ENROLLMENT_STATUSES.has(st)) return false;
+          if (e.examExemptions && e.examExemptions[cycleKey] === true) return false;
+          const eCls = normalizeClass(String(e.class || e.targetClass || '')).trim().toLowerCase();
+          const eSec = getCanonicalSection(e.section || e.targetSection || 'A').toLowerCase();
+          return eCls === normClassLower && (isAllSection || eSec === normSecLower);
+        });
+        return Boolean(activeEnr);
+      }
+
+      const uYear = extractCanonicalYear(uData);
+      if (canonicalExamYearId && uYear && uYear !== canonicalExamYearId) return false;
+      const uCls = normalizeClass(String(uData.class || uData.currentClass || '')).trim().toLowerCase();
+      const uSec = getCanonicalSection(uData.section || uData.currentSection || 'A').toLowerCase();
+      return uCls === normClassLower && (isAllSection || uSec === normSecLower);
+    };
+
+    const resolvedTargetUids = new Set<string>();
+    if (Array.isArray(targetStudentUids) && targetStudentUids.length > 0) {
+      for (const uid of targetStudentUids) {
+        if (uid && String(uid).trim()) resolvedTargetUids.add(String(uid).trim());
+      }
+    } else {
+      for (const [uid, uData] of studentsByUid.entries()) {
+        if (isEligibleEnrolledForExam(uid, uData)) {
+          resolvedTargetUids.add(uid);
+        }
+      }
+      // Also include any active students who already have persisted marks in this exam
+      for (const uid of studentRecordsMap.keys()) {
+        const uData = studentsByUid.get(uid);
+        if (!uData) {
+          resolvedTargetUids.add(uid);
+          continue;
+        }
+        const uStatus = String(uData.status || '').trim().toUpperCase();
+        if (uData.deleted === true || uData.active === false || (uStatus && NON_ELIGIBLE_STUDENT_STATUSES.has(uStatus))) {
+          continue;
+        }
+        resolvedTargetUids.add(uid);
+      }
+    }
+
+    if (resolvedTargetUids.size === 0) {
+      return {
+        ok: false,
+        statusCode: 400,
+        code: 'NO_ELIGIBLE_STUDENTS',
+        error: `No eligible enrolled students found for ${examName} (Class ${normClass}).`
+      };
+    }
+
+    // Collect required enabled subjects from examData.subjectConfigs when configured
+    const requiredSubjects: Array<{ key: string; name: string; thFull: number; prFull: number; hasTh: boolean; hasPr: boolean }> = [];
+    if (examData.subjectConfigs && typeof examData.subjectConfigs === 'object') {
+      for (const [sKey, cfg] of Object.entries<any>(examData.subjectConfigs)) {
+        if (!cfg || cfg.enabled === false) continue;
+        const thFull = Number(cfg.thFull ?? cfg.thFullMarks ?? 75);
+        const prFull = Number(cfg.prFull ?? cfg.prFullMarks ?? 0);
+        requiredSubjects.push({
+          key: String(cfg.subjectKey || sKey).trim(),
+          name: String(cfg.name || cfg.subject || sKey).trim(),
+          thFull,
+          prFull,
+          hasTh: cfg.hasTh !== false && thFull > 0,
+          hasPr: (cfg.hasPr === true || prFull > 0) && prFull > 0
+        });
+      }
+    }
+
+    const authoritativeSummaries: any[] = [];
+    const incompleteErrors: string[] = [];
+    const matchedResultsDocs: admin.firestore.QueryDocumentSnapshot[] = [];
+
+    for (const studentUid of resolvedTargetUids) {
+      const uData = studentsByUid.get(studentUid) || {};
+      const studentName = String(uData.fullName || uData.name || studentUid).trim();
+      const persistedDocSnaps = studentRecordsMap.get(studentUid) || [];
+      const persistedDocs = persistedDocSnaps.map((d) => d.data() || {});
+
+      if (persistedDocs.length === 0) {
+        incompleteErrors.push(`Student ${studentName} has no persisted subject mark records.`);
+        continue;
+      }
+
+      // Verify every required enabled subject in examData.subjectConfigs has a persisted record
+      if (requiredSubjects.length > 0) {
+        const presentKeys = new Set<string>();
+        for (const rd of persistedDocs) {
+          if (rd.subjectKey) presentKeys.add(String(rd.subjectKey).trim().toLowerCase());
+          if (rd.subject) presentKeys.add(String(rd.subject).trim().toLowerCase());
+        }
+        const missingSubjs = requiredSubjects.filter(
+          (reqSubj) =>
+            !presentKeys.has(reqSubj.key.toLowerCase()) && !presentKeys.has(reqSubj.name.toLowerCase())
+        );
+        if (missingSubjs.length > 0) {
+          incompleteErrors.push(
+            `Student ${studentName} is missing required subject(s): ${missingSubjs.map((s) => s.name).join(', ')}.`
+          );
+          continue;
+        }
+      }
+
+      const subjectOutputs = persistedDocs.map((rd) =>
+        calculateSubjectResult(
+          rd.subjectKey || rd.subject,
+          rd.subject || rd.subjectKey,
+          {
+            theoryMarks: rd.thMarks ?? null,
+            practicalMarks: rd.prMarks ?? null,
+            isAbsentTheory: rd.thMarks === 'AB',
+            isAbsentPractical: rd.prMarks === 'AB'
+          },
+          {
+            hasTh: rd.hasTh !== false && (rd.thFull === undefined || Number(rd.thFull) > 0),
+            hasPr: rd.hasPr === true && Number(rd.prFull || 0) > 0,
+            thFullMarks: Number(rd.thFull ?? 75),
+            thPassMarks: Number(rd.thPass ?? computeMinPassMarks(rd.thFull ?? 75)),
+            prFullMarks: Number(rd.prFull ?? 0),
+            prPassMarks: Number(rd.prPass ?? computeMinPassMarks(rd.prFull ?? 0))
+          }
+        )
+      );
+
+      // Guard against out-of-range marks (negative or exceeding full marks)
+      const invalidRangeSubjects = persistedDocs.filter((rd) => {
+        const thFull = Number(rd.thFull ?? 75);
+        const prFull = Number(rd.prFull ?? 0);
+        const thVal = rd.thMarks !== 'AB' && rd.thMarks !== null && rd.thMarks !== undefined && rd.thMarks !== '' ? Number(rd.thMarks) : null;
+        const prVal = rd.prMarks !== 'AB' && rd.prMarks !== null && rd.prMarks !== undefined && rd.prMarks !== '' ? Number(rd.prMarks) : null;
+        if (thVal !== null && (Number.isNaN(thVal) || thVal < 0 || thVal > thFull)) return true;
+        if (prVal !== null && rd.hasPr === true && (Number.isNaN(prVal) || prVal < 0 || prVal > prFull)) return true;
+        return false;
+      });
+      if (invalidRangeSubjects.length > 0) {
+        incompleteErrors.push(
+          `Student ${studentName} has invalid out-of-range marks in: ${invalidRangeSubjects.map((r) => r.subject || r.subjectKey).join(', ')}.`
+        );
+        continue;
+      }
+
+      const aggregate = calculateAggregateResult(normClass, subjectOutputs);
+      if (aggregate.isIncomplete) {
+        incompleteErrors.push(
+          `Student ${studentName} has incomplete marks in: ${aggregate.incompleteSubjects.join(', ')}.`
+        );
+        continue;
+      }
+
+      const subjectsSnapshot: Record<string, any> = {};
+      for (const so of subjectOutputs) {
+        subjectsSnapshot[so.subjectName] = {
+          thMarks: so.theoryMarks,
+          prMarks: so.practicalMarks,
+          thFull: so.thFullMarks,
+          prFull: so.prFullMarks,
+          fullMarks: so.totalFullMarks,
+          obtained: so.totalObtainedMarks,
+          theoryGrade: so.theoryGrade,
+          practicalGrade: so.practicalGrade,
+          subjectGrade: so.subjectGrade,
+          subjectGradePoint: so.subjectGradePoint,
+          isNg: so.isNg,
+          failureReasons: so.failureReasons
+        };
+      }
+
+      const resolvedRemark = resolveStudentRemark('', {
+        isComplete: !aggregate.isIncomplete,
+        evaluatedSubjectCount: subjectOutputs.length,
+        overallStatus: aggregate.overallStatus,
+        aggregatePercentage: aggregate.isNg ? null : aggregate.aggregatePercentage,
+        aggregateGpa: aggregate.overallGpa,
+        failedSubjects: aggregate.failedSubjects
+      });
+
+      matchedResultsDocs.push(...persistedDocSnaps);
+      authoritativeSummaries.push({
+        studentUid,
+        studentId: String(uData.studentId || uData.permanentStudentId || '').trim(),
+        permanentStudentId: String(uData.permanentStudentId || uData.studentId || '').trim(),
+        registrationNo: String(uData.registrationNo || persistedDocs.find((pd: any) => pd.registrationNo)?.registrationNo || '').trim(),
+        studentEmis: String(uData.studentEmis || '').trim(),
+        studentName,
+        rollNo: String(uData.rollNo || '').trim(),
+        rollNumberSnapshot: String(uData.rollNo || '').trim(),
+        totalMarks: aggregate.totalObtainedMarks,
+        total: aggregate.totalObtainedMarks,
+        fullTotal: aggregate.totalFullMarks,
+        percentage: aggregate.isNg ? null : aggregate.aggregatePercentage,
+        gpa: aggregate.overallGpa,
+        gpaDisplayText: aggregate.gpaDisplayText,
+        grade: aggregate.overallGrade,
+        resultStatus: aggregate.overallStatus,
+        overallStatus: aggregate.overallStatus,
+        isNg: aggregate.isNg,
+        failedSubjects: aggregate.failedSubjects,
+        rank: null,
+        isHistoricalSnapshot: false,
+        attendance: Number(uData.attendance || 0),
+        personalizedRemark: resolvedRemark,
+        remarks: resolvedRemark,
+        classTeacherRemark: resolvedRemark,
+        subjects: subjectsSnapshot,
+        templateSnapshot
+      });
+    }
+
+    if (incompleteErrors.length > 0) {
+      return {
+        ok: false,
+        statusCode: 400,
+        code: 'INCOMPLETE_OR_INVALID_MARKS',
+        error: `Publication blocked due to validation/completeness issues (${incompleteErrors.length}): ${incompleteErrors.slice(0, 3).join(' | ')}`,
+        incompleteErrors
+      };
+    }
+
+    return {
+      ok: true,
+      normClass,
+      cleanSection,
+      canonicalExamYearId,
+      examName,
+      workflowMode,
+      preparationCycle,
+      authoritativeSummaries,
+      resultsDocs: matchedResultsDocs
+    };
+  }
+
+  // --- ADMIN-ONLY BULK RESULT PUBLICATION ENDPOINT (Share Mode + Standalone Mode, Multi-Class Atomic) ---
+  app.post('/api/results/publish-batch', rateLimiter(30, 60000), async (req: Request, res: Response) => {
+    try {
+      const adminUser = await requireAdminAuth(req, res);
+      if (!adminUser) return;
+
+      const rawExamIds = Array.isArray(req.body?.examIds) ? req.body.examIds : [];
+      const uniqueExamIds: string[] = Array.from(
+        new Set(
+          rawExamIds
+            .map((id: any) => String(id || '').trim())
+            .filter((id: string) => id.length > 0 && id.length <= 140)
+        )
+      );
+      if (uniqueExamIds.length === 0) {
+        return res.status(400).json({ error: 'Select at least one examination to publish.' });
+      }
+      if (uniqueExamIds.length > 50) {
+        return res.status(400).json({ error: 'Bulk publication is limited to 50 examinations per batch.' });
+      }
+
+      const autoApproveStandalone = req.body?.autoApproveStandalone === true;
+      const publicationBatchId =
+        typeof req.body?.publicationBatchId === 'string' && /^[a-zA-Z0-9_-]{4,80}$/.test(req.body.publicationBatchId.trim())
+          ? req.body.publicationBatchId.trim()
+          : `batch_${crypto.randomUUID()}`;
+
+      const db = getAdminDb();
+      const batchDocRef = db.collection('publication_batches').doc(publicationBatchId);
+      const startedAtIso = new Date().toISOString();
+
+      // Atomic idempotency claim on publicationBatchId to block concurrent duplicate bulk requests
+      const batchClaim = await db.runTransaction(async (txn) => {
+        const snap = await txn.get(batchDocRef);
+        if (snap.exists) {
+          return { duplicate: true, existing: snap.data() || {} };
+        }
+        txn.create(batchDocRef, {
+          publicationBatchId,
+          status: 'IN_PROGRESS',
+          requestedExamIds: uniqueExamIds,
+          createdBy: adminUser.email,
+          createdByUid: adminUser.uid,
+          createdAt: startedAtIso,
+          updatedAt: startedAtIso
+        });
+        return { duplicate: false };
+      });
+
+      if (batchClaim.duplicate) {
+        return res.status(409).json({
+          error: 'Duplicate bulk publication request for this publicationBatchId.',
+          duplicate: true,
+          publicationBatchId
+        });
+      }
+
+      let templateSnapshot: any = null;
+      try {
+        const tplSnap = await db.collection('settings').doc('result_template').get();
+        if (tplSnap.exists) templateSnapshot = tplSnap.data();
+      } catch (_) {}
+
+      const publishedExams: Array<{
+        examId: string;
+        examName: string;
+        className: string;
+        section: string;
+        academicYear: string;
+        workflowMode: string;
+        preparationCycle: number;
+        publishedStudentCount: number;
+        publishedAt: string;
+      }> = [];
+      const rejectedExams: Array<{
+        examId: string;
+        examName: string;
+        className: string;
+        section: string;
+        code: string;
+        statusCode: number;
+        reason: string;
+      }> = [];
+
+      for (const examId of uniqueExamIds) {
+        const examRef = db.collection('exams').doc(examId);
+        const examSnap = await examRef.get();
+        if (!examSnap.exists) {
+          rejectedExams.push({
+            examId,
+            examName: examId,
+            className: '',
+            section: '',
+            code: 'NOT_FOUND',
+            statusCode: 404,
+            reason: 'Parent exam document not found.'
+          });
+          continue;
+        }
+        const examData = examSnap.data() || {};
+        const validation = await validateExamForAuthoritativePublish({
+          db,
+          examId,
+          examData,
+          templateSnapshot,
+          allowStandaloneDirectApproval: autoApproveStandalone
+        });
+
+        if (validation.ok === false) {
+          rejectedExams.push({
+            examId,
+            examName: String(examData.name || examData.examType || examId),
+            className: String(examData.class || examData.targetClass || ''),
+            section: String(examData.section || examData.targetSection || 'A'),
+            code: validation.code,
+            statusCode: validation.statusCode,
+            reason: validation.error
+          });
+          continue;
+        }
+
+        const publishedAtIso = new Date().toISOString();
+        const txnOutcome: any = await db.runTransaction(async (txn) => {
+          const freshSnap = await txn.get(examRef);
+          const cur = freshSnap.data() || {};
+          if (cur.status === 'PUBLISHED' || cur.published === true) {
+            return { ok: false, statusCode: 409, code: 'ALREADY_PUBLISHED', error: 'Examination was already published by another concurrent request.' };
+          }
+          const curStatus = String(cur.status || 'DRAFT').toUpperCase();
+          const curMode = String(cur.workflowMode || 'CONNECTED').toUpperCase();
+          const canCommit =
+            curStatus === 'APPROVED' ||
+            (curMode === 'STANDALONE' && autoApproveStandalone && (curStatus === 'READY_FOR_REVIEW' || curStatus === 'DRAFT'));
+          if (!canCommit) {
+            return { ok: false, statusCode: 400, code: 'NOT_APPROVED', error: `Examination status changed to ${curStatus} before commit.` };
+          }
+          txn.update(examRef, {
+            status: 'PUBLISHED',
+            published: true,
+            partialPublished: false,
+            publishedAt: publishedAtIso,
+            publishedBy: adminUser.email,
+            publishedByUid: adminUser.uid,
+            publicationBatchId,
+            templateSnapshot,
+            updatedAt: publishedAtIso
+          });
+          return { ok: true, data: cur };
+        });
+
+        if (!txnOutcome.ok) {
+          rejectedExams.push({
+            examId,
+            examName: validation.examName,
+            className: validation.normClass,
+            section: validation.cleanSection,
+            code: txnOutcome.code,
+            statusCode: txnOutcome.statusCode,
+            reason: txnOutcome.error
+          });
+          continue;
+        }
+
+        let writeBatch = db.batch();
+        let opCount = 0;
+        const commitIfFull = async () => {
+          if (opCount >= 400) {
+            await writeBatch.commit();
+            writeBatch = db.batch();
+            opCount = 0;
+          }
+        };
+
+        for (const summary of validation.authoritativeSummaries) {
+          const summaryRef = db.collection('resultSummary').doc(`${examId}_${summary.studentUid}`);
+          writeBatch.set(
+            summaryRef,
+            {
+              examId,
+              examType: validation.examName,
+              workflowMode: validation.workflowMode,
+              ...summary,
+              class: validation.normClass,
+              section: validation.cleanSection,
+              academicYear: validation.canonicalExamYearId,
+              published: true,
+              publishedAt: publishedAtIso,
+              publicationBatchId
+            },
+            { merge: true }
+          );
+          opCount++;
+          await commitIfFull();
+        }
+
+        for (const docSnap of validation.resultsDocs) {
+          const rd = docSnap.data();
+          writeBatch.update(docSnap.ref, { published: true, publishedAt: publishedAtIso });
+          opCount++;
+          await commitIfFull();
+          if (rd.studentUid) {
+            const secureRef = db.collection('results_secure').doc(rd.studentUid).collection('records').doc(docSnap.id);
+            writeBatch.set(secureRef, { published: true, publishedAt: publishedAtIso }, { merge: true });
+            opCount++;
+            await commitIfFull();
+          }
+        }
+        if (opCount > 0) await writeBatch.commit();
+
+        publishedExams.push({
+          examId,
+          examName: validation.examName,
+          className: validation.normClass,
+          section: validation.cleanSection,
+          academicYear: validation.canonicalExamYearId,
+          workflowMode: validation.workflowMode,
+          preparationCycle: validation.preparationCycle,
+          publishedStudentCount: validation.authoritativeSummaries.length,
+          publishedAt: publishedAtIso
+        });
+      }
+
+      const completedAtIso = new Date().toISOString();
+      if (publishedExams.length === 0) {
+        await batchDocRef.set(
+          {
+            status: 'REJECTED',
+            publishedExams: [],
+            rejectedExams,
+            totalPublishedStudents: 0,
+            updatedAt: completedAtIso
+          },
+          { merge: true }
+        );
+        return res.status(400).json({
+          success: false,
+          publicationBatchId,
+          publishedExams: [],
+          rejectedExams,
+          error: `None of the ${uniqueExamIds.length} selected examination(s) could be published. Review validation details.`
+        });
+      }
+
+      const outboxEventId = `batch_${publicationBatchId}`;
+      const totalPublishedStudents = publishedExams.reduce((acc, e) => acc + e.publishedStudentCount, 0);
+
+      await db.collection('notification_outbox').doc(outboxEventId).set({
+        eventId: outboxEventId,
+        eventType: 'RESULT_PUBLICATION_BATCH',
+        payload: {
+          publicationBatchId,
+          items: publishedExams.map((pe) => ({
+            examId: pe.examId,
+            examType: pe.examName,
+            className: pe.className,
+            section: pe.section,
+            academicYear: pe.academicYear,
+            preparationCycle: pe.preparationCycle
+          }))
+        },
+        status: 'PENDING',
+        attempts: 0,
+        maxAttempts: 5,
+        nextRetryAt: completedAtIso,
+        createdAt: completedAtIso,
+        updatedAt: completedAtIso,
+        lastError: null
+      });
+
+      const batchStatus = rejectedExams.length > 0 ? 'PARTIAL_SUCCESS' : 'COMPLETED';
+      await batchDocRef.set(
+        {
+          status: batchStatus,
+          outboxEventId,
+          publishedExams,
+          rejectedExams,
+          totalPublishedStudents,
+          completedAt: completedAtIso,
+          updatedAt: completedAtIso
+        },
+        { merge: true }
+      );
+
+      await recordServerAuditLog({
+        actorUid: adminUser.uid,
+        actorEmail: adminUser.email,
+        actorName: adminUser.userData?.fullName || adminUser.email,
+        actorRole: adminUser.role,
+        adminTier: adminUser.adminTier,
+        targetId: publicationBatchId,
+        action: 'EXAM_BATCH_PUBLISHED',
+        category: 'academic',
+        result: rejectedExams.length > 0 ? 'PARTIAL' : 'SUCCESS',
+        reason: `Bulk published ${publishedExams.length}/${uniqueExamIds.length} exam(s) (${totalPublishedStudents} students) in batch ${publicationBatchId}`
+      });
+
+      // Bounded inline outbox flush (never delays or fails HTTP publication response on slow/failing email provider)
+      const isLocalTestEnv = process.env.NODE_ENV === 'test' || process.env.USE_FIREBASE_EMULATOR === 'true';
+      const minInlineMs = isLocalTestEnv ? 20 : 1000;
+      const inlineTimeoutMs = Math.max(minInlineMs, Math.min(15000, Number(process.env.OUTBOX_INLINE_FLUSH_MS || 8000)));
+      let outboxProcessedInline = false;
+      try {
+        let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+        const flag = await Promise.race([
+          processNotificationOutbox({ targetEventId: outboxEventId }).then(() => 'DONE'),
+          new Promise<string>((resolve) => {
+            timeoutHandle = setTimeout(() => resolve('TIMEOUT'), inlineTimeoutMs);
+          })
+        ]);
+        if (timeoutHandle) clearTimeout(timeoutHandle);
+        outboxProcessedInline = flag === 'DONE';
+      } catch (outboxErr: any) {
+        console.warn('[OUTBOX] Inline batch publish flush warning:', outboxErr?.message || outboxErr);
+      }
+
+      return res.json({
+        success: true,
+        partialSuccess: rejectedExams.length > 0,
+        status: batchStatus,
+        publicationBatchId,
+        outboxEventId,
+        outboxProcessedInline,
+        totalPublishedStudents,
+        publishedExams,
+        rejectedExams,
+        message:
+          rejectedExams.length > 0
+            ? `Published ${publishedExams.length} examination(s); ${rejectedExams.length} rejected due to validation.`
+            : `Published all ${publishedExams.length} examination(s) successfully.`
+      });
+    } catch (err: any) {
+      console.error('[SECURITY] Error in /api/results/publish-batch:', err);
+      return res.status(500).json({ error: 'Internal server error during bulk publication: ' + err.message });
+    }
+  });
+
+  // --- ADMIN-ONLY STANDALONE SINGLE-STUDENT RESULT PUBLICATION ENDPOINT (Same Common Digest Engine) ---
+  app.post('/api/results/publish-student', rateLimiter(30, 60000), async (req: Request, res: Response) => {
+    try {
+      const adminUser = await requireAdminAuth(req, res);
+      if (!adminUser) return;
+
+      const examId = String(req.body?.examId || '').trim();
+      const studentUid = String(req.body?.studentUid || '').trim();
+      if (!examId || !studentUid) {
+        return res.status(400).json({ error: 'Missing required parameters (examId, studentUid).' });
+      }
+
+      const db = getAdminDb();
+      const examRef = db.collection('exams').doc(examId);
+      const examSnap = await examRef.get();
+      if (!examSnap.exists) {
+        return res.status(404).json({ error: 'Parent exam document not found.' });
+      }
+      const examData = examSnap.data() || {};
+
+      let templateSnapshot: any = null;
+      try {
+        const tplSnap = await db.collection('settings').doc('result_template').get();
+        if (tplSnap.exists) templateSnapshot = tplSnap.data();
+      } catch (_) {}
+
+      const validation = await validateExamForAuthoritativePublish({
+        db,
+        examId,
+        examData,
+        templateSnapshot,
+        targetStudentUids: [studentUid],
+        allowStandaloneDirectApproval: true
+      });
+
+      if (validation.ok === false) {
+        return res.status(validation.statusCode).json({ error: validation.error, code: validation.code });
+      }
+
+      const summary = validation.authoritativeSummaries[0];
+      if (!summary) {
+        return res.status(400).json({ error: 'Unable to compute authoritative result for this student.' });
+      }
+
+      const summaryRef = db.collection('resultSummary').doc(`${examId}_${studentUid}`);
+      const publishedAtIso = new Date().toISOString();
+      const publicationBatchId =
+        typeof req.body?.publicationBatchId === 'string' && /^[a-zA-Z0-9_-]{4,80}$/.test(req.body.publicationBatchId.trim())
+          ? req.body.publicationBatchId.trim()
+          : `batch_${crypto.randomUUID()}`;
+
+      // Atomic duplicate guard per student & preparationCycle
+      const txnGuard = await db.runTransaction(async (txn) => {
+        const existingSummary = await txn.get(summaryRef);
+        const existingData = existingSummary.exists ? existingSummary.data() || {} : {};
+        if (
+          existingData.published === true &&
+          Number(existingData.preparationCycle || 1) >= validation.preparationCycle
+        ) {
+          return { duplicate: true };
+        }
+        txn.set(
+          summaryRef,
+          {
+            examId,
+            examType: validation.examName,
+            workflowMode: validation.workflowMode,
+            ...summary,
+            class: validation.normClass,
+            section: validation.cleanSection,
+            academicYear: validation.canonicalExamYearId,
+            preparationCycle: validation.preparationCycle,
+            published: true,
+            publishedAt: publishedAtIso,
+            publicationBatchId
+          },
+          { merge: true }
+        );
+        txn.update(examRef, {
+          partialPublished: true,
+          publishedStudentUids: FieldValue.arrayUnion(studentUid),
+          lastPartialPublishedAt: publishedAtIso,
+          updatedAt: publishedAtIso
+        });
+        return { duplicate: false };
+      });
+
+      if (txnGuard.duplicate) {
+        return res.status(409).json({
+          error: 'This student result has already been published for the current examination cycle.'
+        });
+      }
+
+      const writeBatch = db.batch();
+      for (const docSnap of validation.resultsDocs) {
+        writeBatch.update(docSnap.ref, { published: true, publishedAt: publishedAtIso });
+        const secureRef = db.collection('results_secure').doc(studentUid).collection('records').doc(docSnap.id);
+        writeBatch.set(secureRef, { published: true, publishedAt: publishedAtIso }, { merge: true });
+      }
+
+      const outboxEventId = `pub_stu_${examId}_c${validation.preparationCycle}_${studentUid}`.replace(/[^a-zA-Z0-9_-]/g, '_');
+      writeBatch.set(db.collection('notification_outbox').doc(outboxEventId), {
+        eventId: outboxEventId,
+        eventType: 'RESULT_PUBLICATION_BATCH',
+        payload: {
+          publicationBatchId,
+          items: [
+            {
+              examId,
+              examType: validation.examName,
+              className: validation.normClass,
+              section: validation.cleanSection,
+              academicYear: validation.canonicalExamYearId,
+              preparationCycle: validation.preparationCycle,
+              studentUids: [studentUid]
+            }
+          ]
+        },
+        status: 'PENDING',
+        attempts: 0,
+        maxAttempts: 5,
+        nextRetryAt: publishedAtIso,
+        createdAt: publishedAtIso,
+        updatedAt: publishedAtIso,
+        lastError: null
+      });
+      await writeBatch.commit();
+
+      await recordServerAuditLog({
+        actorUid: adminUser.uid,
+        actorEmail: adminUser.email,
+        actorName: adminUser.userData?.fullName || adminUser.email,
+        actorRole: adminUser.role,
+        adminTier: adminUser.adminTier,
+        targetId: `${examId}_${studentUid}`,
+        action: 'STUDENT_RESULT_PUBLISHED',
+        category: 'academic',
+        result: 'SUCCESS',
+        reason: `Published individual Standalone result for ${summary.studentName} (${examId}, cycle ${validation.preparationCycle})`
+      });
+
+      const isLocalTestEnv = process.env.NODE_ENV === 'test' || process.env.USE_FIREBASE_EMULATOR === 'true';
+      const minInlineMs = isLocalTestEnv ? 20 : 1000;
+      const inlineTimeoutMs = Math.max(minInlineMs, Math.min(15000, Number(process.env.OUTBOX_INLINE_FLUSH_MS || 8000)));
+      let outboxProcessedInline = false;
+      try {
+        let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+        const flag = await Promise.race([
+          processNotificationOutbox({ targetEventId: outboxEventId }).then(() => 'DONE'),
+          new Promise<string>((resolve) => {
+            timeoutHandle = setTimeout(() => resolve('TIMEOUT'), inlineTimeoutMs);
+          })
+        ]);
+        if (timeoutHandle) clearTimeout(timeoutHandle);
+        outboxProcessedInline = flag === 'DONE';
+      } catch (outboxErr: any) {
+        console.warn('[OUTBOX] Inline single-student publish flush warning:', outboxErr?.message || outboxErr);
+      }
+
+      return res.json({
+        success: true,
+        examId,
+        studentUid,
+        studentName: summary.studentName,
+        publicationBatchId,
+        outboxEventId,
+        outboxProcessedInline,
+        publishedAt: publishedAtIso,
+        message: 'Student result published successfully.'
+      });
+    } catch (err: any) {
+      console.error('[SECURITY] Error in /api/results/publish-student:', err);
+      return res.status(500).json({ error: 'Internal server error publishing student result: ' + err.message });
+    }
+  });
+
+  // --- ADMIN-ONLY BULK PUBLICATION & DIGEST HUB OVERVIEW ---
+  app.get('/api/results/publication-hub', rateLimiter(60, 60000), async (req: Request, res: Response) => {
+    try {
+      const adminUser = await requireAdminAuth(req, res);
+      if (!adminUser) return;
+
+      const db = getAdminDb();
+      const [examsSnap, resultsSnap, usersSnap, batchesSnap, digestsSnap] = await Promise.all([
+        db.collection('exams').get(),
+        db.collection('results').get(),
+        db.collection('users').where('role', '==', 'student').get(),
+        db.collection('publication_batches').get(),
+        db.collection('guardian_email_digests').get()
+      ]);
+
+      const resultsByExam = new Map<string, Map<string, any[]>>();
+      for (const rDoc of resultsSnap.docs) {
+        const rd = rDoc.data() || {};
+        const eid = String(rd.examId || '').trim();
+        const suid = String(rd.studentUid || '').trim();
+        if (!eid || !suid) continue;
+        if (!resultsByExam.has(eid)) resultsByExam.set(eid, new Map());
+        const stuMap = resultsByExam.get(eid)!;
+        if (!stuMap.has(suid)) stuMap.set(suid, []);
+        stuMap.get(suid)!.push(rd);
+      }
+
+      const activeStudents = usersSnap.docs
+        .map((d) => ({ uid: d.id, ...(d.data() || {}) } as Record<string, any>))
+        .filter((u) => {
+          if (u.deleted === true || u.active === false) return false;
+          const st = String(u.status || '').trim().toUpperCase();
+          return !st || !NON_ELIGIBLE_STUDENT_STATUSES.has(st);
+        });
+
+      const examItems: any[] = [];
+      const academicYearSet = new Set<string>();
+
+      for (const eDoc of examsSnap.docs) {
+        const ed = eDoc.data() || {};
+        const examId = eDoc.id;
+        const normClass = normalizeClass(String(ed.class || ed.targetClass || '')).trim();
+        const cleanSection = getCanonicalSection(ed.section || ed.targetSection || 'A');
+        const year = resolveCanonicalAcademicYearId(ed) || extractCanonicalYear(ed) || '';
+        if (year) academicYearSet.add(year);
+        const workflowMode = String(ed.workflowMode || 'CONNECTED').trim().toUpperCase();
+        const rawStatus = String(ed.status || 'DRAFT').trim().toUpperCase();
+        const isPublished = ed.published === true || rawStatus === 'PUBLISHED';
+        const isPartial = !isPublished && ed.partialPublished === true;
+
+        const isAllSec = cleanSection.toLowerCase() === 'all';
+        const classStudents = activeStudents.filter((u) => {
+          const uCls = normalizeClass(String(u.class || u.currentClass || '')).trim().toLowerCase();
+          const uSec = getCanonicalSection(u.section || u.currentSection || 'A').toLowerCase();
+          const uYear = extractCanonicalYear(u);
+          if (year && uYear && uYear !== year) return false;
+          return uCls === normClass.toLowerCase() && (isAllSec || uSec === cleanSection.toLowerCase());
+        });
+
+        const stuMarksMap = resultsByExam.get(examId) || new Map<string, any[]>();
+        const enabledConfigs =
+          ed.subjectConfigs && typeof ed.subjectConfigs === 'object'
+            ? Object.entries<any>(ed.subjectConfigs).filter(([, cfg]) => cfg && cfg.enabled !== false)
+            : [];
+
+        const targetUids = new Set<string>([...classStudents.map((s) => s.uid), ...stuMarksMap.keys()]);
+        let completeStudents = 0;
+        let incompleteStudents = 0;
+
+        for (const uid of targetUids) {
+          const docs = stuMarksMap.get(uid) || [];
+          if (docs.length === 0) {
+            incompleteStudents++;
+            continue;
+          }
+          if (enabledConfigs.length > 0) {
+            const keys = new Set<string>();
+            for (const rd of docs) {
+              if (rd.subjectKey) keys.add(String(rd.subjectKey).trim().toLowerCase());
+              if (rd.subject) keys.add(String(rd.subject).trim().toLowerCase());
+            }
+            const missingAny = enabledConfigs.some(([k, cfg]) => {
+              const nm = String(cfg.name || cfg.subject || k).trim().toLowerCase();
+              return !keys.has(String(cfg.subjectKey || k).trim().toLowerCase()) && !keys.has(nm);
+            });
+            if (missingAny) {
+              incompleteStudents++;
+              continue;
+            }
+          }
+          const outputs = docs.map((rd) =>
+            calculateSubjectResult(
+              rd.subjectKey || rd.subject,
+              rd.subject || rd.subjectKey,
+              {
+                theoryMarks: rd.thMarks ?? null,
+                practicalMarks: rd.prMarks ?? null,
+                isAbsentTheory: rd.thMarks === 'AB',
+                isAbsentPractical: rd.prMarks === 'AB'
+              },
+              {
+                hasTh: rd.hasTh !== false && (rd.thFull === undefined || Number(rd.thFull) > 0),
+                hasPr: rd.hasPr === true && Number(rd.prFull || 0) > 0,
+                thFullMarks: Number(rd.thFull ?? 75),
+                thPassMarks: Number(rd.thPass ?? computeMinPassMarks(rd.thFull ?? 75)),
+                prFullMarks: Number(rd.prFull ?? 0),
+                prPassMarks: Number(rd.prPass ?? computeMinPassMarks(rd.prFull ?? 0))
+              }
+            )
+          );
+          const agg = calculateAggregateResult(normClass, outputs);
+          if (agg.isIncomplete) incompleteStudents++;
+          else completeStudents++;
+        }
+
+        let readinessStatus: 'PUBLISHED' | 'READY' | 'PARTIAL_PUBLISHED' | 'DRAFT' | 'INCOMPLETE' = 'DRAFT';
+        let validationReason = '';
+
+        if (isPublished) {
+          readinessStatus = 'PUBLISHED';
+        } else if (targetUids.size === 0) {
+          readinessStatus = 'INCOMPLETE';
+          validationReason = 'No enrolled students or mark sheets found.';
+        } else if (incompleteStudents > 0) {
+          readinessStatus = isPartial ? 'PARTIAL_PUBLISHED' : 'INCOMPLETE';
+          validationReason = `${incompleteStudents} of ${targetUids.size} student(s) have missing or incomplete marks.`;
+        } else if (rawStatus === 'APPROVED' || workflowMode === 'STANDALONE') {
+          readinessStatus = 'READY';
+        } else {
+          readinessStatus = 'DRAFT';
+          validationReason = `Requires Admin Approval before publication (current status: ${rawStatus}).`;
+        }
+
+        examItems.push({
+          examId,
+          examName: String(ed.name || ed.examType || ed.terminalExamType || examId).trim(),
+          className: normClass,
+          section: cleanSection,
+          academicYear: year,
+          workflowMode,
+          rawStatus,
+          readinessStatus,
+          canBulkPublish: readinessStatus === 'READY',
+          validationReason,
+          canonicalExamCycleKey: resolveCanonicalExamCycleKey({
+            academicYear: year,
+            examName: ed.name,
+            examType: ed.examType,
+            terminalExamType: ed.terminalExamType,
+            category: ed.category
+          }),
+          preparationCycle: Math.max(1, Number(ed.preparationCycle || 1)),
+          totalStudents: targetUids.size,
+          completeStudents,
+          incompleteStudents,
+          publishedAt: ed.publishedAt || null
+        });
+      }
+
+      examItems.sort((a, b) => {
+        const order: Record<string, number> = { READY: 0, PARTIAL_PUBLISHED: 1, DRAFT: 2, INCOMPLETE: 3, PUBLISHED: 4 };
+        const diff = (order[a.readinessStatus] ?? 9) - (order[b.readinessStatus] ?? 9);
+        if (diff !== 0) return diff;
+        return a.className.localeCompare(b.className, undefined, { numeric: true });
+      });
+
+      const digestStats = {
+        totalDigests: 0,
+        waitingForSiblings: 0,
+        processing: 0,
+        accepted: 0,
+        failed: 0,
+        bounced: 0,
+        unconfigured: 0,
+        haltedUnpublished: 0
+      };
+      for (const dDoc of digestsSnap.docs) {
+        const dd = dDoc.data() || {};
+        digestStats.totalDigests++;
+        const st = String(dd.status || '').toUpperCase();
+        if (st === 'WAITING_FOR_SIBLINGS') digestStats.waitingForSiblings++;
+        else if (st === 'PROCESSING') digestStats.processing++;
+        else if (st === 'ACCEPTED') digestStats.accepted++;
+        else if (st === 'FAILED') digestStats.failed++;
+        else if (st === 'BOUNCED') digestStats.bounced++;
+        else if (st === 'UNCONFIGURED') digestStats.unconfigured++;
+        else if (st === 'HALTED_UNPUBLISHED') digestStats.haltedUnpublished++;
+      }
+
+      const batches = batchesSnap.docs
+        .map((d) => {
+          const b = d.data() || {};
+          return {
+            publicationBatchId: d.id,
+            status: b.status || 'UNKNOWN',
+            createdAt: b.createdAt || null,
+            completedAt: b.completedAt || null,
+            publishedCount: Array.isArray(b.publishedExams) ? b.publishedExams.length : 0,
+            rejectedCount: Array.isArray(b.rejectedExams) ? b.rejectedExams.length : 0,
+            totalPublishedStudents: Number(b.totalPublishedStudents || 0),
+            digestSummary: b.digestSummary || null
+          };
+        })
+        .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))
+        .slice(0, 20);
+
+      return res.json({
+        success: true,
+        exams: examItems,
+        batches,
+        digestStats,
+        academicYears: Array.from(academicYearSet).sort().reverse()
+      });
+    } catch (err: any) {
+      console.error('[SECURITY] Error in /api/results/publication-hub:', err);
+      return res.status(500).json({ error: 'Failed to load publication hub: ' + err.message });
     }
   });
 
@@ -4606,13 +6430,16 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
           return { statusCode: 404, error: 'Examination document not found.' };
         }
         const examData = examSnap.data() || {};
-        if (examData.published !== true && examData.status !== 'PUBLISHED') {
+        if (examData.published !== true && examData.status !== 'PUBLISHED' && examData.partialPublished !== true) {
           return { statusCode: 400, error: 'Examination is not currently published.' };
         }
 
+        const nextPreparationCycle = Number(examData.preparationCycle || 1) + 1;
         transaction.update(examRef, {
           status: 'DRAFT',
           published: false,
+          partialPublished: false,
+          preparationCycle: nextPreparationCycle,
           unpublishedAt: nowIso,
           unpublishedBy: adminUser.email,
           unpublishedByUid: adminUser.uid,
@@ -4621,7 +6448,7 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
           updatedBy: adminUser.email,
           updatedByUid: adminUser.uid
         });
-        return { statusCode: 200, data: examData };
+        return { statusCode: 200, data: { ...examData, preparationCycle: nextPreparationCycle } };
       });
 
       if (txnResult.error) {
@@ -4744,6 +6571,7 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
         examId,
         status: 'DRAFT',
         published: false,
+        preparationCycle: Number(examMeta.preparationCycle || 2),
         revertedSummaries: updatedSummaryIds.size,
         revertedResults: resultsSnap.size,
         unpublishedAt: nowIso,
@@ -4752,6 +6580,793 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
     } catch (err: any) {
       console.error('[SECURITY] Error in /api/results/unpublish:', err);
       return res.status(500).json({ error: 'Internal server error unpublishing examination: ' + err.message });
+    }
+  });
+
+  // Trusted Endpoint: Scoped Published Results Read for Authenticated Students, Parents, Teachers, and Admins (C2)
+  function validateStudentQueryParam(rawQuery: any): { valid: boolean; value: string } {
+    if (rawQuery === undefined || rawQuery === null || rawQuery === '') {
+      return { valid: true, value: '' };
+    }
+    if (typeof rawQuery !== 'string') {
+      return { valid: false, value: '' };
+    }
+    const v = rawQuery.trim();
+    if (!v) return { valid: true, value: '' };
+    if (v.length > 128 || v.includes('/') || v.includes('\\') || v.includes('..') || /[\x00-\x1f\x7f\s]/.test(v)) {
+      return { valid: false, value: '' };
+    }
+    if (!/^[a-zA-Z0-9_.@:-]+$/.test(v)) {
+      return { valid: false, value: '' };
+    }
+    return { valid: true, value: v };
+  }
+
+  async function resolvePortalStudentAccess(
+    db: admin.firestore.Firestore,
+    authUser: ServerCaller,
+    requestedQuery: string,
+    endpointKind: 'results' | 'notices'
+  ): Promise<
+    | { ok: true; targetUid: string | null; resolvedProfile: Record<string, any> }
+    | { ok: false; status: number; error: string }
+  > {
+    if (authUser.role === 'student') {
+      const children: any[] = Array.isArray(authUser.userData?.children) ? authUser.userData.children : [];
+      const ownIdentifiers = new Set(
+        [
+          authUser.uid,
+          authUser.userData?.studentId,
+          authUser.userData?.permanentStudentId
+        ]
+          .filter(Boolean)
+          .map((v: any) => String(v).trim())
+      );
+
+      if (!requestedQuery || ownIdentifiers.has(requestedQuery)) {
+        return { ok: true, targetUid: authUser.uid, resolvedProfile: authUser.userData || {} };
+      }
+
+      const matchedChild = children.find(
+        (c: any) =>
+          String(c?.studentUid || '').trim() === requestedQuery ||
+          String(c?.studentId || '').trim() === requestedQuery
+      );
+      if (!matchedChild) {
+        return {
+          ok: false,
+          status: 403,
+          error:
+            endpointKind === 'results'
+              ? 'Forbidden: Students may only access their own published results.'
+              : 'Forbidden: Students and guardians may only access publication notices for their own linked student record.'
+        };
+      }
+      if (matchedChild.studentUid) {
+        const childUid = String(matchedChild.studentUid).trim();
+        const childSnap = await db.collection('users').doc(childUid).get();
+        return {
+          ok: true,
+          targetUid: childUid,
+          resolvedProfile: childSnap.exists ? childSnap.data() || {} : {}
+        };
+      }
+      const childUserSnap = await db.collection('users').where('studentId', '==', requestedQuery).limit(1).get();
+      if (childUserSnap.empty) {
+        return { ok: true, targetUid: null, resolvedProfile: {} };
+      }
+      return {
+        ok: true,
+        targetUid: childUserSnap.docs[0].id,
+        resolvedProfile: childUserSnap.docs[0].data() || {}
+      };
+    }
+
+    if (authUser.role !== 'admin' && authUser.role !== 'teacher') {
+      return { ok: false, status: 403, error: 'Forbidden: Unsupported role.' };
+    }
+
+    if (!requestedQuery) {
+      if (authUser.role === 'teacher') {
+        return { ok: false, status: 400, error: 'Missing required studentId parameter.' };
+      }
+      return { ok: true, targetUid: authUser.uid, resolvedProfile: authUser.userData || {} };
+    }
+
+    // Authoritative student lookup in Firestore (never trust client query string as proof of authorization)
+    let resolvedUid: string | null = null;
+    let resolvedProfile: Record<string, any> = {};
+
+    const directSnap = await db.collection('users').doc(requestedQuery).get();
+    if (directSnap.exists && String(directSnap.data()?.role || '').toLowerCase() === 'student') {
+      resolvedUid = directSnap.id;
+      resolvedProfile = directSnap.data() || {};
+    } else {
+      const byIdSnap = await db.collection('users').where('studentId', '==', requestedQuery).where('role', '==', 'student').limit(1).get();
+      if (!byIdSnap.empty) {
+        resolvedUid = byIdSnap.docs[0].id;
+        resolvedProfile = byIdSnap.docs[0].data() || {};
+      } else {
+        const byPermSnap = await db.collection('users').where('permanentStudentId', '==', requestedQuery).where('role', '==', 'student').limit(1).get();
+        if (!byPermSnap.empty) {
+          resolvedUid = byPermSnap.docs[0].id;
+          resolvedProfile = byPermSnap.docs[0].data() || {};
+        } else {
+          const byRollSnap = await db.collection('users').where('rollNo', '==', requestedQuery).where('role', '==', 'student').limit(1).get();
+          if (!byRollSnap.empty) {
+            resolvedUid = byRollSnap.docs[0].id;
+            resolvedProfile = byRollSnap.docs[0].data() || {};
+          }
+        }
+      }
+    }
+
+    if (authUser.role === 'admin') {
+      return { ok: true, targetUid: resolvedUid, resolvedProfile };
+    }
+
+    // Strict server-side Teacher authorization check against authoritative student enrollments & profile
+    // Never leak student existence to unauthorized teachers (uniform 403 Forbidden)
+    if (!resolvedUid) {
+      return {
+        ok: false,
+        status: 403,
+        error: 'Forbidden: You are not authorized to access this student record.'
+      };
+    }
+
+    const INVALID_ENROLLMENT_STATUSES = new Set(['deleted', 'cancelled', 'canceled', 'invalid', 'rejected', 'draft']);
+    const enrollmentSnap = await db.collection('student_enrollments').where('studentUid', '==', resolvedUid).get();
+    const authoritativeScopes: Array<{ className: string; section: string; academicYear: string }> = [];
+
+    for (const eDoc of enrollmentSnap.docs) {
+      const ed = eDoc.data() || {};
+      if (ed.deleted === true) continue;
+      if (String(ed.studentUid || '').trim() !== resolvedUid) continue;
+      const st = String(ed.status || '').trim().toLowerCase();
+      if (st && INVALID_ENROLLMENT_STATUSES.has(st)) continue;
+      const eClass = normalizeClass(String(ed.class || ed.className || '')).trim();
+      const eSec = String(ed.section || 'A').trim() || 'A';
+      const eYear =
+        parseAndValidateAcademicYear(String(ed.canonicalAcademicYearId || ed.academicYear || ed.bsYear || '')) ||
+        String(ed.canonicalAcademicYearId || ed.academicYear || ed.bsYear || '').trim();
+      if (eClass && eYear) {
+        authoritativeScopes.push({ className: eClass, section: eSec, academicYear: eYear });
+      }
+    }
+
+    // Include authoritative user profile scope when enrollment docs are absent or alongside current enrollment
+    if (resolvedProfile.deleted !== true) {
+      const pClass = normalizeClass(String(resolvedProfile.class || resolvedProfile.currentClass || '')).trim();
+      const pSec = String(resolvedProfile.section || resolvedProfile.currentSection || 'A').trim() || 'A';
+      const pYear =
+        parseAndValidateAcademicYear(String(resolvedProfile.canonicalAcademicYearId || resolvedProfile.academicYear || '')) ||
+        String(resolvedProfile.canonicalAcademicYearId || resolvedProfile.academicYear || '').trim();
+      if (pClass && pYear) {
+        authoritativeScopes.push({ className: pClass, section: pSec, academicYear: pYear });
+      }
+    }
+
+    const teacherAuthorizedForAnyScope = authoritativeScopes.some(
+      (scope) =>
+        isStrictClassTeacherAuthorized(authUser.userData, scope.className, scope.section, scope.academicYear) ||
+        isStrictSubjectTeacherAuthorized(authUser.userData, scope.className, scope.section, scope.academicYear)
+    );
+
+    if (!teacherAuthorizedForAnyScope) {
+      return {
+        ok: false,
+        status: 403,
+        error: 'Forbidden: You are not authorized to access this student record.'
+      };
+    }
+
+    return { ok: true, targetUid: resolvedUid, resolvedProfile };
+  }
+
+  app.get('/api/student/published-results', rateLimiter(120, 60000), async (req: Request, res: Response) => {
+    try {
+      const authUser = await verifyUserAuth(req, res);
+      if (!authUser) return;
+
+      const parsedQuery = validateStudentQueryParam(req.query.studentId);
+      if (!parsedQuery.valid) {
+        return res.status(400).json({ error: 'Invalid studentId query parameter format.' });
+      }
+
+      const db = getAdminDb();
+      const access = await resolvePortalStudentAccess(db, authUser, parsedQuery.value, 'results');
+      if (access.ok === false) {
+        return res.status(access.status).json({ error: access.error });
+      }
+      if (!access.targetUid) {
+        return res.json({ success: true, targetUid: null, results: [], activeTemplate: null });
+      }
+
+      const targetUid = access.targetUid;
+      const resolvedProfile = access.resolvedProfile;
+
+      const [examsSnap, secureSnap, summarySnap, activeTplSnap] = await Promise.all([
+        db.collection('exams').get(),
+        db.collection('results_secure').doc(targetUid).collection('records').where('published', '==', true).get(),
+        db.collection('resultSummary').where('studentUid', '==', targetUid).where('published', '==', true).get(),
+        db.collection('settings').doc('result_template').get()
+      ]);
+
+      const examMap = new Map<string, any>();
+      for (const eDoc of examsSnap.docs) {
+        examMap.set(eDoc.id, { id: eDoc.id, ...(eDoc.data() || {}) });
+      }
+
+      const isPublishedExamAllowed = (examId: string) => {
+        const ex = examMap.get(examId);
+        if (!ex) return true; // Synthetic standalone/unit summary docs with no parent exam doc remain readable if published === true
+        if (ex.published === true && ex.status === 'PUBLISHED') return true;
+        if (ex.partialPublished === true && String(ex.status || '').toUpperCase() !== 'UNPUBLISHED') return true;
+        return false;
+      };
+
+      const isTeacherAllowedForExam = (exClass: string, exSec: string, exYear: string) => {
+        if (authUser.role !== 'teacher') return true;
+        if (!exClass || !exYear) return false;
+        return (
+          isStrictClassTeacherAuthorized(authUser.userData, exClass, exSec, exYear) ||
+          isStrictSubjectTeacherAuthorized(authUser.userData, exClass, exSec, exYear)
+        );
+      };
+
+      const isTeacherAllowedForSubject = (exClass: string, exSec: string, exYear: string, subjectNameOrKey: string) => {
+        if (authUser.role !== 'teacher') return true;
+        if (isStrictClassTeacherAuthorized(authUser.userData, exClass, exSec, exYear)) return true;
+        return isStrictSubjectTeacherAuthorized(authUser.userData, exClass, exSec, exYear, subjectNameOrKey);
+      };
+
+      const recordsByExam: Record<string, any> = {};
+      for (const rDoc of secureSnap.docs) {
+        const d = rDoc.data() || {};
+        const eid = String(d.examId || `${d.subjectKey || 'exam'}_${d.academicYear || ''}`);
+        if (!isPublishedExamAllowed(eid)) continue;
+        const exMeta = examMap.get(eid);
+        const exCls = String(exMeta?.class || d.class || resolvedProfile?.class || '');
+        const exSec = String(exMeta?.section || d.section || resolvedProfile?.section || 'A');
+        const exYr = String(exMeta?.canonicalAcademicYearId || exMeta?.academicYear || d.canonicalAcademicYearId || d.academicYear || '');
+        if (!isTeacherAllowedForExam(exCls, exSec, exYr)) continue;
+        const subjLabel = String(d.subject || d.subjectKey || '').trim();
+        if (!isTeacherAllowedForSubject(exCls, exSec, exYr, subjLabel) && !isTeacherAllowedForSubject(exCls, exSec, exYr, String(d.subjectKey || ''))) {
+          continue;
+        }
+
+        if (!recordsByExam[eid]) {
+          recordsByExam[eid] = {
+            examId: eid,
+            examType: d.examType || exMeta?.name || exMeta?.examType || eid.split('_')[0].replace(/_/g, ' '),
+            academicYear: exYr,
+            class: exCls,
+            section: exSec,
+            studentName: d.studentName || resolvedProfile?.fullName || '',
+            rollNo: d.rollNo || d.rollNumberSnapshot || resolvedProfile?.rollNo || '',
+            registrationNo: d.registrationNo || resolvedProfile?.registrationNo || '',
+            subjects: {}
+          };
+        }
+        recordsByExam[eid].subjects[d.subject] = {
+          fullMarks: d.fullMarks || ((Number(d.thFull || 0) + Number(d.prFull || 0)) || 100),
+          obtained: d.marks,
+          thMarks: d.thMarks,
+          prMarks: d.prMarks,
+          thFull: d.thFull,
+          prFull: d.prFull,
+          thPass: d.thPass,
+          prPass: d.prPass
+        };
+      }
+
+      const summaryMap = new Map<string, any>();
+      for (const sDoc of summarySnap.docs) {
+        const sd = sDoc.data() || {};
+        const eid = String(sd.examId || '').trim();
+        if (!eid || !isPublishedExamAllowed(eid)) continue;
+        const exMeta = examMap.get(eid);
+        const exCls = String(exMeta?.class || sd.class || '');
+        const exSec = String(exMeta?.section || sd.section || 'A');
+        const exYr = String(exMeta?.canonicalAcademicYearId || exMeta?.academicYear || sd.canonicalAcademicYearId || sd.academicYear || '');
+        if (!isTeacherAllowedForExam(exCls, exSec, exYr)) continue;
+        summaryMap.set(eid, sd);
+
+        if (!recordsByExam[eid] && sd.subjects && typeof sd.subjects === 'object') {
+          const filteredSubjects: Record<string, any> = {};
+          for (const [subjName, subjVal] of Object.entries<any>(sd.subjects)) {
+            if (isTeacherAllowedForSubject(exCls, exSec, exYr, subjName)) {
+              filteredSubjects[subjName] = subjVal;
+            }
+          }
+          if (Object.keys(filteredSubjects).length > 0 || authUser.role !== 'teacher') {
+            recordsByExam[eid] = {
+              examId: eid,
+              examType: sd.examType || sd.examName || exMeta?.name || 'Examination',
+              academicYear: exYr,
+              class: exCls,
+              section: exSec,
+              studentName: sd.studentName || resolvedProfile?.fullName || '',
+              rollNo: sd.rollNo || sd.rollNumberSnapshot || sd.roll || resolvedProfile?.rollNo || '',
+              registrationNo: sd.registrationNo || resolvedProfile?.registrationNo || '',
+              subjects: authUser.role === 'teacher' ? filteredSubjects : sd.subjects
+            };
+          }
+        }
+      }
+
+      const resultsPayload = Object.values(recordsByExam).map((rec: any) => {
+        const exMeta = examMap.get(rec.examId) || {};
+        const sDoc = summaryMap.get(rec.examId) || {};
+        const isSubjectOnlyTeacher =
+          authUser.role === 'teacher' &&
+          !isStrictClassTeacherAuthorized(authUser.userData, rec.class, rec.section, rec.academicYear);
+        const rawHighestMarks = exMeta.highestMarks || sDoc.highestMarks || {};
+        const rawClassAverages = exMeta.classAverages || sDoc.classAverages || {};
+        const allowedSubjectNames = new Set(Object.keys(rec.subjects || {}));
+        const scopedHighestMarks = isSubjectOnlyTeacher
+          ? Object.fromEntries(Object.entries(rawHighestMarks).filter(([k]) => allowedSubjectNames.has(k)))
+          : rawHighestMarks;
+        const scopedClassAverages = isSubjectOnlyTeacher
+          ? Object.fromEntries(Object.entries(rawClassAverages).filter(([k]) => allowedSubjectNames.has(k)))
+          : rawClassAverages;
+        return {
+          ...rec,
+          studentUid: targetUid,
+          studentId: sDoc.studentId || resolvedProfile?.studentId || targetUid,
+          permanentStudentId: sDoc.permanentStudentId || resolvedProfile?.permanentStudentId || targetUid,
+          registrationNo: sDoc.registrationNo || rec.registrationNo || resolvedProfile?.registrationNo || '',
+          studentEmis: sDoc.studentEmis || '',
+          studentName: sDoc.studentName || rec.studentName || resolvedProfile?.fullName || 'Student',
+          rollNo: rec.rollNo || sDoc.rollNo || sDoc.roll || '',
+          rollNumberSnapshot: rec.rollNo || sDoc.rollNumberSnapshot || sDoc.rollNo || '',
+          examType: sDoc.examType || rec.examType,
+          highestMarks: scopedHighestMarks,
+          classAverages: scopedClassAverages,
+          rank: isSubjectOnlyTeacher
+            ? null
+            : Number(sDoc.rank) > 0 && sDoc.rankAuthorized !== false
+            ? Number(sDoc.rank)
+            : null,
+          rankAuthorized: isSubjectOnlyTeacher ? false : sDoc.rankAuthorized,
+          isHistoricalSnapshot: Boolean(sDoc.isHistoricalSnapshot || exMeta.isHistoricalSnapshot),
+          published: true,
+          publishedAt: sDoc.publishedAt || exMeta.publishedAt || null,
+          personalizedRemark: sDoc.personalizedRemark || sDoc.teacherRemark || sDoc.classTeacherRemark || sDoc.remarks || '',
+          classTeacherRemark: sDoc.personalizedRemark || sDoc.teacherRemark || sDoc.classTeacherRemark || sDoc.remarks || '',
+          templateSnapshot: sDoc.templateSnapshot || exMeta.templateSnapshot || null,
+          total: isSubjectOnlyTeacher ? undefined : sDoc.total ?? sDoc.totalMarks,
+          totalMarks: isSubjectOnlyTeacher ? undefined : sDoc.totalMarks ?? sDoc.total,
+          fullTotal: isSubjectOnlyTeacher ? undefined : sDoc.fullTotal ?? sDoc.totalFullMarks
+        };
+      });
+
+      return res.json({
+        success: true,
+        targetUid,
+        results: resultsPayload,
+        activeTemplate: activeTplSnap.exists ? activeTplSnap.data() : null
+      });
+    } catch (err: any) {
+      console.error('[SECURITY] Error in /api/student/published-results:', err);
+      return res.status(500).json({ error: 'Internal server error fetching published results: ' + err.message });
+    }
+  });
+
+  // Trusted Endpoint: Authenticated Bilingual (Nepali Default + English) Publication Notices for /result Portal
+  app.get('/api/student/publication-notices', rateLimiter(120, 60000), async (req: Request, res: Response) => {
+    try {
+      const authUser = await verifyUserAuth(req, res);
+      if (!authUser) return;
+
+      const parsedQuery = validateStudentQueryParam(req.query.studentId);
+      if (!parsedQuery.valid) {
+        return res.status(400).json({ error: 'Invalid studentId query parameter format.' });
+      }
+
+      const db = getAdminDb();
+      const access = await resolvePortalStudentAccess(db, authUser, parsedQuery.value, 'notices');
+      if (access.ok === false) {
+        return res.status(access.status).json({ error: access.error });
+      }
+      if (!access.targetUid) {
+        return res.json({
+          success: true,
+          school: {
+            nameNe: OFFICIAL_SCHOOL_NAME_NE,
+            nameEn: OFFICIAL_SCHOOL_NAME_EN,
+            addressNe: OFFICIAL_SCHOOL_ADDRESS_NE,
+            addressEn: OFFICIAL_SCHOOL_ADDRESS_EN,
+            logoUrl: '/logo.png'
+          },
+          defaultLang: 'ne',
+          notices: []
+        });
+      }
+
+      const targetUid = access.targetUid;
+
+      const [notifSnap, examsSnap, userSnap] = await Promise.all([
+        db.collection('notifications').where('recipientUid', '==', targetUid).get(),
+        db.collection('exams').get(),
+        db.collection('users').doc(targetUid).get()
+      ]);
+
+      const examMap = new Map<string, Record<string, any>>();
+      for (const eDoc of examsSnap.docs) {
+        examMap.set(eDoc.id, { id: eDoc.id, ...(eDoc.data() || {}) });
+      }
+      const studentData = userSnap.exists ? userSnap.data() || {} : {};
+      const defaultStudentName = String(studentData.fullName || studentData.name || 'Student').trim();
+      const defaultGuardianName = String(studentData.guardianName || studentData.fatherName || studentData.motherName || 'अभिभावकज्यू').trim();
+
+      const notices: any[] = [];
+      for (const nDoc of notifSnap.docs) {
+        const nd = nDoc.data() || {};
+        const nType = String(nd.eventType || nd.type || '');
+        if (nType !== 'RESULT_PUBLISHED' && nType !== 'RESULT_PUBLICATION_BATCH') continue;
+        const exId = String(nd.examId || '').trim();
+        const ex = exId ? examMap.get(exId) : undefined;
+        if (ex && ex.published !== true && ex.status !== 'PUBLISHED' && ex.partialPublished !== true) {
+          continue;
+        }
+
+        const className = String(ex?.class || nd.class || '').trim();
+        const section = String(ex?.section || nd.section || 'A').trim();
+        const academicYear = String(ex?.canonicalAcademicYearId || ex?.academicYear || nd.academicYear || nd.academicYearId || '').trim();
+
+        // Enforce strict per-notice class/section/academic-year scope for teachers
+        if (authUser.role === 'teacher') {
+          const allowedNotice =
+            Boolean(className && academicYear) &&
+            (isStrictClassTeacherAuthorized(authUser.userData, className, section, academicYear) ||
+              isStrictSubjectTeacherAuthorized(authUser.userData, className, section, academicYear));
+          if (!allowedNotice) continue;
+        }
+
+        const examName = String(nd.examName || String(nd.title || '').replace(/^Result Published\s*[—-]\s*/i, '') || 'Examination').trim();
+        const preparationCycle = Math.max(1, Number(nd.preparationCycle || 1));
+        const digestType = (nd.digestType || (preparationCycle > 1 ? 'REPUBLISH' : 'PRIMARY')) as 'PRIMARY' | 'SUPPLEMENTAL' | 'REPUBLISH';
+
+        let localizedNotice = nd.localizedNotice;
+        if (!localizedNotice || !localizedNotice.ne || !localizedNotice.en) {
+          const built = buildParentResultDigestEmailContent({
+            guardianName: defaultGuardianName,
+            digestType,
+            children: [
+              {
+                studentName: defaultStudentName,
+                className,
+                section,
+                examName,
+                academicYear,
+                preparationCycle
+              }
+            ]
+          });
+          localizedNotice = {
+            ne: built.nepaliNotice,
+            en: built.englishNotice
+          };
+        }
+
+        notices.push({
+          notificationId: nDoc.id,
+          examId: exId || null,
+          studentName: defaultStudentName,
+          examName,
+          className,
+          section,
+          academicYear,
+          preparationCycle,
+          digestType,
+          publishedAt: nd.updatedAt || nd.createdAt || null,
+          localizedNotice
+        });
+      }
+
+      notices.sort((a, b) => String(b.publishedAt || '').localeCompare(String(a.publishedAt || '')));
+
+      return res.json({
+        success: true,
+        targetUid,
+        school: {
+          nameNe: OFFICIAL_SCHOOL_NAME_NE,
+          nameEn: OFFICIAL_SCHOOL_NAME_EN,
+          addressNe: OFFICIAL_SCHOOL_ADDRESS_NE,
+          addressEn: OFFICIAL_SCHOOL_ADDRESS_EN,
+          logoUrl: '/logo.png'
+        },
+        defaultLang: 'ne',
+        notices
+      });
+    } catch (err: any) {
+      console.error('[SECURITY] Error in /api/student/publication-notices:', err);
+      return res.status(500).json({ error: 'Internal server error retrieving publication notices.' });
+    }
+  });
+
+  // Trusted Endpoint: Scoped Teacher / Admin Dashboard Exams, Summaries & Results (C3)
+  app.get('/api/teacher/dashboard-results', rateLimiter(90, 60000), async (req: Request, res: Response) => {
+    try {
+      const authUser = await verifyUserAuth(req, res);
+      if (!authUser) return;
+
+      if (authUser.role !== 'admin' && authUser.role !== 'teacher') {
+        return res.status(403).json({ error: 'Forbidden: Only Administrators and Teachers can access dashboard results.' });
+      }
+
+      const db = getAdminDb();
+      const [examsSnap, summariesSnap, resultsSnap] = await Promise.all([
+        db.collection('exams').get(),
+        db.collection('resultSummary').get(),
+        db.collection('results').get()
+      ]);
+
+      const allExams: any[] = examsSnap.docs.map(d => ({ id: d.id, ...(d.data() || {}) }));
+
+      if (authUser.role === 'admin') {
+        return res.json({
+          success: true,
+          exams: allExams,
+          summaries: summariesSnap.docs.map(d => ({ id: d.id, ...(d.data() || {}) })),
+          results: resultsSnap.docs.map(d => ({ id: d.id, ...(d.data() || {}) })),
+          allowedClasses: null
+        });
+      }
+
+      const authorizedExamMeta = new Map<string, { isClassTeacher: boolean; subjectsLower: Set<string> }>();
+      const scopedExams: any[] = [];
+      const classSet = new Set<string>();
+
+      for (const ex of allExams) {
+        const cls = normalizeClass(String(ex.canonicalClassId || ex.class || '')).trim();
+        const sec = String(ex.canonicalSectionId || ex.section || 'A').trim() || 'A';
+        const yr = parseAndValidateAcademicYear(String(ex.canonicalAcademicYearId || ex.academicYear || '')) || String(ex.academicYear || '');
+        if (!cls) continue;
+
+        const match = resolveTeacherMatchedAssignmentsForExam(authUser.userData, cls, sec, yr);
+        if (!match.matched) continue;
+
+        scopedExams.push(ex);
+        classSet.add(cls);
+        authorizedExamMeta.set(ex.id, {
+          isClassTeacher: match.isClassTeacher,
+          subjectsLower: new Set(match.subjects.map(s => s.trim().toLowerCase()))
+        });
+      }
+
+      if (authUser.userData?.primaryClassTeacher) {
+        classSet.add(normalizeClass(String(authUser.userData.primaryClassTeacher)).trim());
+      }
+      if (Array.isArray(authUser.userData?.assignedClasses)) {
+        authUser.userData.assignedClasses.forEach((c: any) => {
+          const nc = normalizeClass(String(c || '')).trim();
+          if (nc) classSet.add(nc);
+        });
+      }
+      if (Array.isArray(authUser.userData?.teachingAssignments)) {
+        authUser.userData.teachingAssignments.forEach((a: any) => {
+          const nc = normalizeClass(String(a?.class || '')).trim();
+          if (nc) classSet.add(nc);
+        });
+      }
+
+      const scopedSummaries = summariesSnap.docs
+        .map(d => ({ id: d.id, ...(d.data() || {}) }))
+        .filter((s: any) => authorizedExamMeta.has(String(s.examId || '')));
+
+      const scopedResults = resultsSnap.docs
+        .map(d => ({ id: d.id, ...(d.data() || {}) }))
+        .filter((r: any) => {
+          const meta = authorizedExamMeta.get(String(r.examId || ''));
+          if (!meta) return false;
+          if (meta.isClassTeacher) return true;
+          const rSubj = String(r.subject || r.subjectKey || '').trim().toLowerCase();
+          return meta.subjectsLower.has(rSubj) || meta.subjectsLower.has('assigned class subject');
+        });
+
+      return res.json({
+        success: true,
+        exams: scopedExams,
+        summaries: scopedSummaries,
+        results: scopedResults,
+        allowedClasses: Array.from(classSet)
+      });
+    } catch (err: any) {
+      console.error('[SECURITY] Error in /api/teacher/dashboard-results:', err);
+      return res.status(500).json({ error: 'Internal server error fetching dashboard results: ' + err.message });
+    }
+  });
+
+  // Trusted Admin-Only Draft Result Delete Endpoint (Refuses published records; replaces legacy client writeBatch)
+  app.post('/api/results/delete-draft', rateLimiter(20, 60000), async (req: Request, res: Response) => {
+    try {
+      const adminUser = await requireAdminAuth(req, res);
+      if (!adminUser) return;
+
+      const { examId, studentUid, scope, reason } = req.body || {};
+      if (!examId || typeof examId !== 'string') {
+        return res.status(400).json({ error: 'Missing required examId.' });
+      }
+      const cleanScope = scope === 'single' ? 'single' : 'exam';
+      if (cleanScope === 'single' && !studentUid) {
+        return res.status(400).json({ error: 'Missing studentUid for single-student draft deletion.' });
+      }
+
+      const db = getAdminDb();
+      const examRef = db.collection('exams').doc(examId);
+      const examSnap = await examRef.get();
+      if (examSnap.exists) {
+        const examData = examSnap.data() || {};
+        if (examData.published === true || examData.status === 'PUBLISHED') {
+          return res.status(403).json({
+            error: 'Published examination records are immutable and cannot be deleted. Unpublish the examination first with an audit reason.'
+          });
+        }
+      }
+
+      let batch = db.batch();
+      let opCount = 0;
+      const commitIfFull = async () => {
+        if (opCount >= 400) {
+          await batch.commit();
+          batch = db.batch();
+          opCount = 0;
+        }
+      };
+
+      if (cleanScope === 'single') {
+        const summaryRef = db.collection('resultSummary').doc(`${examId}_${studentUid}`);
+        const summarySnap = await summaryRef.get();
+        if (summarySnap.exists && summarySnap.data()?.published === true) {
+          return res.status(403).json({ error: 'Published student result cannot be deleted. Unpublish first.' });
+        }
+        batch.delete(summaryRef);
+        opCount++;
+
+        const resultsSnap = await db.collection('results')
+          .where('examId', '==', examId)
+          .where('studentUid', '==', studentUid)
+          .get();
+        for (const rDoc of resultsSnap.docs) {
+          if (rDoc.data()?.published === true) {
+            return res.status(403).json({ error: 'Published student mark record cannot be deleted. Unpublish first.' });
+          }
+          batch.delete(rDoc.ref);
+          opCount++;
+          await commitIfFull();
+        }
+
+        const secureSnap = await db.collection('results_secure').doc(String(studentUid)).collection('records')
+          .where('examId', '==', examId)
+          .get();
+        for (const sDoc of secureSnap.docs) {
+          batch.delete(sDoc.ref);
+          opCount++;
+          await commitIfFull();
+        }
+      } else {
+        const summarySnap = await db.collection('resultSummary').where('examId', '==', examId).get();
+        for (const sDoc of summarySnap.docs) {
+          if (sDoc.data()?.published === true) {
+            return res.status(403).json({ error: 'Exam contains published summary records. Unpublish first.' });
+          }
+          batch.delete(sDoc.ref);
+          opCount++;
+          await commitIfFull();
+        }
+
+        const resultsSnap = await db.collection('results').where('examId', '==', examId).get();
+        const affectedUids = new Set<string>();
+        for (const rDoc of resultsSnap.docs) {
+          const rd = rDoc.data();
+          if (rd?.published === true) {
+            return res.status(403).json({ error: 'Exam contains published mark records. Unpublish first.' });
+          }
+          if (rd?.studentUid) affectedUids.add(String(rd.studentUid));
+          batch.delete(rDoc.ref);
+          opCount++;
+          await commitIfFull();
+        }
+
+        for (const uid of affectedUids) {
+          const secureSnap = await db.collection('results_secure').doc(uid).collection('records')
+            .where('examId', '==', examId)
+            .get();
+          for (const sDoc of secureSnap.docs) {
+            batch.delete(sDoc.ref);
+            opCount++;
+            await commitIfFull();
+          }
+        }
+
+        if (examSnap.exists) {
+          batch.delete(examRef);
+          opCount++;
+        }
+      }
+
+      if (opCount > 0) {
+        await batch.commit();
+      }
+
+      await recordServerAuditLog({
+        actorUid: adminUser.uid,
+        actorEmail: adminUser.email,
+        actorName: adminUser.userData?.fullName || adminUser.email,
+        actorRole: adminUser.role,
+        adminTier: adminUser.adminTier,
+        targetType: cleanScope === 'single' ? 'student_result_draft' : 'examination_draft',
+        targetId: cleanScope === 'single' ? `${examId}_${studentUid}` : examId,
+        action: 'DRAFT_RESULT_DELETED',
+        category: 'academic',
+        result: 'SUCCESS',
+        reason: String(reason || '').trim() || `Admin deleted unpublished ${cleanScope} draft for ${examId}`
+      });
+
+      return res.json({ success: true, examId, scope: cleanScope });
+    } catch (err: any) {
+      console.error('[SECURITY] Error in /api/results/delete-draft:', err);
+      return res.status(500).json({ error: 'Internal server error deleting draft results: ' + err.message });
+    }
+  });
+
+  // Trusted Admin-Only Report Card Template Activation Endpoint (with authoritative server audit log)
+  app.post('/api/templates/activate', rateLimiter(20, 60000), async (req: Request, res: Response) => {
+    try {
+      const adminUser = await requireAdminAuth(req, res);
+      if (!adminUser) return;
+
+      const { template } = req.body || {};
+      if (!template || typeof template !== 'object') {
+        return res.status(400).json({ error: 'Missing template configuration payload.' });
+      }
+
+      const db = getAdminDb();
+      const tplRef = db.collection('settings').doc('result_template');
+      const existingSnap = await tplRef.get();
+      const prevVersion = existingSnap.exists ? Number(existingSnap.data()?.versionNumber || 1) : Number(template.versionNumber || 1);
+      const nextVersionNum = prevVersion + 1;
+      const nowIso = new Date().toISOString();
+
+      const activeTemplate = {
+        ...template,
+        versionNumber: nextVersionNum,
+        versionName: `v${nextVersionNum}.0 Official Template`,
+        isActive: true,
+        updatedAt: nowIso,
+        updatedBy: adminUser.userData?.fullName || adminUser.email,
+        updatedByUid: adminUser.uid
+      };
+
+      await tplRef.set(activeTemplate);
+      await db.collection('template_versions').add({
+        ...activeTemplate,
+        isDraft: false
+      });
+
+      await recordServerAuditLog({
+        actorUid: adminUser.uid,
+        actorEmail: adminUser.email,
+        actorName: adminUser.userData?.fullName || adminUser.email,
+        actorRole: adminUser.role,
+        adminTier: adminUser.adminTier,
+        targetType: 'result_template',
+        targetId: 'settings/result_template',
+        previousValue: `v${prevVersion}.0`,
+        newValue: activeTemplate.versionName,
+        action: 'TEMPLATE_ACTIVATED',
+        category: 'academic',
+        result: 'SUCCESS',
+        reason: `Admin activated report card template ${activeTemplate.versionName} (historical published snapshots remain immutable)`
+      });
+
+      return res.json({ success: true, template: activeTemplate });
+    } catch (err: any) {
+      console.error('[SECURITY] Error in /api/templates/activate:', err);
+      return res.status(500).json({ error: 'Failed to activate template: ' + err.message });
     }
   });
 
@@ -4776,9 +7391,13 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
           error: 'Valid Bikram Sambat (B.S.) source and target academic years are required (e.g., 2083 and 2084).'
         });
       }
-      if (sourceBsYear === targetBsYear) {
+      if (targetBsYear <= sourceBsYear) {
         return res.status(400).json({
-          error: `Source year (${sourceBsYear} BS) and Target year (${targetBsYear} BS) cannot be the same.`
+          error:
+            targetBsYear === sourceBsYear
+              ? `Source year (${sourceBsYear} BS) and Target year (${targetBsYear} BS) cannot be the same.`
+              : `Backward academic year promotion from ${sourceBsYear} BS to ${targetBsYear} BS is prohibited.`,
+          code: 'INVALID_YEAR_TRANSITION',
         });
       }
       if (!Array.isArray(candidates) || candidates.length === 0) {
@@ -4794,9 +7413,27 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
       const canonicalTargetYear = String(targetBsYear);
       const actorName = adminUser.userData?.fullName || adminUser.email || 'Administrator';
 
-      // Ensure target academic year exists in academic_years collection (as INACTIVE if newly provisioned, never flipping current active year)
+      // Enforce Academic Year policy: source academic year must be ACTIVE and non-archived/non-future
+      const sourceYearPolicy = await resolveAcademicYearPolicy(db, canonicalSourceYear);
+      if (!sourceYearPolicy.canMutate) {
+        return res.status(403).json({
+          error:
+            sourceYearPolicy.blockReason ||
+            `Source academic year ${canonicalSourceYear} BS is ${sourceYearPolicy.status} and cannot be used for academic promotion.`,
+          code: 'ACADEMIC_YEAR_NOT_ACTIVE',
+          sourceYearStatus: sourceYearPolicy.status,
+        });
+      }
+
+      // Reject explicitly archived target academic year; allow INACTIVE/newly provisioned future target year
       const targetYearRef = db.collection('academic_years').doc(canonicalTargetYear);
       const targetYearSnap = await targetYearRef.get();
+      if (targetYearSnap.exists && String(targetYearSnap.data()?.status || '').toUpperCase() === 'ARCHIVED') {
+        return res.status(403).json({
+          error: `Target academic year ${canonicalTargetYear} BS is ARCHIVED and cannot receive promotions.`,
+          code: 'TARGET_YEAR_ARCHIVED',
+        });
+      }
       if (!targetYearSnap.exists) {
         await targetYearRef.set({
           academicYearId: canonicalTargetYear,
@@ -4849,23 +7486,13 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
 
       const validOutcomes = new Set(['PROMOTED', 'RETAINED', 'TRANSFERRED', 'GRADUATED', 'INACTIVE']);
 
-      // Fetch existing target-year and source-year enrollments once for O(1) idempotency lookup
-      const [existingTargetEnrSnap, existingSourceEnrSnap] = await Promise.all([
-        db.collection('student_enrollments').where('bsYear', '==', targetBsYear).get(),
-        db.collection('student_enrollments').where('bsYear', '==', sourceBsYear).get(),
+      // Baseline counts used ONLY if sequence counter documents do not yet exist (never for idempotency)
+      const [baselineTargetEnrSnap, baselineSourceEnrSnap] = await Promise.all([
+        db.collection('student_enrollments').where('bsYear', '==', targetBsYear).select().get(),
+        db.collection('student_enrollments').where('bsYear', '==', sourceBsYear).select().get(),
       ]);
-
-      const existingTargetByUid = new Map<string, { id: string; data: any }>();
-      existingTargetEnrSnap.forEach((docSnap) => {
-        const d = docSnap.data() || {};
-        if (d.studentUid) existingTargetByUid.set(String(d.studentUid), { id: docSnap.id, data: d });
-      });
-
-      const existingSourceByUid = new Map<string, { id: string; data: any }>();
-      existingSourceEnrSnap.forEach((docSnap) => {
-        const d = docSnap.data() || {};
-        if (d.studentUid) existingSourceByUid.set(String(d.studentUid), { id: docSnap.id, data: d });
-      });
+      const initialTargetCount = baselineTargetEnrSnap.size;
+      const initialSourceCount = baselineSourceEnrSnap.size;
 
       const seqRef = db.collection('document_sequences').doc(`SEQ_ENR_${targetBsYear}`);
       const sourceSeqRef = db.collection('document_sequences').doc(`SEQ_ENR_${sourceBsYear}`);
@@ -4886,8 +7513,7 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
 
         try {
           const userRef = db.collection('users').doc(studentUid);
-          const existingTarget = existingTargetByUid.get(studentUid);
-          const existingSource = existingSourceByUid.get(studentUid);
+          const targetLockRef = db.collection('student_enrollment_locks').doc(`${targetBsYear}_${studentUid}`);
 
           const txnOut = await db.runTransaction(async (tx) => {
             const userSnap = await tx.get(userRef);
@@ -4897,6 +7523,10 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
             const userData = userSnap.data() || {};
             if (userData.deleted === true || String(userData.status || '').toUpperCase() === 'DELETED') {
               throw new Error(`Cannot promote deleted student account (${fallbackName}).`);
+            }
+            const normalizedRole = String(userData.role || '').trim().toLowerCase();
+            if (normalizedRole !== 'student') {
+              throw new Error(`Account ${studentUid} has role "${normalizedRole || 'unknown'}" and cannot be promoted as a student.`);
             }
 
             const studentName = String(userData.fullName || userData.name || fallbackName);
@@ -4933,25 +7563,129 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
               }
             }
 
-            // Read sequence docs before any writes inside transaction
-            let enrollmentId = existingTarget?.id || '';
-            let nextSeqNum = 0;
-            if (!enrollmentId) {
-              const seqSnap = await tx.get(seqRef);
-              nextSeqNum = Number(seqSnap.exists ? seqSnap.data()?.lastIssuedSequence || 0 : existingTargetEnrSnap.size) + 1;
-              enrollmentId = `ENR-${targetBsYear}-${String(nextSeqNum).padStart(6, '0')}`;
+            // Transaction-internal reads: deterministic lock document + enrollment queries BEFORE any writes
+            const targetQuery = db
+              .collection('student_enrollments')
+              .where('studentUid', '==', studentUid)
+              .where('bsYear', '==', targetBsYear)
+              .limit(1);
+            const sourceQuery = db
+              .collection('student_enrollments')
+              .where('studentUid', '==', studentUid)
+              .where('bsYear', '==', sourceBsYear)
+              .limit(1);
+
+            const [targetLockSnap, targetQuerySnap, sourceQuerySnap] = await Promise.all([
+              tx.get(targetLockRef),
+              tx.get(targetQuery),
+              tx.get(sourceQuery),
+            ]);
+
+            // Idempotent & concurrency-safe exit: if target enrollment or deterministic lock already exists, skip with ZERO mutations
+            if (targetLockSnap.exists || !targetQuerySnap.empty) {
+              const existingTargetDoc = !targetQuerySnap.empty ? targetQuerySnap.docs[0] : null;
+              const existingTargetData = existingTargetDoc?.data() || targetLockSnap.data() || {};
+              return {
+                alreadyExists: true,
+                studentName,
+                permanentStudentId,
+                enrollmentId: String(existingTargetDoc?.id || existingTargetData.enrollmentId || ''),
+                prevClass: String(existingTargetData.sourceClass || prevClass),
+                prevSection: String(existingTargetData.sourceSection || prevSection),
+                prevRoll: String(existingTargetData.sourceRoll || prevRoll),
+                targetClass: String(existingTargetData.class || targetClass),
+                targetSection: String(existingTargetData.section || targetSection),
+                targetRoll: String(existingTargetData.rollNumber || existingTargetData.roll || targetRoll),
+              };
             }
 
-            let sourceSnapshotId = existingSource?.id || '';
+            const existingSourceDoc = !sourceQuerySnap.empty ? sourceQuerySnap.docs[0] : null;
+            const enforceTargetRollUniqueness = Boolean(
+              targetRoll && (outcome === 'PROMOTED' || outcome === 'RETAINED')
+            );
+            const normTargetClassKey = targetClass.replace(/^Class\s+/i, '').trim().toLowerCase();
+            const rollLockId = `${targetBsYear}_${encodeURIComponent(normTargetClassKey)}_${encodeURIComponent(targetSection)}_${encodeURIComponent(targetRoll)}`;
+            const rollLockRef = db.collection('student_enrollment_roll_locks').doc(rollLockId);
+
+            // Read roll-claim lock, existing target-year enrollments, and sequence docs inside transaction BEFORE any writes
+            const [rollLockSnap, existingTargetYearSnap, seqSnap, sSeqSnap] = await Promise.all([
+              enforceTargetRollUniqueness ? tx.get(rollLockRef) : Promise.resolve(null),
+              enforceTargetRollUniqueness
+                ? tx.get(db.collection('student_enrollments').where('bsYear', '==', targetBsYear))
+                : Promise.resolve(null),
+              tx.get(seqRef),
+              existingSourceDoc ? Promise.resolve(null) : tx.get(sourceSeqRef),
+            ]);
+
+            if (enforceTargetRollUniqueness) {
+              if (rollLockSnap && rollLockSnap.exists && rollLockSnap.data()?.studentUid !== studentUid) {
+                const holder = String(rollLockSnap.data()?.studentName || rollLockSnap.data()?.studentUid || 'another student');
+                throw new Error(
+                  `Duplicate target Roll No. "${targetRoll}" in ${targetBsYear} BS Class ${targetClass} (Sec ${targetSection}) is already assigned to ${holder}.`
+                );
+              }
+              if (existingTargetYearSnap) {
+                for (const docSnap of existingTargetYearSnap.docs) {
+                  const d = docSnap.data() || {};
+                  if (d.studentUid === studentUid) continue;
+                  const dOutcome = String(d.promotionOutcome || d.status || '').toUpperCase();
+                  if (dOutcome === 'TRANSFERRED' || dOutcome === 'GRADUATED' || dOutcome === 'INACTIVE') continue;
+                  const dClass = String(d.class || '').replace(/^Class\s+/i, '').trim().toLowerCase();
+                  const dSec = String(d.section || 'A').trim().toUpperCase() || 'A';
+                  const dRoll = String(d.rollNumber ?? d.roll ?? '').trim();
+                  if (dClass === normTargetClassKey && dSec === targetSection && dRoll === targetRoll) {
+                    const holder = String(d.studentName || d.studentUid || 'another student');
+                    throw new Error(
+                      `Duplicate target Roll No. "${targetRoll}" in ${targetBsYear} BS Class ${targetClass} (Sec ${targetSection}) is already assigned to ${holder}.`
+                    );
+                  }
+                }
+              }
+            }
+
+            const nextSeqNum = Number(seqSnap.exists ? seqSnap.data()?.lastIssuedSequence || 0 : initialTargetCount) + 1;
+            const enrollmentId = `ENR-${targetBsYear}-${String(nextSeqNum).padStart(6, '0')}`;
+
+            let sourceSnapshotId = existingSourceDoc?.id || '';
             let nextSourceSeq = 0;
             if (!sourceSnapshotId) {
-              const sSeqSnap = await tx.get(sourceSeqRef);
-              nextSourceSeq = Number(sSeqSnap.exists ? sSeqSnap.data()?.lastIssuedSequence || 0 : existingSourceEnrSnap.size) + 1;
+              nextSourceSeq = Number(sSeqSnap?.exists ? sSeqSnap.data()?.lastIssuedSequence || 0 : initialSourceCount) + 1;
               sourceSnapshotId = `ENR-${sourceBsYear}-${String(nextSourceSeq).padStart(6, '0')}`;
             }
 
+            // 0. Create deterministic per-student-per-year concurrency lock
+            tx.create(targetLockRef, {
+              studentUid,
+              bsYear: targetBsYear,
+              academicYear: canonicalTargetYear,
+              enrollmentId,
+              createdAt: nowIso,
+              createdBy: adminUser.uid,
+            });
+
+            // 0b. Claim deterministic (targetBsYear, class, section, roll) lock atomically
+            if (enforceTargetRollUniqueness) {
+              const rollClaimPayload = {
+                studentUid,
+                studentName,
+                bsYear: targetBsYear,
+                academicYear: canonicalTargetYear,
+                class: targetClass,
+                normalizedClass: normTargetClassKey,
+                section: targetSection,
+                rollNumber: targetRoll,
+                enrollmentId,
+                updatedAt: nowIso,
+              };
+              if (!rollLockSnap || !rollLockSnap.exists) {
+                tx.create(rollLockRef, { ...rollClaimPayload, createdAt: nowIso });
+              } else {
+                tx.set(rollLockRef, rollClaimPayload, { merge: true });
+              }
+            }
+
             // 1. Preserve immutable source-year enrollment snapshot if missing (or mark outcome on existing source enrollment)
-            if (!existingSource) {
+            if (!existingSourceDoc) {
               tx.set(db.collection('student_enrollments').doc(sourceSnapshotId), {
                 id: sourceSnapshotId,
                 enrollmentId: sourceSnapshotId,
@@ -4984,7 +7718,7 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
                 updatedAt: FieldValue.serverTimestamp(),
               }, { merge: true });
             } else {
-              tx.set(db.collection('student_enrollments').doc(existingSource.id), {
+              tx.set(existingSourceDoc.ref, {
                 status: enrStatus,
                 promotionOutcome: outcome,
                 updatedAt: nowIso,
@@ -4992,7 +7726,7 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
               }, { merge: true });
             }
 
-            // 2. Write or update target-year enrollment record
+            // 2. Write new target-year enrollment record
             const targetEnrRef = db.collection('student_enrollments').doc(enrollmentId);
             tx.set(targetEnrRef, {
               id: enrollmentId,
@@ -5017,22 +7751,20 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
               sourceSection: prevSection,
               sourceRoll: prevRoll,
               enrolledAt: FieldValue.serverTimestamp(),
-              createdAt: existingTarget?.data?.createdAt || nowIso,
-              createdBy: existingTarget?.data?.createdBy || adminUser.uid,
+              createdAt: nowIso,
+              createdBy: adminUser.uid,
               createdByName: actorName,
               updatedAt: nowIso,
               updatedBy: adminUser.uid,
-            }, { merge: true });
+            });
 
-            if (!existingTarget && nextSeqNum > 0) {
-              tx.set(seqRef, {
-                prefix: 'ENR',
-                bsYear: targetBsYear,
-                lastIssuedSequence: nextSeqNum,
-                lastIssuedId: enrollmentId,
-                updatedAt: FieldValue.serverTimestamp(),
-              }, { merge: true });
-            }
+            tx.set(seqRef, {
+              prefix: 'ENR',
+              bsYear: targetBsYear,
+              lastIssuedSequence: nextSeqNum,
+              lastIssuedId: enrollmentId,
+              updatedAt: FieldValue.serverTimestamp(),
+            }, { merge: true });
 
             // 3. Update active user profile while preserving permanent STU-ID & EMIS
             const userUpdates: Record<string, any> = {
@@ -5067,6 +7799,7 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
             tx.update(userRef, userUpdates);
 
             return {
+              alreadyExists: false,
               studentName,
               permanentStudentId,
               enrollmentId,
@@ -5079,8 +7812,18 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
             };
           });
 
-          // Track in-memory map for subsequent items in same batch
-          existingTargetByUid.set(studentUid, { id: txnOut.enrollmentId, data: { createdAt: nowIso, createdBy: adminUser.uid } });
+          if (txnOut.alreadyExists) {
+            result.skippedCount++;
+            result.details.push({
+              studentUid,
+              studentName: txnOut.studentName,
+              outcome,
+              enrollmentId: txnOut.enrollmentId,
+              status: 'SKIPPED',
+              message: `${txnOut.studentName} already has a ${targetBsYear} BS enrollment (${txnOut.enrollmentId}); skipped without modifying existing records.`,
+            });
+            continue;
+          }
 
           if (outcome === 'PROMOTED') result.promotedCount++;
           else if (outcome === 'RETAINED') result.retainedCount++;
@@ -5280,15 +8023,21 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
 
       const db = getAdminDb();
 
-      // Reject duplicate email cleanly (no +reg subaddressing bypass)
+      // For staff (teacher/admin), strictly reject duplicate email.
+      // For students, siblings from the same parent may share the same Parent/Guardian Email in Firestore,
+      // while Firebase Auth receives a unique institutional authEmail if the parent email is already in use.
+      let emailAlreadyInAuth = false;
       const existingUsers = await db.collection('users').where('email', '==', email).limit(1).get();
-      if (!existingUsers.empty) {
+      if (!existingUsers.empty && role !== 'student') {
         return res.status(409).json({ error: 'An account with this email already exists in the user registry.' });
       }
 
       try {
         await admin.auth().getUserByEmail(email);
-        return res.status(409).json({ error: 'This email address is already registered in Firebase Authentication.' });
+        if (role !== 'student') {
+          return res.status(409).json({ error: 'This email address is already registered in Firebase Authentication.' });
+        }
+        emailAlreadyInAuth = true;
       } catch (lookupErr: any) {
         if (lookupErr?.code !== 'auth/user-not-found') {
           throw lookupErr;
@@ -5307,22 +8056,53 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
         }
       }
 
+      const formatServerLifetimeSeq = (seqInput: number): string => {
+        const seq = Math.max(1, Math.floor(Number(seqInput) || 1));
+        if (seq <= 999999) return String(seq).padStart(6, '0');
+        const p2 = seq - 1000000;
+        const p2Cap = 26 * 99999;
+        if (p2 < p2Cap) {
+          const letter = String.fromCharCode(65 + Math.floor(p2 / 99999));
+          return `${letter}${String((p2 % 99999) + 1).padStart(5, '0')}`;
+        }
+        const p3 = p2 - p2Cap;
+        const p3Cap = 26 * 26 * 9999;
+        if (p3 < p3Cap) {
+          const pairIdx = Math.floor(p3 / 9999);
+          const l1 = String.fromCharCode(65 + Math.floor(pairIdx / 26));
+          const l2 = String.fromCharCode(65 + (pairIdx % 26));
+          return `${l1}${l2}${String((p3 % 9999) + 1).padStart(4, '0')}`;
+        }
+        return seq.toString(36).toUpperCase().padStart(6, '0').slice(-6);
+      };
+
+      const normalizeIncomingId = (raw: string): string => {
+        const t = String(raw || '').trim();
+        const m = t.match(/^(STU|TCH|ADM)[-_]+([A-Z0-9]{4,8})$/i);
+        return m ? `${m[1].toUpperCase()}${m[2].toUpperCase()}` : t.toUpperCase();
+      };
+
       // Generate authoritative sequential ID if not already provided
-      let permanentId = String(body.permanentId || '').trim();
+      let permanentId = normalizeIncomingId(String(body.permanentId || '').trim());
       if (!permanentId && (role === 'student' || role === 'teacher' || role === 'admin')) {
         const seqType = role === 'student' ? 'student_id' : role === 'teacher' ? 'teacher_id' : 'admin_id';
-        const prefix = role === 'student' ? 'SA' : role === 'teacher' ? 'SAT' : 'SAA';
+        const prefix = role === 'student' ? 'STU' : role === 'teacher' ? 'TCH' : 'ADM';
         permanentId = await db.runTransaction(async (txn) => {
           const seqRef = db.collection('document_sequences').doc(seqType);
           const seqSnap = await txn.get(seqRef);
           const nextNum = (seqSnap.exists ? Number(seqSnap.data()?.lastNumber || 0) : 0) + 1;
           txn.set(seqRef, { lastNumber: nextNum, updatedAt: new Date().toISOString() }, { merge: true });
-          return `${prefix}${String(nextNum).padStart(4, '0')}`;
+          return `${prefix}${formatServerLifetimeSeq(nextNum)}`;
         });
       }
 
+      const firebaseAuthEmail =
+        role === 'student' && emailAlreadyInAuth
+          ? `${(permanentId || `stu_${Date.now()}`).toLowerCase().replace(/[^a-z0-9._-]/g, '')}@shikshantar.edu.np`
+          : email;
+
       const authRecord = await admin.auth().createUser({
-        email,
+        email: firebaseAuthEmail,
         password,
         displayName: fullName,
         emailVerified: true
@@ -5333,15 +8113,21 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
       const profilePayload: Record<string, any> = {
         uid,
         email,
-        authEmail: email,
+        authEmail: firebaseAuthEmail,
         fullName,
         role,
         active: true,
         status: 'approved',
         deleted: false,
+        adminIssuedPassword: password,
+        passwordIssuedAt: nowIso,
         createdAt: nowIso,
         createdByUid: adminUser.uid
       };
+      if (role === 'student') {
+        profilePayload.guardianEmail = email;
+        profilePayload.parentEmail = email;
+      }
 
       if (body.dob) profilePayload.dob = String(body.dob);
       if (body.dobBs) profilePayload.dobBs = String(body.dobBs);
@@ -5427,6 +8213,750 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
     } catch (err: any) {
       console.error('[SECURITY] Error in /api/users/create:', err);
       return res.status(500).json({ error: err?.message || 'Failed to create user account.' });
+    }
+  });
+
+  // Resolve Permanent User ID (STU000001, TCH000001, ADM000001) to Firebase Auth email for Login
+  app.post('/api/auth/resolve-identifier', rateLimiter(25, 60000), async (req: Request, res: Response) => {
+    try {
+      const rawId = String(req.body?.identifier || '').replace(/[\r\n\0]/g, '').trim();
+      if (!rawId || rawId.length > 120) {
+        return res.status(400).json({ error: 'Valid identifier is required.' });
+      }
+      if (rawId.includes('@')) {
+        return res.json({ authEmail: rawId.toLowerCase() });
+      }
+
+      const db = getAdminDb();
+      const upperId = rawId.toUpperCase();
+      const lowerId = rawId.toLowerCase();
+
+      // Build candidate variants (both dash-free STU000001 and legacy dashed STU-000001)
+      const candidateVariants = new Set<string>([upperId, rawId]);
+      const prefixMatch = upperId.match(/^(STU|TCH|ADM)[-_]?([A-Z0-9]{4,8})$/i);
+      if (prefixMatch) {
+        const p = prefixMatch[1].toUpperCase();
+        const code = prefixMatch[2].toUpperCase();
+        candidateVariants.add(`${p}${code}`);
+        candidateVariants.add(`${p}-${code}`);
+      }
+
+      if (!shouldSkipAdminFirestore()) {
+        try {
+          const fieldsToCheck = [
+            'permanentStudentId',
+            'studentId',
+            'permanentTeacherId',
+            'teacherId',
+            'permanentAdminId',
+            'adminId',
+            'staffId'
+          ];
+
+          for (const field of fieldsToCheck) {
+            for (const candidate of candidateVariants) {
+              const snap = await db.collection('users').where(field, '==', candidate).limit(1).get();
+              if (!snap.empty) {
+                const u = snap.docs[0].data();
+                const resolved = String(u.authEmail || u.email || '').trim().toLowerCase();
+                if (resolved && resolved.includes('@')) {
+                  return res.json({ authEmail: resolved });
+                }
+              }
+            }
+          }
+
+          // Fallback for Primary Bootstrap Admin if ADM000001 or ADM-000001 is entered
+          if (upperId === 'ADM000001' || upperId === 'ADM-000001' || upperId === 'SAA0001') {
+            return res.json({ authEmail: BOOTSTRAP_OWNER_EMAIL });
+          }
+        } catch (dbErr) {
+          if (isFirestoreCredentialUnavailableError(dbErr)) {
+            markAdminCredentialsUnavailable();
+          }
+        }
+      }
+
+      return res.json({ authEmail: `${lowerId}@shikshantar.edu.np` });
+    } catch (err: any) {
+      return res.json({ authEmail: `${String(req.body?.identifier || '').replace(/[\r\n\0]/g, '').trim().toLowerCase()}@shikshantar.edu.np` });
+    }
+  });
+
+  // Admin 1-Click Set/Reset Secure System Password (auto-syncs across merged sibling accounts)
+  app.post('/api/users/admin-set-password', rateLimiter(30, 60000), async (req: Request, res: Response) => {
+    try {
+      const adminUser = await requireAdminAuth(req, res);
+      if (!adminUser) return;
+
+      const targetUid = String(req.body?.targetUid || '').trim();
+      const newPassword = String(req.body?.newPassword || '');
+
+      if (!targetUid) {
+        return res.status(400).json({ error: 'Target user UID is required.' });
+      }
+      if (!newPassword || newPassword.length < 8) {
+        return res.status(400).json({ error: 'Password must be at least 8 characters long.' });
+      }
+
+      const db = getAdminDb();
+      const targetDoc = await db.collection('users').doc(targetUid).get();
+      if (!targetDoc.exists) {
+        return res.status(404).json({ error: 'User profile not found.' });
+      }
+
+      const targetData = targetDoc.data() || {};
+      if (targetData.role === 'admin' && adminUser.adminTier !== 'primary' && targetUid !== adminUser.uid) {
+        return res.status(403).json({ error: 'Only Primary Administrators can reset another Administrator password.' });
+      }
+
+      // Collect all UIDs to update (target + any linked sibling accounts in the same Family Group)
+      const uidsToUpdate = new Set<string>([targetUid]);
+      if (Array.isArray(targetData.linkedSiblingUids)) {
+        targetData.linkedSiblingUids.forEach((id: any) => {
+          if (typeof id === 'string' && id.trim()) uidsToUpdate.add(id.trim());
+        });
+      }
+      if (targetData.familyId) {
+        const famSnap = await db.collection('users').where('familyId', '==', targetData.familyId).get();
+        famSnap.forEach(d => uidsToUpdate.add(d.id));
+      }
+
+      const nowIso = new Date().toISOString();
+      let syncedCount = 0;
+
+      for (const uid of Array.from(uidsToUpdate)) {
+        try {
+          await admin.auth().updateUser(uid, { password: newPassword });
+        } catch (authErr: any) {
+          console.warn(`[PASSWORD SYNC] Auth update warning for ${uid}:`, authErr?.message);
+        }
+        await db.collection('users').doc(uid).set(
+          {
+            adminIssuedPassword: newPassword,
+            passwordIssuedAt: nowIso,
+            passwordUpdatedAt: nowIso,
+            passwordSetByAdminAt: nowIso,
+            passwordSetByAdminUid: adminUser.uid
+          },
+          { merge: true }
+        );
+        syncedCount++;
+      }
+
+      await recordServerAuditLog({
+        actorUid: adminUser.uid,
+        actorEmail: adminUser.email,
+        actorName: adminUser.userData?.fullName || adminUser.email,
+        actorRole: adminUser.role,
+        adminTier: adminUser.adminTier,
+        targetUid,
+        targetId: targetData.permanentStudentId || targetData.permanentTeacherId || targetData.permanentAdminId || targetUid,
+        action: 'ADMIN_PASSWORD_RESET',
+        category: 'security',
+        result: 'SUCCESS',
+        reason: `Admin set new system password for ${targetData.fullName || targetUid} (synced across ${syncedCount} account(s)).`
+      });
+
+      return res.json({
+        success: true,
+        syncedSiblingCount: syncedCount,
+        message:
+          syncedCount > 1
+            ? `Password updated and synchronized across all ${syncedCount} linked sibling accounts.`
+            : 'Password updated successfully.'
+      });
+    } catch (err: any) {
+      console.error('[SECURITY] Error in /api/users/admin-set-password:', err);
+      return res.status(500).json({ error: err?.message || 'Failed to update password.' });
+    }
+  });
+
+  // Admin Sibling Account Merge ("Mobile Banking Style" Multi-Child Linked Login)
+  app.post('/api/users/merge-siblings', rateLimiter(20, 60000), async (req: Request, res: Response) => {
+    try {
+      const adminUser = await requireAdminAuth(req, res);
+      if (!adminUser) return;
+
+      const rawUids: string[] = Array.isArray(req.body?.studentUids)
+        ? Array.from(new Set(req.body.studentUids.map((x: any) => String(x || '').trim()).filter(Boolean)))
+        : [];
+      const primaryStudentUid = String(req.body?.primaryStudentUid || rawUids[0] || '').trim();
+      const sharedPassword = String(req.body?.sharedPassword || '').trim();
+      const guardianNameInput = String(req.body?.guardianName || '').trim();
+      const guardianPhoneInput = String(req.body?.guardianPhone || '').trim();
+      const guardianEmailInput = String(req.body?.guardianEmail || '').trim().toLowerCase();
+
+      if (rawUids.length < 2) {
+        return res.status(400).json({ error: 'Please select at least 2 existing student accounts to merge.' });
+      }
+      if (!sharedPassword || sharedPassword.length < 8) {
+        return res.status(400).json({ error: 'A strong shared family password (minimum 8 characters) is required.' });
+      }
+
+      const db = getAdminDb();
+      const studentDocs: Array<{ uid: string; data: Record<string, any> }> = [];
+      let existingFamilyId = '';
+
+      for (const uid of rawUids) {
+        const snap = await db.collection('users').doc(uid).get();
+        if (!snap.exists) {
+          return res.status(404).json({ error: `Student account (${uid}) does not exist in the system.` });
+        }
+        const d = snap.data() || {};
+        if (String(d.role || '').toLowerCase() !== 'student') {
+          return res.status(400).json({ error: `Account ${d.fullName || uid} is not a student account.` });
+        }
+        if (d.familyId && !existingFamilyId) {
+          existingFamilyId = String(d.familyId);
+        }
+        studentDocs.push({ uid, data: d });
+      }
+
+      // Authoritative Server-Side Validation: Parent/Guardian Name + Parent/Guardian Email MUST match across all selected students
+      const extractGName = (d: Record<string, any>) =>
+        String(d.guardianName || d.fatherName || '').trim();
+      const extractGEmail = (d: Record<string, any>) =>
+        String(d.guardianEmail || d.parentEmail || d.email || '').trim().toLowerCase();
+
+      const baseDoc = studentDocs[0];
+      const baseGName = extractGName(baseDoc.data);
+      const baseGNameNorm = baseGName.toLowerCase().replace(/\s+/g, ' ');
+      const baseGEmailNorm = extractGEmail(baseDoc.data);
+
+      for (const s of studentDocs) {
+        const gName = extractGName(s.data);
+        const gNameNorm = gName.toLowerCase().replace(/\s+/g, ' ');
+        const gEmailNorm = extractGEmail(s.data);
+        const stuLabel = `${s.data.fullName || s.data.name || 'Student'} (${s.data.permanentStudentId || s.data.studentId || s.uid})`;
+
+        if (!gName || gNameNorm === 'not specified') {
+          return res.status(400).json({
+            error: `Cannot merge: Parent / Guardian Name is missing for ${stuLabel}. Both Parent Name and Parent Email must match across all sibling accounts.`
+          });
+        }
+        if (!gEmailNorm || !gEmailNorm.includes('@')) {
+          return res.status(400).json({
+            error: `Cannot merge: Parent / Guardian Email is missing for ${stuLabel}. Both Parent Name and Parent Email must match across all sibling accounts.`
+          });
+        }
+        if (gNameNorm !== baseGNameNorm || gEmailNorm !== baseGEmailNorm) {
+          return res.status(400).json({
+            error: `Parent Name / Parent Email Mismatch: "${baseDoc.data.fullName || 'Student 1'}" (Guardian: "${baseGName}", Email: "${baseGEmailNorm}") and "${s.data.fullName || 'Student'}" (Guardian: "${gName}", Email: "${gEmailNorm}") do not match. Only siblings sharing the exact same Parent Name and Parent Email can be merged.`
+          });
+        }
+      }
+
+      const familyId = existingFamilyId || `FAM-2083-${Date.now().toString().slice(-4)}`;
+      const primaryDoc = studentDocs.find(s => s.uid === primaryStudentUid) || studentDocs[0];
+      const primaryStudentId =
+        primaryDoc.data.permanentStudentId || primaryDoc.data.studentId || `STU${primaryDoc.uid.slice(0, 6).toUpperCase()}`;
+
+      const resolvedGuardianName =
+        guardianNameInput ||
+        primaryDoc.data.guardianName ||
+        primaryDoc.data.fatherName ||
+        'Parent / Guardian';
+      const resolvedGuardianPhone =
+        guardianPhoneInput ||
+        primaryDoc.data.parentPhone ||
+        primaryDoc.data.phone ||
+        '';
+      const resolvedGuardianEmail =
+        guardianEmailInput ||
+        primaryDoc.data.parentEmail ||
+        primaryDoc.data.guardianEmail ||
+        '';
+
+      const childrenPayload = studentDocs.map(s => ({
+        uid: s.uid,
+        studentId: s.data.permanentStudentId || s.data.studentId || s.uid,
+        permanentStudentId: s.data.permanentStudentId || s.data.studentId || s.uid,
+        name: s.data.fullName || s.data.name || 'Student',
+        studentClass: String(s.data.class || ''),
+        class: String(s.data.class || ''),
+        section: String(s.data.section || 'A'),
+        rollNumber: String(s.data.rollNumber || s.data.rollNo || ''),
+        academicStatus: String(s.data.academicStatus || 'ACTIVE')
+      }));
+
+      const nowIso = new Date().toISOString();
+      let passwordSyncedInAuth = true;
+
+      for (const s of studentDocs) {
+        try {
+          await admin.auth().updateUser(s.uid, { password: sharedPassword });
+        } catch (authErr: any) {
+          console.warn(`[MERGE SIBLINGS] Auth password sync warning for ${s.uid}:`, authErr?.message);
+          passwordSyncedInAuth = false;
+        }
+
+        const updatePayload: Record<string, any> = {
+          familyId,
+          familyGroupId: familyId,
+          isSiblingMerged: true,
+          primaryLoginStudentId: primaryStudentId,
+          primaryLoginStudentUid: primaryDoc.uid,
+          linkedSiblingUids: rawUids,
+          children: childrenPayload,
+          guardianName: resolvedGuardianName,
+          adminIssuedPassword: sharedPassword,
+          passwordIssuedAt: nowIso,
+          passwordUpdatedAt: nowIso,
+          siblingMergedAt: nowIso,
+          siblingMergedBy: adminUser.uid
+        };
+        if (resolvedGuardianPhone) {
+          updatePayload.parentPhone = resolvedGuardianPhone;
+          if (!s.data.phone) updatePayload.phone = resolvedGuardianPhone;
+        }
+        if (resolvedGuardianEmail) {
+          updatePayload.parentEmail = resolvedGuardianEmail;
+          updatePayload.guardianEmail = resolvedGuardianEmail;
+        }
+
+        await db.collection('users').doc(s.uid).set(updatePayload, { merge: true });
+      }
+
+      await recordServerAuditLog({
+        actorUid: adminUser.uid,
+        actorEmail: adminUser.email,
+        actorName: adminUser.userData?.fullName || adminUser.email,
+        actorRole: adminUser.role,
+        adminTier: adminUser.adminTier,
+        targetUid: primaryDoc.uid,
+        targetId: familyId,
+        action: 'SIBLING_ACCOUNTS_MERGED',
+        category: 'security',
+        result: 'SUCCESS',
+        reason: `Admin merged ${studentDocs.length} sibling accounts into Family Group ${familyId} (Primary Login ID: ${primaryStudentId}).`
+      });
+
+      return res.json({
+        success: true,
+        familyId,
+        primaryStudentId,
+        sharedPassword,
+        mergedCount: studentDocs.length,
+        passwordSyncedInAuth,
+        message: `Successfully merged ${studentDocs.length} sibling accounts under Family ID ${familyId}. Primary Login Username: ${primaryStudentId}`
+      });
+    } catch (err: any) {
+      console.error('[SECURITY] Error in /api/users/merge-siblings:', err);
+      return res.status(500).json({ error: err?.message || 'Failed to merge sibling accounts.' });
+    }
+  });
+
+  // Bulk & Individual Fee Bill Notification & Reminder Emails in Bilingual Nepali + English (Auto-consolidates Siblings per Parent Email)
+  app.post('/api/fees/send-bill-reminders', rateLimiter(30, 60000), async (req: Request, res: Response) => {
+    try {
+      const adminUser = await requireAdminAuth(req, res);
+      if (!adminUser) return;
+
+      const rawItems: any[] = Array.isArray(req.body?.items) ? req.body.items : [];
+      const mode: 'bill_generated' | 'fee_reminder' =
+        req.body?.mode === 'bill_generated' ? 'bill_generated' : 'fee_reminder';
+      const rawPortalUrl = String(req.body?.portalUrl || '').trim();
+      const hostHeader = String(req.get('host') || 'shikshantaracademy.edu.np').replace(/[^\w.:-]/g, '');
+      const protocol = req.protocol === 'http' && (hostHeader.startsWith('localhost') || hostHeader.startsWith('127.0.0.1')) ? 'http' : 'https';
+      const defaultPortalUrl = `${protocol}://${hostHeader}/login`;
+      let portalLoginUrl = defaultPortalUrl;
+      if (rawPortalUrl) {
+        try {
+          const parsedPortal = new URL(rawPortalUrl);
+          if (isAllowedOriginUrl(parsedPortal.origin)) {
+            portalLoginUrl = `${parsedPortal.origin}/login`;
+          }
+        } catch {
+          portalLoginUrl = defaultPortalUrl;
+        }
+      }
+
+      const escapeHtmlEmail = (val: unknown): string =>
+        String(val ?? '')
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&#39;');
+
+      const sanitizeHeaderLine = (val: unknown): string =>
+        String(val ?? '')
+          .replace(/[\r\n\0]+/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 220);
+
+      if (rawItems.length === 0) {
+        return res.status(400).json({ error: 'No student bill or reminder items provided.' });
+      }
+      if (rawItems.length > 500) {
+        return res.status(400).json({ error: 'Batch size exceeds maximum limit of 500 students per request.' });
+      }
+
+      const normalizeStuId = (raw: string): string => {
+        const t = String(raw || '').trim();
+        const m = t.match(/^(STU|TCH|ADM)[-_]*([A-Z0-9]{4,8})$/i);
+        return m ? `${m[1].toUpperCase()}${m[2].toUpperCase()}` : t.toUpperCase();
+      };
+
+      // Group items by recipient parent email so siblings of the same parent receive ONE consolidated email
+      const parentGroups = new Map<
+        string,
+        {
+          guardianEmail: string;
+          guardianName: string;
+          guardianPhone: string;
+          children: Array<{
+            studentId: string;
+            studentName: string;
+            studentClass: string;
+            rollNumber: string;
+            billNo: string;
+            billingPeriod: string;
+            amountDue: number;
+          }>;
+        }
+      >();
+
+      let skippedNoEmailCount = 0;
+
+      for (const item of rawItems) {
+        const email = String(item.guardianEmail || item.parentEmail || item.email || '')
+          .trim()
+          .toLowerCase();
+        if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.endsWith('@shikshantar.test')) {
+          skippedNoEmailCount++;
+          continue;
+        }
+
+        const studentId = normalizeStuId(item.studentId || item.permanentStudentId || 'STU000001');
+        const studentName = String(item.studentName || item.name || 'Student').trim();
+        const studentClass = String(item.studentClass || item.class || '-').trim();
+        const rollNumber = String(item.rollNumber || item.rollNo || '-').trim();
+        const billNo = String(item.billNo || '').trim();
+        const billingPeriod = String(item.billingPeriod || 'Current Academic Period').trim();
+        const amountDue = Math.max(0, Number(item.amountDue ?? item.totalAmount ?? item.due ?? 0));
+        const guardianName = String(item.guardianName || item.fatherName || 'अभिभावकज्यू / Parent').trim();
+        const guardianPhone = String(item.guardianPhone || item.phone || '').trim();
+
+        const existingGroup = parentGroups.get(email);
+        if (existingGroup) {
+          existingGroup.children.push({
+            studentId,
+            studentName,
+            studentClass,
+            rollNumber,
+            billNo,
+            billingPeriod,
+            amountDue
+          });
+        } else {
+          parentGroups.set(email, {
+            guardianEmail: email,
+            guardianName,
+            guardianPhone,
+            children: [
+              {
+                studentId,
+                studentName,
+                studentClass,
+                rollNumber,
+                billNo,
+                billingPeriod,
+                amountDue
+              }
+            ]
+          });
+        }
+      }
+
+      if (parentGroups.size === 0) {
+        return res.status(400).json({
+          error:
+            'No valid Parent / Guardian email addresses found for the selected students. Please ensure parent email addresses are saved in User Management.'
+        });
+      }
+
+      let sentEmailsCount = 0;
+      let totalStudentsCovered = 0;
+      let anySimulated = false;
+
+      for (const [, group] of parentGroups.entries()) {
+        const isMultiChild = group.children.length > 1;
+        const totalFamilyDue = group.children.reduce((sum, c) => sum + c.amountDue, 0);
+        const primaryChild = group.children[0];
+
+        const subject = sanitizeHeaderLine(
+          mode === 'bill_generated'
+            ? isMultiChild
+              ? `विद्यालय शुल्क बिल जारी जानकारी (Family Fee Bill Generated: ${group.children.length} Children) | Shikshantar Academy`
+              : `विद्यालय शुल्क बिल जारी जानकारी (Fee Bill Generated) — ${primaryChild.studentName} (${primaryChild.studentId}) | Shikshantar Academy`
+            : isMultiChild
+            ? `बाँकी शुल्क भुक्तानी सम्झना (Family Fee Reminder: ${group.children.length} Children) | Shikshantar Academy`
+            : `बाँकी शुल्क भुक्तानी सम्झना (Fee Payment Reminder) — ${primaryChild.studentName} (${primaryChild.studentId}) | Shikshantar Academy`
+        );
+
+        const nepaliIntro =
+          mode === 'bill_generated'
+            ? `शिक्षान्तर एकेडेमी (Shikshantar Academy, Karjanha-03, Siraha) बाट तपाईंको ${
+                isMultiChild ? 'नानी/बाबुहरूको' : 'नानी/बाबुको'
+              } विद्यालय शुल्क बिल जारी भएको जानकारी गराउँदछौं।`
+            : `शिक्षान्तर एकेडेमी (Shikshantar Academy, Karjanha-03, Siraha) बाट तपाईंको ${
+                isMultiChild ? 'नानी/बाबुहरूको' : 'नानी/बाबुको'
+              } बाँकी विद्यालय शुल्क समयमै भुक्तानी गरिदिनुहुन हार्दिक अनुरोध गर्दछौं।`;
+
+        const englishIntro =
+          mode === 'bill_generated'
+            ? `This is an official notification from Shikshantar Academy that the school fee bill has been generated. Please find the summary below and log in to the Student Portal to view the full itemized bill.`
+            : `This is a gentle reminder from Shikshantar Academy regarding the pending school fee balance below. You can view the complete itemized fee statement on the Student Portal.`;
+
+        const childrenTextRows = group.children
+          .map(
+            (c, idx) =>
+              `${idx + 1}. ${c.studentName} | Student Login ID: ${c.studentId} | Class ${c.studentClass} (Roll: ${c.rollNumber}) | Period: ${c.billingPeriod}${
+                c.billNo ? ` [Bill #${c.billNo}]` : ''
+              } | Amount: NRs. ${c.amountDue.toLocaleString()}`
+          )
+          .join('\n');
+
+        const textBody = [
+          `नमस्कार आदरणीय अभिभावकज्यू (${group.guardianName}),`,
+          ``,
+          nepaliIntro,
+          englishIntro,
+          ``,
+          `--------------------------------------------------`,
+          `विद्यार्थी तथा शुल्क विवरण (STUDENT & FEE SUMMARY):`,
+          childrenTextRows,
+          `--------------------------------------------------`,
+          `कुल तिर्नुपर्ने रकम (Total Payable Amount): NRs. ${totalFamilyDue.toLocaleString()}`,
+          ``,
+          `पूरा बिल हेर्नको लागि पोर्टल लिङ्क (Student Portal Link):`,
+          portalLoginUrl,
+          `(लगइन युजरनेम / Login Username: ${primaryChild.studentId})`,
+          ``,
+          `धन्यवाद / Warm Regards,`,
+          `लेखा शाखा (Accounts Department)`,
+          `Shikshantar Academy, Karjanha-03, Bastipur, Siraha`
+        ].join('\n');
+
+        const childrenHtmlRows = group.children
+          .map(
+            (c) => `
+              <tr>
+                <td style="padding:10px 12px;border-bottom:1px solid #e2e8f0;font-weight:700;color:#0f172a;">${escapeHtmlEmail(c.studentName)}</td>
+                <td style="padding:10px 12px;border-bottom:1px solid #e2e8f0;font-family:monospace;font-weight:800;color:#1d4ed8;">${escapeHtmlEmail(c.studentId)}</td>
+                <td style="padding:10px 12px;border-bottom:1px solid #e2e8f0;color:#334155;">Class ${escapeHtmlEmail(c.studentClass)} (Roll ${escapeHtmlEmail(c.rollNumber)})</td>
+                <td style="padding:10px 12px;border-bottom:1px solid #e2e8f0;color:#475569;">${escapeHtmlEmail(c.billingPeriod)}${
+              c.billNo ? `<br/><span style="font-size:11px;color:#64748b;">Bill #${escapeHtmlEmail(c.billNo)}</span>` : ''
+            }</td>
+                <td style="padding:10px 12px;border-bottom:1px solid #e2e8f0;text-align:right;font-weight:800;color:#0f172a;">NRs. ${c.amountDue.toLocaleString()}</td>
+              </tr>`
+          )
+          .join('');
+
+        const safePortalHref = escapeHtmlEmail(portalLoginUrl);
+
+        const htmlBody = `
+          <div style="font-family:'Segoe UI',Arial,sans-serif;max-width:640px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:16px;overflow:hidden;">
+            <div style="background:linear-gradient(135deg,#1B4F72,#0f172a);color:#ffffff;padding:24px;">
+              <div style="font-size:11px;letter-spacing:1.5px;text-transform:uppercase;color:#93c5fd;font-weight:700;">Shikshantar Academy • Karjanha-03, Siraha</div>
+              <h2 style="margin:6px 0 0;font-size:20px;font-weight:800;">${
+                mode === 'bill_generated'
+                  ? 'विद्यालय शुल्क बिल जारी जानकारी (Fee Bill Generated)'
+                  : 'बाँकी शुल्क भुक्तानी सम्झना (Fee Payment Reminder)'
+              }</h2>
+            </div>
+            <div style="padding:24px;color:#1e293b;line-height:1.6;">
+              <p style="margin:0 0 12px;font-size:15px;font-weight:700;color:#0f172a;">
+                नमस्कार आदरणीय अभिभावकज्यू (${escapeHtmlEmail(group.guardianName)}),
+              </p>
+              <p style="margin:0 0 10px;font-size:14px;color:#334155;">${escapeHtmlEmail(nepaliIntro)}</p>
+              <p style="margin:0 0 18px;font-size:13px;color:#475569;">${escapeHtmlEmail(englishIntro)}</p>
+
+              <table style="width:100%;border-collapse:collapse;font-size:13px;margin-bottom:18px;border:1px solid #e2e8f0;border-radius:10px;overflow:hidden;">
+                <thead>
+                  <tr style="background:#f8fafc;text-align:left;color:#475569;font-size:11px;text-transform:uppercase;">
+                    <th style="padding:10px 12px;border-bottom:1px solid #e2e8f0;">विद्यार्थी (Student)</th>
+                    <th style="padding:10px 12px;border-bottom:1px solid #e2e8f0;">लगइन आईडी (ID)</th>
+                    <th style="padding:10px 12px;border-bottom:1px solid #e2e8f0;">कक्षा (Class)</th>
+                    <th style="padding:10px 12px;border-bottom:1px solid #e2e8f0;">अवधि (Period)</th>
+                    <th style="padding:10px 12px;border-bottom:1px solid #e2e8f0;text-align:right;">रकम (Amount)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${childrenHtmlRows}
+                </tbody>
+                <tfoot>
+                  <tr style="background:#eff6ff;">
+                    <td colspan="4" style="padding:12px;font-weight:800;color:#1e3a8a;text-align:right;">
+                      कुल तिर्नुपर्ने रकम (Total Payable Amount):
+                    </td>
+                    <td style="padding:12px;font-weight:900;color:#1d4ed8;text-align:right;font-size:15px;">
+                      NRs. ${totalFamilyDue.toLocaleString()}
+                    </td>
+                  </tr>
+                </tfoot>
+              </table>
+
+              <div style="background:#f8fafc;border:1px solid #cbd5e1;border-radius:12px;padding:16px;margin-bottom:20px;">
+                <div style="font-size:13px;font-weight:700;color:#0f172a;margin-bottom:6px;">
+                  पोर्टलबाट पूरा बिल हेर्ने तरिका (How to View Full Itemized Bill Online):
+                </div>
+                <div style="font-size:12.5px;color:#334155;">
+                  तलको बटनमा क्लिक गरी विद्यार्थीको स्थायी लगइन आईडी (Permanent Student ID: <strong style="font-family:monospace;color:#1d4ed8;">${escapeHtmlEmail(primaryChild.studentId)}</strong>) प्रयोग गरेर लगइन गर्नुहोस् र पूरा बिल विवरण हेर्नुहोस्।
+                </div>
+                <div style="margin-top:14px;">
+                  <a href="${safePortalHref}" target="_blank" rel="noopener noreferrer" style="display:inline-block;background:#1B4F72;color:#ffffff;text-decoration:none;font-weight:700;font-size:13px;padding:10px 20px;border-radius:10px;">
+                    पूरा बिल हेर्नुहोस् / View Full Bill on Portal →
+                  </a>
+                </div>
+              </div>
+
+              <p style="margin:0;font-size:12px;color:#64748b;">
+                धन्यवाद / Warm Regards,<br/>
+                <strong>लेखा शाखा (Accounts Department)</strong><br/>
+                Shikshantar Academy, Karjanha-03, Bastipur, Siraha
+              </p>
+            </div>
+          </div>
+        `;
+
+        const smtpConfig = getSmtpTransportConfig();
+        if (smtpConfig.configured && smtpConfig.transportOptions) {
+          const transporter = nodemailer.createTransport(smtpConfig.transportOptions as any);
+          await transporter.sendMail({
+            from: `"Shikshantar Academy Accounts" <${smtpConfig.fromGeneral}>`,
+            replyTo: smtpConfig.fromGeneral,
+            to: group.guardianEmail,
+            subject,
+            text: textBody,
+            html: htmlBody
+          });
+          sentEmailsCount++;
+          totalStudentsCovered += group.children.length;
+        } else {
+          console.log(`[FEE_EMAIL_SIMULATED] To: ${group.guardianEmail} | Subject: ${subject}`);
+          sentEmailsCount++;
+          totalStudentsCovered += group.children.length;
+          anySimulated = true;
+        }
+      }
+
+      return res.json({
+        success: true,
+        sentCount: sentEmailsCount,
+        sentEmailsCount,
+        totalStudentsCovered,
+        skippedNoEmailCount,
+        simulated: anySimulated,
+        message: `Successfully sent ${sentEmailsCount} bilingual Nepali/English email(s) covering ${totalStudentsCovered} student(s)${
+          skippedNoEmailCount > 0 ? ` (${skippedNoEmailCount} skipped due to missing parent email)` : ''
+        }.`
+      });
+    } catch (err: any) {
+      console.error('[FEE EMAIL] Error in /api/fees/send-bill-reminders:', err);
+      return res.status(500).json({ error: err?.message || 'Failed to dispatch fee bill emails.' });
+    }
+  });
+
+  // Admin Unmerge / Unlink a Student from a Family Group
+  app.post('/api/users/unmerge-sibling', rateLimiter(20, 60000), async (req: Request, res: Response) => {
+    try {
+      const adminUser = await requireAdminAuth(req, res);
+      if (!adminUser) return;
+
+      const studentUid = String(req.body?.studentUid || '').trim();
+      if (!studentUid) {
+        return res.status(400).json({ error: 'Student UID is required.' });
+      }
+
+      const db = getAdminDb();
+      const targetSnap = await db.collection('users').doc(studentUid).get();
+      if (!targetSnap.exists) {
+        return res.status(404).json({ error: 'Student profile not found.' });
+      }
+
+      const targetData = targetSnap.data() || {};
+      const familyId = String(targetData.familyId || '').trim();
+
+      // Remove family merge fields from this student
+      await db.collection('users').doc(studentUid).set(
+        {
+          familyId: FieldValue.delete(),
+          familyGroupId: FieldValue.delete(),
+          isSiblingMerged: false,
+          primaryLoginStudentId: FieldValue.delete(),
+          primaryLoginStudentUid: FieldValue.delete(),
+          linkedSiblingUids: FieldValue.delete(),
+          children: FieldValue.delete(),
+          updatedAt: new Date().toISOString()
+        },
+        { merge: true }
+      );
+
+      // Update remaining members of that familyId
+      if (familyId) {
+        const remainingSnap = await db.collection('users').where('familyId', '==', familyId).get();
+        const remainingDocs = remainingSnap.docs.filter(d => d.id !== studentUid);
+
+        if (remainingDocs.length <= 1) {
+          // Only 1 child left -> dissolve the merge group cleanly
+          for (const rem of remainingDocs) {
+            await db.collection('users').doc(rem.id).set(
+              {
+                familyId: FieldValue.delete(),
+                familyGroupId: FieldValue.delete(),
+                isSiblingMerged: false,
+                primaryLoginStudentId: FieldValue.delete(),
+                primaryLoginStudentUid: FieldValue.delete(),
+                linkedSiblingUids: FieldValue.delete(),
+                children: FieldValue.delete()
+              },
+              { merge: true }
+            );
+          }
+        } else {
+          const newUids = remainingDocs.map(d => d.id);
+          const newPrimary = remainingDocs[0];
+          const newPrimaryId = newPrimary.data().permanentStudentId || newPrimary.data().studentId || newPrimary.id;
+          const newChildren = remainingDocs.map(d => {
+            const u = d.data();
+            return {
+              uid: d.id,
+              studentId: u.permanentStudentId || u.studentId || d.id,
+              permanentStudentId: u.permanentStudentId || u.studentId || d.id,
+              name: u.fullName || u.name || 'Student',
+              studentClass: String(u.class || ''),
+              class: String(u.class || ''),
+              section: String(u.section || 'A'),
+              rollNumber: String(u.rollNumber || u.rollNo || ''),
+              academicStatus: String(u.academicStatus || 'ACTIVE')
+            };
+          });
+
+          for (const rem of remainingDocs) {
+            await db.collection('users').doc(rem.id).set(
+              {
+                primaryLoginStudentId: newPrimaryId,
+                primaryLoginStudentUid: newPrimary.id,
+                linkedSiblingUids: newUids,
+                children: newChildren
+              },
+              { merge: true }
+            );
+          }
+        }
+      }
+
+      return res.json({
+        success: true,
+        message: 'Student account unlinked from sibling group successfully.'
+      });
+    } catch (err: any) {
+      console.error('[SECURITY] Error in /api/users/unmerge-sibling:', err);
+      return res.status(500).json({ error: err?.message || 'Failed to unlink student account.' });
     }
   });
 
@@ -5935,127 +9465,96 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
     ipAddress: string;
     dateTimeStr: string;
   }) {
-    const subject = 'New Login to Your Shikshantar Academy Account';
+    const subject = 'Shikshantar Academy – New Sign-In Detected';
 
-    const textBody = `New login detected.
+    const textBody = [
+      'SHIKSHANTAR ACADEMY',
+      'Karjanha Municipality, Bastipur-05, Siraha, Nepal',
+      'Phone: +977 9709867048, +977 9807790805 | Web: https://shikshantaracademy.edu.np',
+      '',
+      'New sign-in detected on your account.',
+      '',
+      `Account: ${details.userName}`,
+      `Device: ${details.deviceName}`,
+      `Browser: ${details.browser}`,
+      `Operating System: ${details.operatingSystem}`,
+      `Approximate Location: ${details.approximateLocation}`,
+      `IP Address: ${details.ipAddress}`,
+      `Date & Time: ${details.dateTimeStr}`,
+      '',
+      'If this was not you, open Login Activity in your profile and revoke the unfamiliar session immediately.',
+      '',
+      'Portal: https://shikshantaracademy.edu.np/'
+    ].join('\n');
 
-Account:
-${details.userName}
-
-Device:
-${details.deviceName}
-
-Browser:
-${details.browser}
-
-Operating System:
-${details.operatingSystem}
-
-Approximate Location:
-${details.approximateLocation}
-
-IP Address:
-${details.ipAddress}
-
-Date & Time:
-${details.dateTimeStr}
-
-If this was not you, open Login Activity in your profile and revoke the unfamiliar session.
-
-OPEN SHIKSHANTAR ACADEMY WEBSITE:
-https://www.shikshantaracademy.edu.np/`;
+    const safeName = escapeHtml(details.userName);
+    const safeDevice = escapeHtml(details.deviceName);
+    const safeBrowser = escapeHtml(details.browser);
+    const safeOs = escapeHtml(details.operatingSystem);
+    const safeLocation = escapeHtml(details.approximateLocation);
+    const safeIp = escapeHtml(details.ipAddress);
+    const safeTime = escapeHtml(details.dateTimeStr);
 
     const htmlBody = `
-      <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 560px; margin: 0 auto; padding: 24px; color: #1e293b; background-color: #ffffff; border: 1px solid #e2e8f0; border-radius: 16px;">
-        <div style="margin-bottom: 20px;">
-          <span style="display: inline-block; padding: 4px 10px; background-color: #eff6ff; color: #1d4ed8; font-size: 11px; font-weight: 700; border-radius: 6px; text-transform: uppercase; letter-spacing: 0.5px;">Security Alert</span>
-          <h2 style="margin: 8px 0 0 0; font-size: 20px; font-weight: 800; color: #0f172a;">New login detected.</h2>
+      <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 560px; margin: 0 auto; color: #1e293b; background-color: #ffffff; border: 1px solid #e2e8f0; border-radius: 14px; overflow: hidden;">
+        <div style="background: #0a2540; padding: 20px 24px; border-bottom: 3px solid #f1c40f;">
+          <table style="width: 100%; border-collapse: collapse;">
+            <tr>
+              <td style="width: 52px; vertical-align: middle;">
+                <img src="https://shikshantaracademy.edu.np/logo.png" alt="Shikshantar Academy Logo" width="44" height="44" style="display: block; width: 44px; height: 44px; object-fit: contain; background: #ffffff; border-radius: 10px; padding: 4px;" />
+              </td>
+              <td style="padding-left: 12px; vertical-align: middle;">
+                <div style="font-size: 16px; font-weight: 800; color: #ffffff; letter-spacing: 0.4px;">SHIKSHANTAR ACADEMY</div>
+                <div style="font-size: 11px; color: #cbd5e1; margin-top: 2px;">Karjanha Municipality, Bastipur-05, Siraha, Nepal &bull; Account Security</div>
+              </td>
+            </tr>
+          </table>
         </div>
 
-        <div style="background-color: #f8fafc; border: 1px solid #e2e8f0; border-radius: 12px; padding: 16px; margin-bottom: 20px; font-size: 13px; line-height: 1.6;">
-          <div style="margin-bottom: 10px;">
-            <strong style="color: #64748b; font-size: 11px; text-transform: uppercase;">Account:</strong><br>
-            <span style="font-weight: 700; color: #0f172a; font-size: 14px;">${details.userName}</span>
-          </div>
-          <div style="margin-bottom: 10px;">
-            <strong style="color: #64748b; font-size: 11px; text-transform: uppercase;">Device:</strong><br>
-            <span style="font-weight: 600; color: #334155;">${details.deviceName}</span>
-          </div>
-          <div style="margin-bottom: 10px;">
-            <strong style="color: #64748b; font-size: 11px; text-transform: uppercase;">Browser:</strong><br>
-            <span style="font-weight: 600; color: #334155;">${details.browser}</span>
-          </div>
-          <div style="margin-bottom: 10px;">
-            <strong style="color: #64748b; font-size: 11px; text-transform: uppercase;">Operating System:</strong><br>
-            <span style="font-weight: 600; color: #334155;">${details.operatingSystem}</span>
-          </div>
-          <div style="margin-bottom: 10px;">
-            <strong style="color: #64748b; font-size: 11px; text-transform: uppercase;">Approximate Location:</strong><br>
-            <span style="font-weight: 600; color: #334155;">${details.approximateLocation}</span>
-          </div>
-          <div style="margin-bottom: 10px;">
-            <strong style="color: #64748b; font-size: 11px; text-transform: uppercase;">IP Address:</strong><br>
-            <span style="font-family: monospace; font-weight: 600; color: #334155;">${details.ipAddress}</span>
-          </div>
-          <div>
-            <strong style="color: #64748b; font-size: 11px; text-transform: uppercase;">Date & Time:</strong><br>
-            <span style="font-weight: 600; color: #334155;">${details.dateTimeStr}</span>
-          </div>
-        </div>
+        <div style="padding: 24px;">
+          <h2 style="margin: 0 0 8px 0; font-size: 18px; font-weight: 700; color: #0f172a;">New sign-in detected</h2>
+          <p style="font-size: 14px; color: #475569; margin: 0 0 18px 0; line-height: 1.55;">
+            A sign-in to your Shikshantar Academy Portal account was recorded with the following details:
+          </p>
 
-        <p style="font-size: 13px; color: #475569; margin: 0 0 16px 0; line-height: 1.5;">
-          If this was not you, open Login Activity in your profile and revoke the unfamiliar session.
-        </p>
+          <div style="background-color: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 14px 16px; margin-bottom: 18px; font-size: 13px;">
+            <table style="width: 100%; border-collapse: collapse;">
+              <tr><td style="padding: 5px 0; color: #64748b; width: 40%;">Account</td><td style="padding: 5px 0; font-weight: 700; color: #0f172a;">${safeName}</td></tr>
+              <tr><td style="padding: 5px 0; color: #64748b;">Device</td><td style="padding: 5px 0; font-weight: 600; color: #0f172a;">${safeDevice}</td></tr>
+              <tr><td style="padding: 5px 0; color: #64748b;">Browser &amp; OS</td><td style="padding: 5px 0; font-weight: 600; color: #0f172a;">${safeBrowser} &bull; ${safeOs}</td></tr>
+              <tr><td style="padding: 5px 0; color: #64748b;">Approx. Location</td><td style="padding: 5px 0; font-weight: 600; color: #0f172a;">${safeLocation}</td></tr>
+              <tr><td style="padding: 5px 0; color: #64748b;">IP Address</td><td style="padding: 5px 0; font-family: 'SFMono-Regular', Consolas, monospace; font-weight: 600; color: #0f172a;">${safeIp}</td></tr>
+              <tr><td style="padding: 5px 0; color: #64748b;">Date &amp; Time</td><td style="padding: 5px 0; font-weight: 600; color: #0f172a;">${safeTime}</td></tr>
+            </table>
+          </div>
 
-        <div style="margin: 20px 0; text-align: center;">
-          <a href="https://www.shikshantaracademy.edu.np/" target="_blank" rel="noopener noreferrer" style="display: inline-block; background-color: #1e40af; color: #ffffff; padding: 12px 24px; font-size: 13px; font-weight: 700; text-decoration: none; border-radius: 8px; letter-spacing: 0.3px;">
-            OPEN SHIKSHANTAR ACADEMY WEBSITE
-          </a>
-        </div>
+          <p style="font-size: 13px; color: #475569; margin: 0 0 18px 0; line-height: 1.5;">
+            If this was not you, open <strong>Login Activity</strong> in your profile and revoke the unfamiliar session immediately.
+          </p>
 
-        <div style="padding-top: 16px; border-top: 1px solid #f1f5f9; font-size: 11px; color: #94a3b8; text-align: center;">
-          Shikshantar Academy • Security & Account Protection
+          <div style="margin: 20px 0; text-align: center;">
+            <a href="https://shikshantaracademy.edu.np/" target="_blank" rel="noopener noreferrer" style="display: inline-block; background-color: #0a2540; color: #ffffff; padding: 11px 24px; font-size: 13px; font-weight: 700; text-decoration: none; border-radius: 9px;">
+              Open Shikshantar Academy Portal
+            </a>
+          </div>
+
+          <div style="padding-top: 16px; border-top: 1px solid #f1f5f9; font-size: 11px; color: #64748b; text-align: center; line-height: 1.65;">
+            <strong style="color: #0a2540;">Shikshantar Academy</strong><br />
+            Karjanha Municipality, Bastipur-05, Siraha, Nepal<br />
+            Phone: +977 9709867048, +977 9807790805 &bull; Email: academyshikshantar@gmail.com<br />
+            <a href="https://shikshantaracademy.edu.np" style="color: #0a2540; text-decoration: none;">shikshantaracademy.edu.np</a>
+          </div>
         </div>
       </div>
     `;
 
-    const smtpConfig = getSmtpTransportConfig();
-
-    try {
-      if (smtpConfig.configured && smtpConfig.transportOptions) {
-        if ((sendLoginAlertEmail as any)._authCooldownUntilMs > Date.now()) {
-          return {
-            success: false,
-            simulated: false,
-            authFailed: true,
-            error: 'SMTP authentication temporarily paused after provider credential rejection (verify Gmail App Password).'
-          };
-        }
-        const transporter = nodemailer.createTransport(smtpConfig.transportOptions as any);
-        await transporter.sendMail({
-          from: `"Shikshantar Academy Security" <${smtpConfig.fromSecurity}>`,
-          replyTo: smtpConfig.fromSecurity,
-          to: details.toEmail,
-          subject,
-          text: textBody,
-          html: htmlBody,
-        });
-        (sendLoginAlertEmail as any)._authCooldownUntilMs = 0;
-        console.log(`[LOGIN SECURITY] Alert email sent successfully to ${details.toEmail}`);
-        return { success: true };
-      } else {
-        console.log(`[LOGIN SECURITY SIMULATED] Alert email dispatched:\nTo: ${details.toEmail}\nSubject: ${subject}\nBody:\n${textBody}`);
-        return { success: true, simulated: true };
-      }
-    } catch (err: any) {
-      if (isSmtpAuthError(err)) {
-        (sendLoginAlertEmail as any)._authCooldownUntilMs = Date.now() + 10 * 60 * 1000;
-        console.info('[LOGIN SECURITY] Alert email delivery skipped: SMTP username/password not accepted by Gmail (requires 16-char Google App Password in SMTP_PASSWORD). Login flow continued normally.');
-        return { success: false, authFailed: true, error: 'SMTP credentials rejected by mail provider.' };
-      }
-      console.info(`[LOGIN SECURITY] Alert email skipped due to transient SMTP error (${err?.code || 'SMTP_ERROR'}), continuing login flow.`);
-      return { success: false, error: err?.message };
-    }
+    return dispatchSecurityEmail({
+      toEmail: details.toEmail,
+      subject,
+      textBody,
+      htmlBody,
+      logPrefix: 'LOGIN SECURITY'
+    });
   }
 
   function maskEmailAddress(email: string): string {
@@ -6073,6 +9572,70 @@ https://www.shikshantaracademy.edu.np/`;
       return '';
     }
     return norm.replace(/\s+/g, ' ');
+  }
+
+  const COUNTRY_ALIASES: Record<string, string> = {
+    in: 'india',
+    ind: 'india',
+    np: 'nepal',
+    npl: 'nepal',
+    us: 'united states',
+    usa: 'united states',
+    'united states of america': 'united states',
+    gb: 'united kingdom',
+    uk: 'united kingdom',
+    gbr: 'united kingdom',
+    'great britain': 'united kingdom',
+    ae: 'united arab emirates',
+    are: 'united arab emirates',
+    uae: 'united arab emirates',
+    kr: 'south korea',
+    kor: 'south korea',
+    'republic of korea': 'south korea',
+    'korea, republic of': 'south korea'
+  };
+
+  let regionDisplayNames: Intl.DisplayNames | null = null;
+  try {
+    regionDisplayNames = new Intl.DisplayNames(['en'], { type: 'region' });
+  } catch {
+    regionDisplayNames = null;
+  }
+
+  function extractCanonicalCountry(location: string): string {
+    const norm = normalizeLocationKey(location);
+    if (!norm) return '';
+    const segments = norm
+      .split(',')
+      .map((s) => s.trim().replace(/\.+$/, ''))
+      .filter(Boolean);
+    if (segments.length === 0) return '';
+    const rawCountry = segments[segments.length - 1];
+    if (COUNTRY_ALIASES[rawCountry]) return COUNTRY_ALIASES[rawCountry];
+    if (/^[a-z]{2}$/.test(rawCountry) && regionDisplayNames) {
+      try {
+        const resolved = regionDisplayNames.of(rawCountry.toUpperCase());
+        if (resolved) {
+          const resolvedNorm = resolved.trim().toLowerCase();
+          return COUNTRY_ALIASES[resolvedNorm] || resolvedNorm;
+        }
+      } catch {
+        // Fallback to rawCountry
+      }
+    }
+    return rawCountry;
+  }
+
+  /**
+   * Returns true only when an already cryptographically-verified trusted browser
+   * jumps across countries (preventing false NEW_LOCATION OTP prompts caused by
+   * normal ISP IP/city rotation within the same country, e.g. Pune -> Mumbai).
+   */
+  function isMaterialLocationChange(savedLoc: string, currentLoc: string): boolean {
+    const savedCountry = extractCanonicalCountry(savedLoc);
+    const currentCountry = extractCanonicalCountry(currentLoc);
+    if (!savedCountry || !currentCountry) return false;
+    return savedCountry !== currentCountry;
   }
 
   function buildTrustedDeviceDocId(uid: string, rawToken: string): string {
@@ -6268,10 +9831,11 @@ https://www.shikshantaracademy.edu.np/`;
     errorHint?: string;
     error?: any;
   }> {
-    const subject = `Security Verification Code (${details.otpCode}) – Shikshantar Academy`;
+    const subject = 'Shikshantar Academy – Sign-In Verification Code';
     const textBody = [
       `SHIKSHANTAR ACADEMY`,
       `Karjanha Municipality, Bastipur-05, Siraha, Nepal`,
+      `Phone: +977 9709867048, +977 9807790805 | Web: https://shikshantaracademy.edu.np`,
       '',
       `Dear ${details.userName},`,
       '',
@@ -6279,7 +9843,7 @@ https://www.shikshantaracademy.edu.np/`;
       `Use the 6-digit verification code below to confirm this device:`,
       '',
       `Verification Code: ${details.otpCode}`,
-      `Expires in: ${details.expiresMinutes} minutes`,
+      `Expires in: ${details.expiresMinutes} minutes (Single use only)`,
       '',
       `Device: ${details.deviceName}`,
       `Browser: ${details.browser}`,
@@ -6290,8 +9854,9 @@ https://www.shikshantaracademy.edu.np/`;
       '',
       `If you did NOT attempt this sign-in, DO NOT share this code with anyone and change your password immediately.`,
       '',
-      `Regards,`,
-      `Shikshantar Academy Security Team`
+      `Shikshantar Academy Security Team`,
+      `Karjanha Municipality, Bastipur-05, Siraha, Nepal`,
+      `Support: +977 9709867048 | academyshikshantar@gmail.com | https://shikshantaracademy.edu.np`
     ].join('\n');
 
     const safeName = escapeHtml(details.userName);
@@ -6302,43 +9867,57 @@ https://www.shikshantaracademy.edu.np/`;
     const safeLocation = escapeHtml(details.approximateLocation);
     const safeIp = escapeHtml(details.ipAddress);
     const safeTime = escapeHtml(details.dateTimeStr);
-    const spacedOtp = escapeHtml(details.otpCode).split('').join(' ');
+    const cleanOtp = escapeHtml(details.otpCode);
 
     const htmlBody = `
-      <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 560px; margin: 0 auto; color: #1e293b; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden; background: #ffffff;">
+      <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 560px; margin: 0 auto; color: #1e293b; border: 1px solid #e2e8f0; border-radius: 14px; overflow: hidden; background: #ffffff;">
         <div style="background: #0a2540; padding: 20px 24px; border-bottom: 3px solid #f1c40f;">
-          <div style="font-size: 16px; font-weight: 800; color: #ffffff; letter-spacing: 0.4px;">SHIKSHANTAR ACADEMY</div>
-          <div style="font-size: 11px; color: #cbd5e1; margin-top: 2px;">Karjanha Municipality, Bastipur-05, Siraha &bull; Account Security</div>
+          <table style="width: 100%; border-collapse: collapse;">
+            <tr>
+              <td style="width: 54px; vertical-align: middle;">
+                <img src="https://shikshantaracademy.edu.np/logo.png" alt="Shikshantar Academy Logo" width="46" height="46" style="display: block; width: 46px; height: 46px; object-fit: contain; background: #ffffff; border-radius: 10px; padding: 4px;" />
+              </td>
+              <td style="padding-left: 14px; vertical-align: middle;">
+                <div style="font-size: 16px; font-weight: 800; color: #ffffff; letter-spacing: 0.4px; line-height: 1.2;">SHIKSHANTAR ACADEMY</div>
+                <div style="font-size: 11px; color: #cbd5e1; margin-top: 3px; line-height: 1.35;">Karjanha Municipality, Bastipur-05, Siraha, Nepal</div>
+                <div style="font-size: 10px; color: #f1c40f; margin-top: 2px; font-weight: 600; letter-spacing: 0.5px; text-transform: uppercase;">Official Account Security Verification</div>
+              </td>
+            </tr>
+          </table>
         </div>
 
         <div style="padding: 24px;">
-          <h2 style="margin: 0 0 10px 0; font-size: 18px; color: #0f172a;">Confirm your sign-in, ${safeName}</h2>
+          <h2 style="margin: 0 0 10px 0; font-size: 18px; font-weight: 700; color: #0f172a;">Confirm your sign-in, ${safeName}</h2>
           <p style="font-size: 14px; color: #475569; margin: 0 0 18px 0; line-height: 1.55;">
             We detected a sign-in attempt to your Shikshantar Academy account from a <strong>${safeReason}</strong>. Enter the 6-digit security code below to continue:
           </p>
 
-          <div style="background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 10px; padding: 18px; text-align: center; margin-bottom: 18px;">
-            <div style="font-size: 11px; font-weight: 700; color: #64748b; text-transform: uppercase; letter-spacing: 1px; margin-bottom: 6px;">One-Time Security Code</div>
-            <div style="font-size: 32px; font-weight: 800; color: #0a2540; letter-spacing: 6px; font-family: 'SFMono-Regular', Consolas, monospace;">${spacedOtp}</div>
-            <div style="font-size: 12px; color: #64748b; margin-top: 6px;">Valid for ${details.expiresMinutes} minutes &bull; Single use only</div>
+          <div style="background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 12px; padding: 20px 18px; text-align: center; margin-bottom: 18px;">
+            <div style="font-size: 11px; font-weight: 700; color: #64748b; text-transform: uppercase; letter-spacing: 1px; margin-bottom: 10px;">One-Time Security Code</div>
+            <div style="display: inline-block; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 10px 22px; font-size: 32px; font-weight: 800; color: #0a2540; letter-spacing: 8px; padding-left: 30px; font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace; user-select: all; -webkit-user-select: all; cursor: pointer;">${cleanOtp}</div>
+            <div style="font-size: 11px; color: #0a2540; font-weight: 600; margin-top: 10px;">Click or tap the code above to select all 6 digits &amp; copy</div>
+            <div style="font-size: 11px; color: #64748b; margin-top: 4px;">Valid for ${details.expiresMinutes} minutes &bull; Single use only</div>
           </div>
 
-          <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 14px 16px; margin-bottom: 18px; font-size: 13px;">
+          <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 14px 16px; margin-bottom: 18px; font-size: 13px;">
             <table style="width: 100%; border-collapse: collapse;">
               <tr><td style="padding: 4px 0; color: #64748b; width: 42%;">Device</td><td style="padding: 4px 0; font-weight: 600; color: #0f172a;">${safeDevice}</td></tr>
               <tr><td style="padding: 4px 0; color: #64748b;">Browser &amp; OS</td><td style="padding: 4px 0; font-weight: 600; color: #0f172a;">${safeBrowser} &bull; ${safeOs}</td></tr>
               <tr><td style="padding: 4px 0; color: #64748b;">Approx. Location</td><td style="padding: 4px 0; font-weight: 600; color: #0f172a;">${safeLocation}</td></tr>
-              <tr><td style="padding: 4px 0; color: #64748b;">IP Address</td><td style="padding: 4px 0; font-weight: 600; color: #0f172a;">${safeIp}</td></tr>
+              <tr><td style="padding: 4px 0; color: #64748b;">IP Address</td><td style="padding: 4px 0; font-family: 'SFMono-Regular', Consolas, monospace; font-weight: 600; color: #0f172a;">${safeIp}</td></tr>
               <tr><td style="padding: 4px 0; color: #64748b;">Date &amp; Time</td><td style="padding: 4px 0; font-weight: 600; color: #0f172a;">${safeTime}</td></tr>
             </table>
           </div>
 
-          <p style="font-size: 12px; color: #b91c1c; background: #fef2f2; border: 1px solid #fecaca; border-radius: 8px; padding: 10px 12px; margin: 0 0 16px 0; line-height: 1.5;">
-            <strong>Didn't try to sign in?</strong> Ignore this email — the sign-in is blocked without this code. Never share this code with anyone and update your password immediately.
+          <p style="font-size: 12px; color: #b91c1c; background: #fef2f2; border: 1px solid #fecaca; border-radius: 8px; padding: 10px 12px; margin: 0 0 18px 0; line-height: 1.5;">
+            <strong>Didn't try to sign in?</strong> Ignore this email — the sign-in is blocked without this code. Never share this code with anyone, including school staff, and update your password immediately.
           </p>
 
-          <div style="padding-top: 14px; border-top: 1px solid #f1f5f9; font-size: 11px; color: #94a3b8; text-align: center;">
-            Shikshantar Academy &bull; Karjanha Municipality, Bastipur-05, Siraha, Nepal
+          <div style="padding-top: 16px; border-top: 1px solid #e2e8f0; font-size: 11px; color: #64748b; text-align: center; line-height: 1.65;">
+            <strong style="color: #0a2540;">Shikshantar Academy</strong><br />
+            Karjanha Municipality, Bastipur-05, Siraha, Nepal<br />
+            Phone: +977 9709867048, +977 9807790805<br />
+            Email: academyshikshantar@gmail.com &bull; <a href="https://shikshantaracademy.edu.np" style="color: #0a2540; text-decoration: none;">shikshantaracademy.edu.np</a>
           </div>
         </div>
       </div>
@@ -6705,7 +10284,7 @@ https://www.shikshantaracademy.edu.np/`;
               String(tData.browser || signedTrust.b || '') === String(device.browser || '') &&
               String(tData.os || signedTrust.o || '') === String(device.os || '');
             const savedLocKey = normalizeLocationKey(String(tData.lastLocation || signedTrust.l || ''));
-            const locationChanged = Boolean(savedLocKey && currentLocKey && savedLocKey !== currentLocKey);
+            const locationChanged = isMaterialLocationChange(savedLocKey, currentLocKey);
 
             if (!browserOsMatch) {
               verificationReason = 'DEVICE_MISMATCH';
@@ -6727,7 +10306,7 @@ https://www.shikshantaracademy.edu.np/`;
               String(tData.browser || '') === String(device.browser || '') &&
               String(tData.os || '') === String(device.os || '');
             const savedLocKey = normalizeLocationKey(String(tData.lastLocation || ''));
-            const locationChanged = Boolean(savedLocKey && currentLocKey && savedLocKey !== currentLocKey);
+            const locationChanged = isMaterialLocationChange(savedLocKey, currentLocKey);
 
             if (!browserOsMatch) {
               verificationReason = 'DEVICE_MISMATCH';
@@ -7180,6 +10759,11 @@ https://www.shikshantaracademy.edu.np/`;
       }
 
       const attemptKey = `${authUser.uid}:${cleanSessionId}:${String(ch.otpSalt || '')}`;
+      if (statelessOtpAttempts.size > 1000) {
+        for (const [k, st] of statelessOtpAttempts.entries()) {
+          if (st.expiresAtMs <= nowMs) statelessOtpAttempts.delete(k);
+        }
+      }
       const statelessState = statelessOtpAttempts.get(attemptKey);
       if (ch.status === 'LOCKED' || statelessState?.locked) {
         return res.status(429).json({
@@ -7187,8 +10771,11 @@ https://www.shikshantaracademy.edu.np/`;
           locked: true
         });
       }
-      if (ch.status === 'VERIFIED') {
-        return res.json({ success: true, verified: true, alreadyVerified: true });
+      if (ch.status === 'VERIFIED' || statelessState?.used) {
+        return res.status(409).json({
+          error: 'This verification code has already been used. Please request a new code if needed.',
+          used: true
+        });
       }
       if (Number(ch.expiresAtMs || 0) <= nowMs) {
         if (adminChallengeRef) {
@@ -7262,8 +10849,13 @@ https://www.shikshantaracademy.edu.np/`;
         });
       }
 
-      // OTP Verified -> activate session with server-signed sessionSeal and optionally issue 30-day signed trust token
-      statelessOtpAttempts.delete(attemptKey);
+      // OTP Verified -> mark single-use immediately, activate session with server-signed sessionSeal
+      statelessOtpAttempts.set(attemptKey, {
+        attempts: 0,
+        locked: false,
+        used: true,
+        expiresAtMs: Number(ch.expiresAtMs || nowMs + 600000)
+      });
       if (adminChallengeRef) {
         await adminChallengeRef.set({
           status: 'VERIFIED',
@@ -8050,76 +11642,101 @@ https://www.shikshantaracademy.edu.np/`;
     }
   });
 
-  // --- STEP 4.2 DURABLE TRANSACTIONAL OUTBOX BACKGROUND WORKER (GAP 1 & GAP 2 HARDENED) ---
-  async function processNotificationOutbox() {
+  // --- STEP 4.2 DURABLE TRANSACTIONAL OUTBOX WORKER (RESEND + SMTP, BOUNDED RETRIES, SERVERLESS-SAFE) ---
+  async function processNotificationOutbox(runOptions?: { targetEventId?: string }): Promise<{
+    processedEvents: number;
+    completedEvents: number;
+    retriedEvents: number;
+    failedEvents: number;
+  }> {
     const db = getAdminDb();
     const workerId = crypto.randomUUID();
     const nowMs = Date.now();
     const nowIso = new Date().toISOString();
+    const stats = { processedEvents: 0, completedEvents: 0, retriedEvents: 0, failedEvents: 0 };
 
     try {
-      // 1. Independent Bounded Query for Expired PROCESSING Events (Recovery Queue)
-      let expiredProcessingDocs: any[] = [];
-      try {
-        const procSnap = await db.collection('notification_outbox')
-          .where('status', '==', 'PROCESSING')
-          .where('lockedUntil', '<=', nowIso)
-          .orderBy('lockedUntil', 'asc')
-          .limit(20)
-          .get();
-        expiredProcessingDocs = procSnap.docs;
-      } catch (err: any) {
-        // Fallback in-memory filter if composite index is pending
+      let dueDocs: any[] = [];
+
+      if (runOptions?.targetEventId) {
+        const directSnap = await db.collection('notification_outbox').doc(runOptions.targetEventId).get();
+        if (directSnap.exists) {
+          dueDocs = [directSnap];
+        }
+      } else {
+        // 1. Independent Bounded Query for Expired PROCESSING Events (Recovery Queue)
+        let expiredProcessingDocs: any[] = [];
         try {
           const procSnap = await db.collection('notification_outbox')
             .where('status', '==', 'PROCESSING')
-            .limit(50)
+            .where('lockedUntil', '<=', nowIso)
+            .orderBy('lockedUntil', 'asc')
+            .limit(20)
             .get();
-          expiredProcessingDocs = procSnap.docs.filter(d => {
-            const lu = d.data().lockedUntil;
-            return lu && new Date(lu).getTime() <= nowMs;
-          }).slice(0, 20);
-        } catch (fErr: any) {
-          if (fErr?.code !== 5 && fErr?.code !== 7 && !fErr?.message?.includes('NOT_FOUND') && !fErr?.message?.includes('PERMISSION_DENIED') && !fErr?.message?.includes('Missing or insufficient permissions') && !fErr?.message?.includes('ECONNREFUSED') && fErr?.code !== 14 && !fErr?.message?.includes('No connection established')) {
-            console.error('[OUTBOX WORKER] Error querying PROCESSING events:', fErr);
+          expiredProcessingDocs = procSnap.docs;
+        } catch (_err: any) {
+          // Fallback in-memory filter if composite index is pending
+          try {
+            const procSnap = await db.collection('notification_outbox')
+              .where('status', '==', 'PROCESSING')
+              .limit(50)
+              .get();
+            expiredProcessingDocs = procSnap.docs.filter(d => {
+              const lu = d.data().lockedUntil;
+              return lu && new Date(lu).getTime() <= nowMs;
+            }).slice(0, 20);
+          } catch (fErr: any) {
+            if (fErr?.code !== 5 && fErr?.code !== 7 && !fErr?.message?.includes('NOT_FOUND') && !fErr?.message?.includes('PERMISSION_DENIED') && !fErr?.message?.includes('Missing or insufficient permissions') && !fErr?.message?.includes('ECONNREFUSED') && fErr?.code !== 14 && !fErr?.message?.includes('No connection established')) {
+              console.error('[OUTBOX WORKER] Error querying PROCESSING events:', fErr);
+            }
           }
         }
-      }
 
-      // 2. Independent Bounded Query for Due PENDING Events (Pending Queue)
-      let duePendingDocs: any[] = [];
-      try {
-        const pSnap = await db.collection('notification_outbox')
-          .where('status', '==', 'PENDING')
-          .where('nextRetryAt', '<=', nowIso)
-          .orderBy('nextRetryAt', 'asc')
-          .limit(20)
-          .get();
-        duePendingDocs = pSnap.docs;
-      } catch (err: any) {
+        // 2. Independent Bounded Query for Due PENDING Events (Pending Queue)
+        let duePendingDocs: any[] = [];
         try {
           const pSnap = await db.collection('notification_outbox')
             .where('status', '==', 'PENDING')
-            .limit(50)
+            .where('nextRetryAt', '<=', nowIso)
+            .orderBy('nextRetryAt', 'asc')
+            .limit(20)
             .get();
-          duePendingDocs = pSnap.docs.filter(d => {
-            const nr = d.data().nextRetryAt;
-            return !nr || new Date(nr).getTime() <= nowMs;
-          }).slice(0, 20);
-        } catch (fErr: any) {
-          if (fErr?.code !== 5 && fErr?.code !== 7 && !fErr?.message?.includes('NOT_FOUND') && !fErr?.message?.includes('PERMISSION_DENIED') && !fErr?.message?.includes('Missing or insufficient permissions') && !fErr?.message?.includes('ECONNREFUSED') && fErr?.code !== 14 && !fErr?.message?.includes('No connection established')) {
-            console.error('[OUTBOX WORKER] Error querying PENDING events:', fErr);
+          duePendingDocs = pSnap.docs;
+        } catch (_err: any) {
+          try {
+            const pSnap = await db.collection('notification_outbox')
+              .where('status', '==', 'PENDING')
+              .limit(50)
+              .get();
+            duePendingDocs = pSnap.docs.filter(d => {
+              const nr = d.data().nextRetryAt;
+              return !nr || new Date(nr).getTime() <= nowMs;
+            }).slice(0, 20);
+          } catch (fErr: any) {
+            if (fErr?.code !== 5 && fErr?.code !== 7 && !fErr?.message?.includes('NOT_FOUND') && !fErr?.message?.includes('PERMISSION_DENIED') && !fErr?.message?.includes('Missing or insufficient permissions') && !fErr?.message?.includes('ECONNREFUSED') && fErr?.code !== 14 && !fErr?.message?.includes('No connection established')) {
+              console.error('[OUTBOX WORKER] Error querying PENDING events:', fErr);
+            }
           }
         }
+
+        // 3. Fair Bounded Composition: Process both queues independently without starvation
+        dueDocs = [...expiredProcessingDocs, ...duePendingDocs];
       }
 
-      // 3. Fair Bounded Composition: Process both queues independently without starvation
-      const dueDocs = [...expiredProcessingDocs, ...duePendingDocs];
-      if (dueDocs.length === 0) return;
+      const isLocalTestEnv = process.env.NODE_ENV === 'test' || process.env.USE_FIREBASE_EMULATOR === 'true';
+      const outboxLeaseMs =
+        isLocalTestEnv && Number(process.env.OUTBOX_PROCESSING_LEASE_MS) > 0
+          ? Math.max(100, Number(process.env.OUTBOX_PROCESSING_LEASE_MS))
+          : 120000;
+
+      const smtpConfig = getSmtpTransportConfig();
+      const reusableSmtpTransporter = smtpConfig.transportOptions
+        ? nodemailer.createTransport(smtpConfig.transportOptions as any)
+        : undefined;
 
       for (const docSnap of dueDocs) {
         const eventId = docSnap.id;
-        const eventData = docSnap.data();
+        let eventData = docSnap.data();
 
         // Transactional Claim with Lease Ownership and Status Revalidation
         const claimed = await db.runTransaction(async (txn) => {
@@ -8138,242 +11755,70 @@ https://www.shikshantaracademy.edu.np/`;
             if (freshRetry > nowMs) return false;
           }
 
+          eventData = freshData;
           txn.update(docSnap.ref, {
             status: 'PROCESSING',
             lockedBy: workerId,
-            lockedUntil: new Date(Date.now() + 120000).toISOString(),
+            lockedUntil: new Date(Date.now() + outboxLeaseMs).toISOString(),
             updatedAt: new Date().toISOString()
           });
           return true;
         });
 
         if (!claimed) continue;
+        stats.processedEvents++;
+
+        let deliverySummary: Record<string, any> | null = null;
 
         try {
           const { eventType, payload } = eventData;
-          if (eventType === 'RESULT_PUBLISHED') {
-            const { examId, examType, className, section } = payload;
-            
-            // Fetch authoritative parent exam metadata for strict canonical validation
-            const examSnap = await db.collection('exams').doc(examId).get();
-            if (!examSnap.exists) {
-              throw new Error(`Fail-closed: Authoritative parent exam ${examId} not found.`);
-            }
-            const examData = examSnap.data() || {};
-            const canonicalExamYear = resolveCanonicalAcademicYearId(examData) || resolveCanonicalAcademicYearId(payload);
-            const canonicalExamClass = String(examData.class || examData.targetClass || className || '').replace(/^Class\s+/i, '').trim().toLowerCase();
-            const rawExamSection = String(examData.section || examData.targetSection || section || 'All').trim();
-            const isAllSectionExam = rawExamSection.toLowerCase() === 'all';
-            const canonicalExamSection = rawExamSection.toLowerCase();
-
-            if (!canonicalExamYear || !canonicalExamClass) {
-              throw new Error(`Fail-closed: Authoritative parent exam metadata incomplete (missing canonical academicYearId or class).`);
-            }
-
-            const eligibleStudents: any[] = [];
-            const usersSnap = await db.collection('users').where('role', '==', 'student').get();
-
-            for (const uDoc of usersSnap.docs) {
-              const uData = uDoc.data();
-              if (uData.deleted === true || ['DELETED', 'INACTIVE', 'SUSPENDED', 'DELETION_PENDING', 'AUTH_DELETED_PENDING_FINALIZATION'].includes(uData.status)) {
-                continue;
-              }
-
-              const studentUid = uDoc.id;
-
-              // Validate secure records against authoritative parent exam metadata with strict canonical equality
-              const studentRecordsRef = db.collection('results_secure').doc(studentUid).collection('records');
-              const recordsSnap = await studentRecordsRef.where('examId', '==', examId).get();
-
-              let isEnrollmentValid = false;
-              if (!recordsSnap.empty) {
-                for (const rDoc of recordsSnap.docs) {
-                  const rData = rDoc.data();
-                  if (rData.examId !== examId) continue;
-                  const rYear = resolveCanonicalAcademicYearId(rData);
-                  const rClass = String(rData.class || '').replace(/^Class\s+/i, '').trim().toLowerCase();
-                  const rSec = String(rData.section || '').trim().toLowerCase();
-
-                  if (rYear === canonicalExamYear && rClass === canonicalExamClass) {
-                    if (isAllSectionExam) {
-                      if (rSec) {
-                        isEnrollmentValid = true;
-                        break;
-                      }
-                    } else {
-                      // Specific-section exam: require exact section equality.
-                      // A secure record with section All must NOT automatically qualify for a specific-section exam!
-                      if (rSec !== 'all' && rSec === canonicalExamSection) {
-                        isEnrollmentValid = true;
-                        break;
-                      }
+          if (eventType === 'RESULT_PUBLISHED' || eventType === 'RESULT_PUBLICATION_BATCH') {
+            const targetExams =
+              eventType === 'RESULT_PUBLICATION_BATCH' && Array.isArray(payload?.items)
+                ? payload.items
+                : [
+                    {
+                      examId: payload?.examId,
+                      examType: payload?.examType,
+                      className: payload?.className,
+                      section: payload?.section,
+                      academicYear: payload?.academicYear || payload?.academicYearId,
+                      preparationCycle: payload?.preparationCycle
                     }
-                  }
-                }
-              }
+                  ];
 
-              // Check student_enrollments collection for authoritative academic year enrollment
-              if (!isEnrollmentValid) {
-                const enrSnap = await db.collection('student_enrollments')
-                  .where('studentUid', '==', studentUid)
-                  .get();
+            const publicationBatchId = String(payload?.publicationBatchId || eventId);
+            const digestSummary = await processParentDigestForExams({
+              db,
+              eventId,
+              eventType,
+              publicationBatchId,
+              targetExams,
+              reusableSmtpTransporter
+            });
 
-                for (const eDoc of enrSnap.docs) {
-                  const eData = eDoc.data();
-                  if (eData.status === 'inactive' || eData.status === 'transferred') continue;
-                  const eYear = resolveCanonicalAcademicYearId(eData);
-                  const eClass = String(eData.class || '').replace(/^Class\s+/i, '').trim().toLowerCase();
-                  const eSec = String(eData.section || '').trim().toLowerCase();
+            deliverySummary = {
+              ...digestSummary
+            };
 
-                  if (eYear === canonicalExamYear && eClass === canonicalExamClass) {
-                    if (isAllSectionExam) {
-                      if (eSec) {
-                        isEnrollmentValid = true;
-                        break;
-                      }
-                    } else {
-                      if (eSec !== 'all' && eSec === canonicalExamSection) {
-                        isEnrollmentValid = true;
-                        break;
-                      }
-                    }
-                  }
-                }
-              }
-
-              // Fallback to student profile on users collection with strict canonical validation
-              if (!isEnrollmentValid) {
-                const uClass = String(uData.class || uData.currentClass || '').replace(/^Class\s+/i, '').trim().toLowerCase();
-                const uYear = resolveCanonicalAcademicYearId(uData);
-                const uSec = String(uData.section || uData.currentSection || '').trim().toLowerCase();
-
-                if (uClass === canonicalExamClass && uYear === canonicalExamYear) {
-                  if (isAllSectionExam) {
-                    if (uSec) {
-                      isEnrollmentValid = true;
-                    }
-                  } else {
-                    if (uSec !== 'all' && uSec === canonicalExamSection) {
-                      isEnrollmentValid = true;
-                    }
-                  }
-                }
-              }
-
-              if (!isEnrollmentValid) {
-                continue; // Fail closed for uncertain historical enrollment
-              }
-
-              // Resolve guardian email first, falling back to student's registered email if valid
-              const resolvedEmail = resolveResultNotificationRecipientEmail(uData);
-              eligibleStudents.push({
-                uid: studentUid,
-                studentIdentifier: String(uData.permanentStudentId || uData.studentId || studentUid).trim(),
-                recipientEmail: resolvedEmail.email,
-                recipientSource: resolvedEmail.source,
-                guardianName: String(uData.guardianName || uData.fatherName || uData.motherName || 'Parent / Guardian').trim(),
-                name: uData.fullName || uData.name || 'Student'
-              });
+            if (payload?.publicationBatchId) {
+              await db
+                .collection('publication_batches')
+                .doc(String(payload.publicationBatchId))
+                .set(
+                  {
+                    digestSummary,
+                    updatedAt: new Date().toISOString()
+                  },
+                  { merge: true }
+                )
+                .catch(() => {});
             }
 
-            const smtpConfig = getSmtpTransportConfig();
-            const hasRealSmtp = Boolean(smtpConfig.configured && smtpConfig.transportOptions);
-            let transporter: any = null;
-            if (hasRealSmtp) {
-              transporter = nodemailer.createTransport(smtpConfig.transportOptions as any);
-            }
-
-            for (const student of eligibleStudents) {
-              const canonicalKey = JSON.stringify([eventType, eventId, student.uid]);
-              const notificationId = crypto.createHash('sha256').update(canonicalKey).digest('hex');
-
-              const title = `Result Published — ${examType || 'Examination'}`;
-              const message = `Dear ${student.name}, your result for ${examType || 'Examination'} (Class ${className}) has been officially published by Shikshantar Academy.`;
-
-              const notifRef = db.collection('notifications').doc(notificationId);
-              const notifSnap = await notifRef.get();
-              const existingNotif = notifSnap.exists ? notifSnap.data() || {} : {};
-
-              let emailStatus = existingNotif.emailStatus || 'NO_RECIPIENT_EMAIL';
-              let emailError: string | null = existingNotif.emailError || null;
-
-              if (!student.recipientEmail) {
-                emailStatus = 'NO_RECIPIENT_EMAIL';
-              } else {
-                const uidDispatchKey = `${examId}_${student.uid}_${student.recipientEmail}`.replace(/[^a-zA-Z0-9_-]/g, '_');
-                const idDispatchKey = `${examId}_${student.studentIdentifier || student.uid}_${student.recipientEmail}`.replace(/[^a-zA-Z0-9_-]/g, '_');
-                const uidDispatchSnap = await db.collection('publication_email_dispatches').doc(uidDispatchKey).get();
-                const idDispatchSnap = (idDispatchKey !== uidDispatchKey)
-                  ? await db.collection('publication_email_dispatches').doc(idDispatchKey).get()
-                  : null;
-
-                if (uidDispatchSnap.exists || idDispatchSnap?.exists || existingNotif.emailStatus === 'SENT') {
-                  emailStatus = 'SENT';
-                  emailError = null;
-                } else if (hasRealSmtp && transporter) {
-                  try {
-                    const portalLink = `${process.env.APP_URL || 'https://shikshantaracademy.edu.np'}/result`;
-                    const greeting = student.recipientSource === 'student' ? student.name : student.guardianName;
-                    await transporter.sendMail({
-                      from: `"Shikshantar Academy Results" <${smtpConfig.fromResults}>`,
-                      replyTo: smtpConfig.fromResults,
-                      to: student.recipientEmail,
-                      subject: `Academic Result Published: ${student.name} — Shikshantar Academy`,
-                      text: `Dear ${greeting},\n\nThe official ${examType || 'Examination'} results for ${student.name} (Class ${className}) have been officially published by Shikshantar Academy.\n\nView Result: ${portalLink}\n\nRegards,\nShikshantar Academy`,
-                      html: `<div style="font-family:sans-serif;padding:20px;"><h2>${title}</h2><p>Dear <strong>${greeting}</strong>,</p><p>${message}</p><p><a href="${portalLink}" style="display:inline-block;padding:10px 20px;background:#1e40af;color:#fff;text-decoration:none;border-radius:6px;font-weight:bold;">View Official Result</a></p><p>Regards,<br><strong>Shikshantar Academy</strong></p></div>`
-                    });
-                    emailStatus = 'SENT';
-                    emailError = null;
-                    const dispatchPayload = {
-                      examId,
-                      studentUid: student.uid,
-                      studentIdentifier: student.studentIdentifier,
-                      recipientEmail: student.recipientEmail,
-                      recipientSource: student.recipientSource,
-                      guardianEmail: student.recipientSource === 'guardian' ? student.recipientEmail : '',
-                      guardianName: student.guardianName,
-                      studentName: student.name,
-                      className,
-                      academicYear: canonicalExamYear,
-                      dispatchedByUid: 'outbox_worker',
-                      sentAt: new Date().toISOString()
-                    };
-                    await db.collection('publication_email_dispatches').doc(uidDispatchKey).set(dispatchPayload);
-                    if (idDispatchKey !== uidDispatchKey) {
-                      await db.collection('publication_email_dispatches').doc(idDispatchKey).set(dispatchPayload);
-                    }
-                  } catch (mailErr: any) {
-                    emailStatus = 'FAILED';
-                    emailError = mailErr.message || 'SMTP dispatch error';
-                  }
-                } else {
-                  emailStatus = 'UNCONFIGURED';
-                  emailError = 'SMTP service not configured on server';
-                }
-              }
-
-              await notifRef.set({
-                notificationId,
-                recipientUid: student.uid,
-                recipientRole: 'student',
-                type: eventType,
-                eventType,
-                eventId,
-                title,
-                message,
-                link: '/result',
-                class: className,
-                section: section || 'All',
-                academicYearId: canonicalExamYear,
-                academicYear: canonicalExamYear,
-                recipientEmailSource: student.recipientSource || null,
-                read: existingNotif.read === true ? true : false,
-                readAt: existingNotif.readAt || null,
-                emailStatus,
-                emailError,
-                createdAt: existingNotif.createdAt || new Date().toISOString(),
-                updatedAt: new Date().toISOString()
-              }, { merge: true });
+            if (digestSummary.retryableFailureReasons.length > 0) {
+              throw new Error(
+                `Retryable email delivery failure for ${digestSummary.retryableFailureReasons.length} guardian digest(s): ${digestSummary.retryableFailureReasons.slice(0, 3).join('; ')}`
+              );
             }
           }
 
@@ -8388,20 +11833,24 @@ https://www.shikshantaracademy.edu.np/`;
               status: 'COMPLETED',
               lockedBy: null,
               lockedUntil: null,
+              ...(deliverySummary ? { deliverySummary } : {}),
+              completedAt: new Date().toISOString(),
               updatedAt: new Date().toISOString(),
               lastError: null
             });
             return true;
           });
 
-          if (!completed) {
+          if (completed) {
+            stats.completedEvents++;
+          } else {
             console.warn(`[OUTBOX WORKER] Worker ${workerId} lost lease ownership for event ${eventId} before completion.`);
           }
         } catch (workerErr: any) {
-          console.error(`[OUTBOX WORKER] Error processing event ${eventId}:`, workerErr);
-          const currentAttempts = (eventData.attempts || 0) + 1;
-          const maxAttempts = eventData.maxAttempts || 5;
-          
+          console.error(`[OUTBOX WORKER] Error processing event ${eventId}:`, workerErr?.message || workerErr);
+          const currentAttempts = Number(eventData.attempts || 0) + 1;
+          const maxAttempts = Number(eventData.maxAttempts || 5);
+
           if (currentAttempts >= maxAttempts) {
             await db.runTransaction(async (txn) => {
               const freshSnap: any = await txn.get(docSnap.ref);
@@ -8412,12 +11861,18 @@ https://www.shikshantaracademy.edu.np/`;
                 attempts: currentAttempts,
                 lockedBy: null,
                 lockedUntil: null,
-                lastError: workerErr.message || 'Unknown error',
+                ...(deliverySummary ? { deliverySummary } : {}),
+                lastError: String(workerErr?.message || 'Unknown error').slice(0, 500),
                 updatedAt: new Date().toISOString()
               });
             });
+            stats.failedEvents++;
           } else {
-            const backoffMs = Math.pow(2, currentAttempts) * 10000;
+            const baseBackoffMs =
+              isLocalTestEnv && Number(process.env.OUTBOX_RETRY_BASE_MS) > 0
+                ? Number(process.env.OUTBOX_RETRY_BASE_MS)
+                : 10000;
+            const backoffMs = Math.min(300000, Math.pow(2, currentAttempts) * baseBackoffMs);
             const nextRetry = new Date(Date.now() + backoffMs).toISOString();
             await db.runTransaction(async (txn) => {
               const freshSnap: any = await txn.get(docSnap.ref);
@@ -8429,24 +11884,129 @@ https://www.shikshantaracademy.edu.np/`;
                 nextRetryAt: nextRetry,
                 lockedBy: null,
                 lockedUntil: null,
-                lastError: workerErr.message || 'Unknown error',
+                ...(deliverySummary ? { deliverySummary } : {}),
+                lastError: String(workerErr?.message || 'Unknown error').slice(0, 500),
                 updatedAt: new Date().toISOString()
               });
             });
+            stats.retriedEvents++;
+          }
+        }
+      }
+
+      // --- AUTOMATIC WAITING-DIGEST & EXPIRED-LEASE SWEEP (Only during scheduled/general drain) ---
+      // Automatically unblocks WAITING_FOR_SIBLINGS digests when a sibling is officially withdrawn/transferred/exempted,
+      // and recovers any guardian_email_digests abandoned mid-PROCESSING after worker crash.
+      if (!runOptions?.targetEventId) {
+        try {
+          const digestsSnap = await db.collection('guardian_email_digests').get();
+          const sweepCycles: Array<{ canonicalExamCycleKey: string; academicYear: string; guardianEmail?: string }> = [];
+          const seenSweepKeys = new Set<string>();
+          const sweepNowMs = Date.now();
+
+          for (const dDoc of digestsSnap.docs) {
+            const dd = dDoc.data() || {};
+            const st = String(dd.status || '').toUpperCase();
+            const cycleKey = String(dd.canonicalExamCycleKey || '').trim();
+            const yr = String(dd.academicYear || '').trim();
+            if (!cycleKey || !yr) continue;
+
+            const isWaiting = st === 'WAITING_FOR_SIBLINGS';
+            const leaseEndMs = dd.leaseExpiresAt ? Date.parse(String(dd.leaseExpiresAt)) : NaN;
+            const isExpiredProcessing =
+              st === 'PROCESSING' && Number.isFinite(leaseEndMs) && leaseEndMs <= sweepNowMs;
+            const nextRetryMs = dd.nextRetryAt ? Date.parse(String(dd.nextRetryAt)) : NaN;
+            const isDueRetryableFail =
+              st === 'FAILED' &&
+              dd.retryable === true &&
+              Number(dd.attempts || 0) < Number(dd.maxAttempts || 5) &&
+              (!dd.nextRetryAt || (Number.isFinite(nextRetryMs) && nextRetryMs <= sweepNowMs));
+
+            if (isWaiting || isExpiredProcessing || isDueRetryableFail) {
+              const gEmail = typeof dd.guardianEmail === 'string' ? dd.guardianEmail.trim().toLowerCase() : '';
+              const key = `${cycleKey}__${gEmail || '*'}`;
+              if (!seenSweepKeys.has(key)) {
+                seenSweepKeys.add(key);
+                sweepCycles.push({
+                  canonicalExamCycleKey: cycleKey,
+                  academicYear: yr,
+                  ...(gEmail ? { guardianEmail: gEmail } : {})
+                });
+              }
+            }
+          }
+
+          if (sweepCycles.length > 0) {
+            await processParentDigestForExams({
+              db,
+              eventId: `digest_sweep_${Date.now()}`,
+              eventType: 'RESULT_PUBLICATION_BATCH',
+              publicationBatchId: `sweep_${Date.now()}`,
+              targetExams: [],
+              reusableSmtpTransporter,
+              forceEvaluateWaitingCycles: sweepCycles
+            });
+          }
+        } catch (sweepErr: any) {
+          if (
+            !sweepErr?.message?.includes('ECONNREFUSED') &&
+            sweepErr?.code !== 14 &&
+            sweepErr?.code !== 7 &&
+            !sweepErr?.message?.includes('PERMISSION_DENIED')
+          ) {
+            console.warn('[OUTBOX WORKER] Waiting-digest sweep warning:', sweepErr?.message || sweepErr);
           }
         }
       }
     } catch (err: any) {
       if (err?.message?.includes('ECONNREFUSED') || err?.code === 14 || err?.code === 7 || err?.message?.includes('PERMISSION_DENIED') || err?.message?.includes('Missing or insufficient permissions') || err?.message?.includes('No connection established')) {
-        // Suppress noisy connection/permission errors when local Firestore emulator or IAM credentials are missing
-        return;
+        return stats;
       }
       console.error('[OUTBOX WORKER] Error in polling loop:', err);
     }
+    return stats;
   }
 
+  // Authenticated Outbox Drain Endpoint (Admin Bearer Token OR CRON_SECRET for serverless scheduled retries)
+  const handleOutboxDrainRequest = async (req: Request, res: Response) => {
+    try {
+      const configuredCronSecret = String(process.env.CRON_SECRET || '').trim();
+      const authHeader = String(req.headers.authorization || '').trim();
+      let authorizedViaCron = false;
+
+      if (configuredCronSecret && authHeader.startsWith('Bearer ')) {
+        const providedToken = authHeader.slice(7).trim();
+        const a = Buffer.from(providedToken, 'utf8');
+        const b = Buffer.from(configuredCronSecret, 'utf8');
+        if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+          authorizedViaCron = true;
+        }
+      }
+
+      if (!authorizedViaCron) {
+        const adminUser = await requireAdminAuth(req, res);
+        if (!adminUser) return;
+      }
+
+      const targetEventId = typeof req.body?.eventId === 'string' && req.body.eventId.trim()
+        ? req.body.eventId.trim()
+        : undefined;
+      const stats = await processNotificationOutbox(targetEventId ? { targetEventId } : undefined);
+      return res.json({ success: true, ...stats });
+    } catch (err: any) {
+      return res.status(500).json({ error: 'Failed to process notification outbox: ' + (err?.message || 'Unknown error') });
+    }
+  };
+  app.post('/api/internal/process-outbox', rateLimiter(30, 60000), handleOutboxDrainRequest);
+  app.get('/api/internal/process-outbox', rateLimiter(30, 60000), handleOutboxDrainRequest);
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.json({ ok: true, status: 'healthy' });
+  });
+
   if (!options?.skipOutboxWorker) {
-    setInterval(processNotificationOutbox, 30000);
+    setInterval(() => {
+      void processNotificationOutbox();
+    }, 30000);
   }
 
   if (!options?.skipVite && !process.env.VERCEL) {
@@ -8456,7 +12016,15 @@ https://www.shikshantaracademy.edu.np/`;
 
     if (isProduction && fs.existsSync(distIndexHtml)) {
       app.use(express.static(distPath));
-      app.get('*', (_req: Request, res: Response) => {
+      app.get('*', (req: Request, res: Response) => {
+        const cleanSlug = req.path.replace(/^\/+|\/+$/g, '').toLowerCase();
+        if (cleanSlug && /^[a-z0-9-]+$/.test(cleanSlug)) {
+          const seoHtmlPath = path.join(distPath, 'seo', `${cleanSlug}.html`);
+          if (fs.existsSync(seoHtmlPath)) {
+            res.sendFile(seoHtmlPath);
+            return;
+          }
+        }
         res.sendFile(distIndexHtml);
       });
     } else {
@@ -8469,6 +12037,9 @@ https://www.shikshantaracademy.edu.np/`;
           ws: false,
           watch: {
             ignored: [
+              '**/node_modules/**',
+              '**/.git/**',
+              '**/public/assets/**',
               '**/.browsers/**',
               '**/jdk-21/**',
               '**/_GOLDEN_*/**',
@@ -8493,7 +12064,7 @@ https://www.shikshantaracademy.edu.np/`;
 }
 
 async function startServer() {
-  const PORT = 3000;
+  const PORT = Number(process.env.PORT || 3000);
   const app = await createApp();
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Server running on http://localhost:${PORT}`);

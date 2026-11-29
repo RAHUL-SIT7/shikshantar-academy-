@@ -30,6 +30,7 @@ import {
 } from '../../lib/resultPreparationEngine';
 import { auth, db } from '../../firebase';
 import { collection, getDocs, query, where } from 'firebase/firestore';
+import { computeMinPassMarks, isValidSchoolClass } from '../../lib/nepalGradingEngine';
 
 export interface SharedExamSetupContext {
   selectedAcademicYear: string;
@@ -109,11 +110,7 @@ export function SharedExamSetup({
 
   // Enforce PG through Grade 10 strictly
   const validSchoolClasses = useMemo(
-    () =>
-      (allClasses || []).filter((c) => {
-        const norm = normalizeClass(c);
-        return !['11', '12'].includes(norm);
-      }),
+    () => (allClasses || []).filter((c) => isValidSchoolClass(c)),
     [allClasses]
   );
 
@@ -224,10 +221,10 @@ export function SharedExamSetup({
         enabled: true,
         hasTh: true,
         thFullMarks: 75,
-        thPassMarks: 27, // Nepal CDC 35% of 75 = 26.25 -> 27
+        thPassMarks: computeMinPassMarks(75), // Exact Nepal CDC 35% = 26.25
         hasPr: true,
         prFullMarks: 25,
-        prPassMarks: 9, // Nepal CDC 35% of 25 = 8.75 -> 9
+        prPassMarks: computeMinPassMarks(25), // Exact Nepal CDC 35% = 8.75
       }));
 
       try {
@@ -254,10 +251,10 @@ export function SharedExamSetup({
                 enabled: true,
                 hasTh,
                 thFullMarks: hasTh ? thFm : 0,
-                thPassMarks: hasTh ? Number(cs.thPassMarks ?? Math.ceil(thFm * 0.35)) : 0,
+                thPassMarks: hasTh ? Number(cs.thPassMarks ?? computeMinPassMarks(thFm)) : 0,
                 hasPr,
                 prFullMarks: hasPr ? prFm : 0,
-                prPassMarks: hasPr ? Number(cs.prPassMarks ?? Math.ceil(prFm * 0.35)) : 0,
+                prPassMarks: hasPr ? Number(cs.prPassMarks ?? computeMinPassMarks(prFm)) : 0,
               });
             }
           }
@@ -323,26 +320,26 @@ export function SharedExamSetup({
   const handleConfigChange = (index: number, field: keyof SubjectConfigItem, value: any) => {
     const updated = [...subjectConfigs];
     const next = { ...updated[index], [field]: value };
-    // Auto-calculate 35% Nepal CDC pass mark when full marks changes
+    // Auto-calculate exact 35% Nepal CDC pass mark when full marks changes
     if (field === 'thFullMarks' && Number(value) > 0) {
-      next.thPassMarks = Math.ceil(Number(value) * 0.35);
+      next.thPassMarks = computeMinPassMarks(Number(value));
     }
     if (field === 'prFullMarks' && Number(value) > 0) {
-      next.prPassMarks = Math.ceil(Number(value) * 0.35);
+      next.prPassMarks = computeMinPassMarks(Number(value));
     }
     if (field === 'hasPr' && !value) {
       next.prFullMarks = 0;
       next.prPassMarks = 0;
     } else if (field === 'hasPr' && value && (!next.prFullMarks || next.prFullMarks <= 0)) {
       next.prFullMarks = 25;
-      next.prPassMarks = 9;
+      next.prPassMarks = computeMinPassMarks(25);
     }
     if (field === 'hasTh' && !value) {
       next.thFullMarks = 0;
       next.thPassMarks = 0;
     } else if (field === 'hasTh' && value && (!next.thFullMarks || next.thFullMarks <= 0)) {
       next.thFullMarks = 75;
-      next.thPassMarks = 27;
+      next.thPassMarks = computeMinPassMarks(75);
     }
     updated[index] = next;
     setSubjectConfigs(updated);
@@ -359,7 +356,7 @@ export function SharedExamSetup({
         enabled: true,
         hasTh: true,
         thFullMarks: 75,
-        thPassMarks: 27,
+        thPassMarks: computeMinPassMarks(75),
         hasPr: false,
         prFullMarks: 0,
         prPassMarks: 0,

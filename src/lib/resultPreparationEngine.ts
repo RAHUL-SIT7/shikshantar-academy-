@@ -17,7 +17,7 @@ import {
   matchesTeachingContext,
   hasMatchingAssignment
 } from './teacherAssignmentEngine.js';
-import { getNepalGPA, getGrade } from './nepalGradingEngine.js';
+import { getNepalGPA, getGrade, computeMinPassMarks } from './nepalGradingEngine.js';
 
 export type WorkflowMode = 'STANDALONE' | 'CONNECTED';
 export type ExamPreparationStatus = 'DRAFT' | 'IN PROGRESS' | 'READY_FOR_REVIEW' | 'READY FOR REVIEW' | 'APPROVED' | 'PUBLISHED';
@@ -664,9 +664,9 @@ export function computeSubjectPreparationStatus(
     hasTh: true,
     hasPr: true,
     thFullMarks: 75,
-    thPassMarks: 27,
+    thPassMarks: computeMinPassMarks(75),
     prFullMarks: 25,
-    prPassMarks: 9
+    prPassMarks: computeMinPassMarks(25)
   };
 
   let enteredCount = 0;
@@ -780,9 +780,9 @@ export function validatePrePublication(params: {
         hasTh: true,
         hasPr: true,
         thFullMarks: 75,
-        thPassMarks: 30,
+        thPassMarks: computeMinPassMarks(75),
         prFullMarks: 25,
-        prPassMarks: 10
+        prPassMarks: computeMinPassMarks(25)
       };
 
       // Theory Check
@@ -1024,9 +1024,9 @@ export function computeSubjectWorkflowStatus(params: {
     hasTh: true,
     hasPr: true,
     thFullMarks: 75,
-    thPassMarks: 30,
+    thPassMarks: computeMinPassMarks(75),
     prFullMarks: 25,
-    prPassMarks: 10
+    prPassMarks: computeMinPassMarks(25)
   };
 
   let enteredCount = 0;
@@ -1082,8 +1082,12 @@ export function computeSubjectWorkflowStatus(params: {
     };
   }
 
-  // 4. Submitted check
-  if (subjDocStatus?.status === 'SUBMITTED' || subjDocStatus?.submitted === true) {
+  // 4. Submitted / Resubmitted check
+  if (
+    subjDocStatus?.status === 'SUBMITTED' ||
+    subjDocStatus?.status === 'RESUBMITTED' ||
+    subjDocStatus?.submitted === true
+  ) {
     return {
       status: 'SUBMITTED',
       enteredCount,
@@ -1133,6 +1137,7 @@ export interface AuthoritativeRosterStudent {
   studentUid: string;
   studentId: string;
   permanentStudentId?: string;
+  registrationNo?: string;
   studentEmis?: string;
   studentName: string;
   rollNo: string;
@@ -1257,6 +1262,7 @@ export function filterEligibleStudentsFromRaw(
         studentUid: sUid,
         studentId: sId,
         permanentStudentId: sId,
+        registrationNo: d.registrationNo || d.regdNo || uData.registrationNo || uData.regdNo || '',
         studentEmis: d.studentEmis || d.emisNumber || uData.studentEmis || uData.emisNumber || '',
         studentName: d.studentName || d.fullName || uData.fullName || uData.displayName || uData.name || 'Student',
         rollNo: roll,
@@ -1334,6 +1340,7 @@ export function filterEligibleStudentsFromRaw(
       studentUid: sUid,
       studentId: sId,
       permanentStudentId: sId,
+      registrationNo: u.registrationNo || u.regdNo || '',
       studentEmis: u.studentEmis || u.emisNumber || '',
       studentName: u.fullName || u.displayName || u.name || 'Student',
       rollNo: roll,

@@ -1,0 +1,76 @@
+{
+  "module": "Shikshantar Academy — Automatic Multi-Child Parent Result Digest System (v2)",
+  "generatedAt": "2026-11-28T11:45:30.000Z",
+  "verdict": "CONDITIONALLY ACCEPTED",
+  "acceptanceBreakdown": {
+    "codeLevelAcceptance": "PASS",
+    "loopbackProviderAcceptance": "PASS",
+    "realExternalInboxDelivery": "PENDING_PRODUCTION_APPROVAL",
+    "productionReadiness": "CONDITIONAL_PENDING_PROVIDER_CREDENTIALS_AND_DNS"
+  },
+  "changedOrCreatedFiles": [
+    "api/_lib/auth.ts",
+    "api/_lib/parentDigestEngine.ts",
+    "server.ts",
+    "src/components/admin/BulkPublicationCenterTab.tsx",
+    "src/pages/Admin.tsx",
+    "src/pages/Result.tsx",
+    "tests/phase3_1_parent_digest_v2.ts"
+  ],
+  "untouchedLockedFiles": [
+    "firestore.rules",
+    "package.json",
+    "src/lib/nepalGradingEngine.ts",
+    "src/lib/reportCardPdfGenerator.ts",
+    "src/lib/notoDevanagariFonts.ts",
+    "src/components/admin/UploadTab.tsx",
+    "tests/phase3_1_parent_email_remediation.ts",
+    "tests/phase3_1_stage8_notifications.ts",
+    "tests/phase3_1_stage12_result_lock_and_promotion_safety.ts"
+  ],
+  "verificationSummary": {
+    "parentDigestV2": {
+      "total": 35,
+      "pass": 34,
+      "warn": 1,
+      "fail": 0,
+      "evidenceFile": "tests/phase3_1_evidence_parent_digest_v2/digest_v2_verification_redacted.json"
+    },
+    "stage8Regression": {
+      "total": 26,
+      "pass": 26,
+      "fail": 0,
+      "evidenceDir": "tests/phase3_1_evidence_parent_digest_v2/regression_stage8"
+    },
+    "stage12Regression": {
+      "total": 45,
+      "pass": 45,
+      "fail": 0,
+      "decision": "ACCEPTED FOR RESULT MODULE LOCK",
+      "evidenceDir": "tests/phase3_1_evidence_parent_digest_v2/regression_stage12"
+    },
+    "legacyV1RemediationUnmodified": {
+      "total": 10,
+      "pass": 6,
+      "warn": 1,
+      "specTransitionDiffs": 3,
+      "diffReason": "REM-02, REM-05, and REM-07 asserted legacy v1 English-only subject/greeting/republished copy superseded by the approved v2 Nepali-first bilingual email specification; all underlying security, RBAC, retry, bounce, and duplicate-prevention behaviors passed.",
+      "evidenceFile": "tests/phase3_1_evidence_parent_digest_v2/regression_v1_remediation.json"
+    }
+  },
+  "artifacts": {
+    "sha256Manifest": "tests/phase3_1_evidence_parent_digest_v2/sha256_manifest.json",
+    "nepaliEmailHtml": "tests/phase3_1_evidence_parent_digest_v2/nepali_email_preview.html",
+    "nepaliEmailText": "tests/phase3_1_evidence_parent_digest_v2/nepali_email_preview.txt",
+    "englishPortalPreview": "tests/phase3_1_evidence_parent_digest_v2/english_portal_preview.json",
+    "screenshotsDir": "tests/phase3_1_evidence_parent_digest_v2/screenshots"
+  },
+  "safetyConfirmations": {
+    "productionFirebaseUntouched": true,
+    "realExternalEmailsSent": false,
+    "firestoreRulesModified": false,
+    "packageJsonModified": false,
+    "gitCommandsExecuted": false,
+    "deploymentExecuted": false
+  }
+}

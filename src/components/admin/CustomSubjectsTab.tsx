@@ -28,6 +28,7 @@ import {
   deleteCustomSubject
 } from '../../lib/customSubjectEngine';
 import { STANDARD_SUBJECTS, normalizeClass } from '../../lib/teacherAssignmentEngine';
+import { computeMinPassMarks } from '../../lib/nepalGradingEngine';
 import { formatBSDate } from '../../lib/nepaliDate';
 
 interface CustomSubjectsTabProps {
@@ -65,9 +66,9 @@ export function CustomSubjectsTab({ allClasses, setStatus, userRole }: CustomSub
   const [formClass, setFormClass] = useState('All');
   const [formDescription, setFormDescription] = useState('');
   const [formThFull, setFormThFull] = useState(75);
-  const [formThPass, setFormThPass] = useState(30);
+  const [formThPass, setFormThPass] = useState(computeMinPassMarks(75));
   const [formPrFull, setFormPrFull] = useState(25);
-  const [formPrPass, setFormPrPass] = useState(10);
+  const [formPrPass, setFormPrPass] = useState(computeMinPassMarks(25));
   const [isSaving, setIsSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
@@ -159,9 +160,9 @@ export function CustomSubjectsTab({ allClasses, setStatus, userRole }: CustomSub
     setFormClass(filterClass !== 'All' ? filterClass : 'All');
     setFormDescription('');
     setFormThFull(75);
-    setFormThPass(30);
+    setFormThPass(computeMinPassMarks(75));
     setFormPrFull(25);
-    setFormPrPass(10);
+    setFormPrPass(computeMinPassMarks(25));
     setFormError(null);
     setShowCreateModal(true);
   };
@@ -173,10 +174,12 @@ export function CustomSubjectsTab({ allClasses, setStatus, userRole }: CustomSub
     setFormCode(subject.code || '');
     setFormClass(subject.targetClass || 'All');
     setFormDescription(subject.description || '');
-    setFormThFull(subject.thFullMarks ?? 75);
-    setFormThPass(subject.thPassMarks ?? 30);
-    setFormPrFull(subject.prFullMarks ?? 25);
-    setFormPrPass(subject.prPassMarks ?? 10);
+    const thFm = subject.thFullMarks ?? 75;
+    const prFm = subject.prFullMarks ?? 25;
+    setFormThFull(thFm);
+    setFormThPass(subject.thPassMarks ?? computeMinPassMarks(thFm));
+    setFormPrFull(prFm);
+    setFormPrPass(subject.prPassMarks ?? computeMinPassMarks(prFm));
     setFormError(null);
   };
 
@@ -190,17 +193,21 @@ export function CustomSubjectsTab({ allClasses, setStatus, userRole }: CustomSub
     setIsSaving(true);
     setFormError(null);
     try {
+      const thFullVal = Number.isFinite(Number(formThFull)) ? Math.max(0, Number(formThFull)) : 75;
+      const prFullVal = Number.isFinite(Number(formPrFull)) ? Math.max(0, Number(formPrFull)) : 25;
+      const thPassVal = thFullVal > 0 && Number.isFinite(Number(formThPass)) ? Number(formThPass) : computeMinPassMarks(thFullVal);
+      const prPassVal = prFullVal > 0 && Number.isFinite(Number(formPrPass)) ? Number(formPrPass) : computeMinPassMarks(prFullVal);
       await createCustomSubject({
         name: formName.trim(),
         code: formCode.trim() || undefined,
         targetClass: formClass,
         description: formDescription.trim(),
-        thFullMarks: Number(formThFull) || 75,
-        thPassMarks: Number(formThPass) || 30,
-        prFullMarks: Number(formPrFull) || 25,
-        prPassMarks: Number(formPrPass) || 10,
-        hasTh: Number(formThFull) > 0,
-        hasPr: Number(formPrFull) > 0
+        thFullMarks: thFullVal,
+        thPassMarks: thFullVal > 0 ? thPassVal : 0,
+        prFullMarks: prFullVal,
+        prPassMarks: prFullVal > 0 ? prPassVal : 0,
+        hasTh: thFullVal > 0,
+        hasPr: prFullVal > 0
       });
       setStatus?.({ type: 'success', message: `Custom subject "${formName}" created successfully.` });
       setShowCreateModal(false);
@@ -223,17 +230,21 @@ export function CustomSubjectsTab({ allClasses, setStatus, userRole }: CustomSub
     setIsSaving(true);
     setFormError(null);
     try {
+      const thFullVal = Number.isFinite(Number(formThFull)) ? Math.max(0, Number(formThFull)) : 75;
+      const prFullVal = Number.isFinite(Number(formPrFull)) ? Math.max(0, Number(formPrFull)) : 25;
+      const thPassVal = thFullVal > 0 && Number.isFinite(Number(formThPass)) ? Number(formThPass) : computeMinPassMarks(thFullVal);
+      const prPassVal = prFullVal > 0 && Number.isFinite(Number(formPrPass)) ? Number(formPrPass) : computeMinPassMarks(prFullVal);
       await updateCustomSubject(editingSubject.id, {
         name: formName.trim(),
         code: formCode.trim() || undefined,
         targetClass: formClass,
         description: formDescription.trim(),
-        thFullMarks: Number(formThFull) || 75,
-        thPassMarks: Number(formThPass) || 30,
-        prFullMarks: Number(formPrFull) || 25,
-        prPassMarks: Number(formPrPass) || 10,
-        hasTh: Number(formThFull) > 0,
-        hasPr: Number(formPrFull) > 0
+        thFullMarks: thFullVal,
+        thPassMarks: thFullVal > 0 ? thPassVal : 0,
+        prFullMarks: prFullVal,
+        prPassMarks: prFullVal > 0 ? prPassVal : 0,
+        hasTh: thFullVal > 0,
+        hasPr: prFullVal > 0
       });
       setStatus?.({ type: 'success', message: `Subject "${formName}" updated successfully.` });
       setEditingSubject(null);

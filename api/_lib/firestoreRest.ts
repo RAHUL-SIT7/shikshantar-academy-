@@ -4,6 +4,12 @@ import path from 'path';
 import type { Firestore } from 'firebase-admin/firestore';
 
 function loadRestFirebaseConfig(): { projectId: string; firestoreDatabaseId: string } {
+  if (process.env.USE_FIREBASE_EMULATOR === 'true' && process.env.GCLOUD_PROJECT) {
+    return {
+      projectId: String(process.env.GCLOUD_PROJECT).trim(),
+      firestoreDatabaseId: '(default)'
+    };
+  }
   try {
     const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
     if (fs.existsSync(configPath)) {
@@ -384,6 +390,8 @@ export async function hybridQueryEq(
 // GCP Service Account Keys required!
 // ============================================================
 
+let ephemeralDeviceSecuritySecret = '';
+
 function getDeviceSecuritySigningSecret(): string {
   const secret = String(
     process.env.DEVICE_SECURITY_SECRET ||
@@ -396,11 +404,10 @@ function getDeviceSecuritySigningSecret(): string {
   if (secret) {
     return crypto.createHash('sha256').update(`shikshantar-device-sec-v2:${secret}`).digest('hex');
   }
-  const cfg = loadRestFirebaseConfig();
-  return crypto
-    .createHash('sha256')
-    .update(`shikshantar-dev-fallback:${cfg.projectId}:${cfg.firestoreDatabaseId}`)
-    .digest('hex');
+  if (!ephemeralDeviceSecuritySecret) {
+    ephemeralDeviceSecuritySecret = crypto.randomBytes(32).toString('hex');
+  }
+  return ephemeralDeviceSecuritySecret;
 }
 
 function hmacSign(domain: string, payloadB64: string): string {

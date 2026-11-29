@@ -1,0 +1,79 @@
+{
+  "stage": "stage7a_admin",
+  "timestamp": "2026-11-26T21:19:29.450Z",
+  "total": 10,
+  "passed": 10,
+  "failed": 0,
+  "forbiddenNetworkHits": [],
+  "consoleErrors": [
+    "[console.error] The script has an unsupported MIME type ('text/html').",
+    "[console.error] The script has an unsupported MIME type ('text/html').",
+    "[console.error] The script has an unsupported MIME type ('text/html').",
+    "[console.error] The script has an unsupported MIME type ('text/html').",
+    "[console.error] Failed to load resource: the server responded with a status of 500 (Internal Server Error)",
+    "[console.error] The script has an unsupported MIME type ('text/html').",
+    "[console.error] The script has an unsupported MIME type ('text/html')."
+  ],
+  "checks": [
+    {
+      "id": "7A-BTN-PRIMARY-STATES",
+      "description": "Primary ActionButton transitions Navy default (#0F2744) -> Warm Gold hover (#EAB308 + dark ink #0F172A) -> Darker Gold pressed (#CA8A04 + scale 0.98)",
+      "passed": true,
+      "detail": "default=rgb(15, 39, 68)/rgb(255, 255, 255) dur=0.17s, hover=rgb(234, 179, 8)/rgb(15, 23, 42), active=rgb(202, 138, 4)/matrix(0.98, 0, 0, 0.98, 0, 0)"
+    },
+    {
+      "id": "7A-ADMIN-LOGIN",
+      "description": "Admin authenticates via real Login UI against Auth Emulator",
+      "passed": true,
+      "detail": "path=/"
+    },
+    {
+      "id": "7A-ADMIN-DASHBOARD",
+      "description": "Admin Results Dashboard hub renders cleanly with Admin controls",
+      "passed": true,
+      "detail": "Admin Hub loaded"
+    },
+    {
+      "id": "7A-RESULT-PREP-LOAD",
+      "description": "Connected Result Preparation workspace loads with emulator exam data",
+      "passed": true,
+      "detail": "prepLoaded=true"
+    },
+    {
+      "id": "7A-BTN-LOADING-AND-DISABLED",
+      "description": "Save Draft button enters loading/disabled state during in-flight save (Saving... spinner, muted opacity + not-allowed cursor, prevents duplicate clicks)",
+      "passed": true,
+      "detail": "loadingBtn={\"found\":true,\"disabled\":true,\"ariaBusy\":\"true\",\"text\":\"Saving...\",\"cursor\":\"not-allowed\",\"opacity\":0.55}"
+    },
+    {
+      "id": "7A-MANUAL-ENTRY-SAVE-RETRY-RELOAD",
+      "description": "Manual Entry handles 0/AB, preserves input on failed save + Retry, and rehydrates saved marks (73 & AB) across page reload",
+      "passed": true,
+      "detail": "zeroOk=true, abOk=true, preservedOnErr=true, retryVisible=true, rehydratedTh=\"73\", rehydratedAb=\"AB\""
+    },
+    {
+      "id": "7A-C5-CALCULATOR-NO-OVERLAP-CHAT",
+      "description": "Calculator (closed button & expanded panel) does not overlap Chat with Us widget",
+      "passed": true,
+      "detail": "closed=calc=[262,842,390,884] chat=[1271,848,1420,884] | expanded=panel=[262,286,582,830] chat=[1271,848,1420,884]"
+    },
+    {
+      "id": "7A-C5-MODAL-LAYERING-OVER-CALCULATOR",
+      "description": "Portaled modal renders above OPEN Calculator panel (higher z-index) and receives pointer hit-testing cleanly",
+      "passed": true,
+      "detail": "portaled=true, modalZ=70, calcZ=40, hitOk=true"
+    },
+    {
+      "id": "7A-BTN-ADMIN-SECONDARY-AND-DANGER",
+      "description": "Admin primary hovers to Warm Gold, secondary gets gold hover border, and destructive danger retains red semantics",
+      "passed": true,
+      "detail": "primary=\"Template Designer\"(rgb(234, 179, 8)/rgb(15, 23, 42)), secondary=\"Live Preview Mode\"(border=rgb(234, 179, 8)), danger=rgb(220, 38, 38)->rgb(185, 28, 28)"
+    },
+    {
+      "id": "7A-ISOLATION-AND-ZERO-FATAL-ERRORS",
+      "description": "Zero production network hits and zero fatal C1/C2/C3 runtime errors during Stage 7A",
+      "passed": true,
+      "detail": "forbiddenHits=0, fatalErrors=0"
+    }
+  ]
+}

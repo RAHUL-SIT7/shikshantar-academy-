@@ -25,6 +25,7 @@ import {
 } from 'firebase/firestore';
 import { recordAuditLog } from './auditLogger';
 import { STANDARD_SUBJECTS, normalizeClass } from './teacherAssignmentEngine';
+import { computeMinPassMarks } from './nepalGradingEngine';
 
 export interface CustomSubject {
   id: string; // Stable internal identifier, e.g. CSUB-1780330000-A1B2
@@ -288,9 +289,9 @@ export async function createCustomSubject(input: {
     status: 'ACTIVE',
     description: input.description?.trim() || '',
     thFullMarks: input.thFullMarks ?? 75,
-    thPassMarks: input.thPassMarks ?? 30,
+    thPassMarks: input.thPassMarks ?? computeMinPassMarks(input.thFullMarks ?? 75),
     prFullMarks: input.prFullMarks ?? 25,
-    prPassMarks: input.prPassMarks ?? 10,
+    prPassMarks: input.prPassMarks ?? computeMinPassMarks(input.prFullMarks ?? 25),
     hasTh: input.hasTh ?? true,
     hasPr: input.hasPr ?? true,
     createdAt: now,
@@ -399,9 +400,9 @@ export async function updateCustomSubject(
     targetClass: updates.targetClass || existing.targetClass,
     description: updates.description !== undefined ? updates.description.trim() : existing.description,
     thFullMarks: updates.thFullMarks ?? existing.thFullMarks ?? 75,
-    thPassMarks: updates.thPassMarks ?? existing.thPassMarks ?? 30,
+    thPassMarks: updates.thPassMarks ?? existing.thPassMarks ?? computeMinPassMarks(updates.thFullMarks ?? existing.thFullMarks ?? 75),
     prFullMarks: updates.prFullMarks ?? existing.prFullMarks ?? 25,
-    prPassMarks: updates.prPassMarks ?? existing.prPassMarks ?? 10,
+    prPassMarks: updates.prPassMarks ?? existing.prPassMarks ?? computeMinPassMarks(updates.prFullMarks ?? existing.prFullMarks ?? 25),
     hasTh: updates.hasTh ?? existing.hasTh ?? true,
     hasPr: updates.hasPr ?? existing.hasPr ?? true,
     updatedAt: now,

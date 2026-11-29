@@ -20,12 +20,12 @@ import {
   BookOpen
 } from 'lucide-react';
 import { db } from '../../firebase';
-import { collection, query, where, getDocs, onSnapshot } from 'firebase/firestore';
-import jsPDF from 'jspdf';
-import { toCanvas } from 'html-to-image';
+import { collection, query, where, getDocs, onSnapshot, doc, getDoc } from 'firebase/firestore';
 import { saveAs } from 'file-saver';
 import { StudentResult } from '../../data/resultsState';
 import { ReportCardTemplate } from './ReportCardTemplate';
+import { evaluateStudentResultCanonical } from '../../lib/canonicalResultEvaluator';
+import { buildReportCardPdfAsync } from '../../lib/reportCardPdfGenerator';
 
 interface IndividualStudentResultTabProps {
   data: StudentResult[];
@@ -77,9 +77,10 @@ export function IndividualStudentResultTab({
 
   // PDF Preview & Generation State
   const [generatingPdf, setGeneratingPdf] = useState(false);
-  const [printPreviewRecord, setPrintPreviewRecord] = useState<StudentResult | null>(null);
+  const [pdfDownloadId, setPdfDownloadId] = useState<string | null>(null);
+  const [pdfError, setPdfError] = useState<string | null>(null);
+  const [activeTemplate, setActiveTemplate] = useState<any>(null);
   const [printModalRecord, setPrintModalRecord] = useState<StudentResult | null>(null);
-  const hiddenPdfRef = useRef<HTMLDivElement>(null);
 
   // Role permissions
   const roleLower = String(userRole || '').toLowerCase();
@@ -310,50 +311,41 @@ export function IndividualStudentResultTab({
     });
   }, [selectedStudent, data, filterExam]);
 
-  // 5. Generate and Download PDF Marksheet for a single terminal result
-  const generatePDFBlob = async (element: HTMLElement): Promise<Blob> => {
-    const canvas = await toCanvas(element, { pixelRatio: 2 });
-    const imgData = canvas.toDataURL('image/png');
-    const pdf = new jsPDF('p', 'mm', 'a4');
-    const pdfWidth = pdf.internal.pageSize.getWidth();
-    const pdfHeight = (canvas.height * pdfWidth) / canvas.width;
-    pdf.addImage(imgData, 'PNG', 0, 0, pdfWidth, pdfHeight);
-    return pdf.output('blob');
-  };
+  // Load active template fallback for historical records lacking an embedded templateSnapshot
+  useEffect(() => {
+    let cancelled = false;
+    getDoc(doc(db, 'settings', 'result_template'))
+      .then((snap) => {
+        if (!cancelled && snap.exists()) setActiveTemplate(snap.data());
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
+  // 5. Generate and Download Vector PDF Marksheet (honors templateSnapshot, bold remarks, Strict NG)
   const handleDownloadSinglePdf = async (record: StudentResult) => {
-    setPrintPreviewRecord(record);
+    if (generatingPdf) return;
+    setPdfError(null);
+    setPdfDownloadId(record.examId || record.examType || 'pdf');
     setGeneratingPdf(true);
-
-    setTimeout(async () => {
-      if (hiddenPdfRef.current) {
-        try {
-          const blob = await generatePDFBlob(hiddenPdfRef.current);
-          const safeName = (record.studentName || 'Student').replace(/\s+/g, '_');
-          const safeExam = (record.examType || 'Exam').replace(/\s+/g, '_');
-          saveAs(blob, `${safeName}_Class${record.class}_${safeExam}_ReportCard.pdf`);
-        } catch (e) {
-          console.error('Failed to generate marksheet PDF:', e);
-        }
-      }
+    try {
+      const pdf = await buildReportCardPdfAsync(record, activeTemplate);
+      const blob = pdf.output('blob');
+      const safeName = (record.studentName || 'Student').replace(/\s+/g, '_');
+      const safeExam = (record.examType || 'Exam').replace(/\s+/g, '_');
+      saveAs(blob, `${safeName}_Class${record.class}_${safeExam}_ReportCard.pdf`);
+    } catch (e: any) {
+      console.error('Failed to generate marksheet PDF:', e);
+      setPdfError(`Failed to generate report card PDF: ${e?.message || 'Unknown error'}`);
+    } finally {
       setGeneratingPdf(false);
-      setPrintPreviewRecord(null);
-    }, 800);
+      setPdfDownloadId(null);
+    }
   };
 
-  // Helper for grade point and letter grade
-  const getSubjectGradeInfo = (obtained: number | 'AB', fullMarks: number) => {
-    if (obtained === 'AB') return { gp: 0.0, grade: 'NG' };
-    const pct = fullMarks > 0 ? (Number(obtained) / fullMarks) * 100 : 0;
-    if (pct >= 90) return { gp: 4.0, grade: 'A+' };
-    if (pct >= 80) return { gp: 3.6, grade: 'A' };
-    if (pct >= 70) return { gp: 3.2, grade: 'B+' };
-    if (pct >= 60) return { gp: 2.8, grade: 'B' };
-    if (pct >= 50) return { gp: 2.4, grade: 'C+' };
-    if (pct >= 40) return { gp: 2.0, grade: 'C' };
-    if (pct >= 35) return { gp: 1.6, grade: 'D' };
-    return { gp: 0.0, grade: 'NG' };
-  };
+  // Authoritative Nepal CDC evaluation is handled by evaluateStudentResultCanonical
 
   return (
     <div className="space-y-6">
@@ -565,8 +557,7 @@ export function IndividualStudentResultTab({
               {studentPublishedResults.length > 0 ? (
                 <div className="space-y-6">
                   {studentPublishedResults.map((examResult, index) => {
-                    const subjects = examResult.subjects || {};
-                    const subjectNames = Object.keys(subjects);
+                    const evaluation = evaluateStudentResultCanonical(examResult);
 
                     return (
                       <div 
@@ -594,28 +585,43 @@ export function IndividualStudentResultTab({
                             <button
                               type="button"
                               onClick={() => setPrintModalRecord(examResult)}
-                              className="px-3 py-1.5 bg-white dark:bg-slate-800 hover:bg-slate-100 text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-600 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-all shadow-xs cursor-pointer"
+                              className="erp-btn erp-btn-secondary px-3 py-1.5 rounded-lg text-xs font-bold gap-1.5 shadow-xs cursor-pointer"
                               title="Preview official printable report card"
                             >
-                              <Eye className="w-3.5 h-3.5 text-blue-600" /> View Marksheet
+                              <Eye className="w-3.5 h-3.5" /> View Marksheet
                             </button>
 
                             <button
                               type="button"
                               onClick={() => handleDownloadSinglePdf(examResult)}
                               disabled={generatingPdf}
-                              className="px-3.5 py-1.5 bg-primary hover:opacity-90 text-white rounded-lg text-xs font-bold flex items-center gap-1.5 transition-all shadow-xs cursor-pointer disabled:opacity-50"
+                              aria-busy={generatingPdf && pdfDownloadId === (examResult.examId || examResult.examType || 'pdf')}
+                              className="erp-btn erp-btn-primary px-3.5 py-1.5 rounded-lg text-xs font-bold gap-1.5 shadow-xs cursor-pointer"
                               title="Download official PDF report card"
                             >
-                              {generatingPdf && printPreviewRecord?.examId === examResult.examId ? (
+                              {generatingPdf && pdfDownloadId === (examResult.examId || examResult.examType || 'pdf') ? (
                                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
                               ) : (
                                 <Download className="w-3.5 h-3.5" />
                               )}
-                              Download PDF
+                              {generatingPdf && pdfDownloadId === (examResult.examId || examResult.examType || 'pdf') ? 'Generating...' : 'Download PDF'}
                             </button>
                           </div>
                         </div>
+                        {pdfError && (
+                          <div className="p-2.5 px-3 bg-rose-50 border border-rose-200 rounded-xl text-xs font-bold text-rose-700 flex items-center justify-between gap-2">
+                            <span>{pdfError}</span>
+                            <button type="button" onClick={() => setPdfError(null)} className="text-rose-500 hover:text-rose-700">
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        )}
+
+                        {evaluation.isNg && evaluation.failedSubjects.length > 0 && (
+                          <div className="p-2.5 px-3 bg-red-50 dark:bg-red-950/30 rounded-xl border border-red-200 dark:border-red-900 text-xs font-bold text-red-700 dark:text-red-300">
+                            NG (Non-Graded) — Failed Subjects: {evaluation.failedSubjects.join(', ')}
+                          </div>
+                        )}
 
                         {/* Subject Marks Breakdown Table */}
                         <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900">
@@ -631,97 +637,95 @@ export function IndividualStudentResultTab({
                               </tr>
                             </thead>
                             <tbody className="divide-y divide-slate-100 dark:divide-slate-800 font-medium">
-                              {subjectNames.map((subName) => {
-                                const subInfo = subjects[subName];
-                                const hasPractical = subInfo.prFull !== undefined && subInfo.prFull > 0;
-                                const gradeInfo = getSubjectGradeInfo(subInfo.obtained, subInfo.fullMarks || 100);
-
-                                return (
-                                  <tr key={subName} className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40">
-                                    <td className="p-3 font-bold text-slate-800 dark:text-slate-100">
-                                      {subName}
-                                    </td>
-                                    <td className="p-3 text-center">
-                                      {subInfo.thMarks !== undefined ? (
-                                        <span className="font-mono">
-                                          {subInfo.thMarks} <span className="text-slate-400">/ {subInfo.thFull || 75}</span>
-                                        </span>
-                                      ) : (
-                                        <span className="text-slate-400">-</span>
-                                      )}
-                                    </td>
-                                    <td className="p-3 text-center">
-                                      {hasPractical ? (
-                                        <span className="font-mono text-emerald-700 dark:text-emerald-400 font-bold">
-                                          {subInfo.prMarks} <span className="text-slate-400">/ {subInfo.prFull}</span>
-                                        </span>
-                                      ) : (
-                                        <span className="text-slate-400 text-[10px]">N/A</span>
-                                      )}
-                                    </td>
-                                    <td className="p-3 text-center font-mono font-bold text-slate-900 dark:text-white">
-                                      {subInfo.obtained} <span className="text-slate-400 font-normal">/ {subInfo.fullMarks}</span>
-                                    </td>
-                                    <td className="p-3 text-center font-mono font-bold text-blue-600 dark:text-blue-400">
-                                      {gradeInfo.gp.toFixed(2)}
-                                    </td>
-                                    <td className="p-3 text-center font-black">
-                                      <span className={`px-2 py-0.5 rounded text-[10px] ${
-                                        gradeInfo.grade === 'NG' 
-                                          ? 'bg-red-100 text-red-700 dark:bg-red-950 dark:text-red-300'
-                                          : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'
-                                      }`}>
-                                        {gradeInfo.grade}
+                              {evaluation.subjects.map((subEval) => (
+                                <tr key={subEval.subjectName} className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40">
+                                  <td className="p-3 font-bold text-slate-800 dark:text-slate-100">
+                                    {subEval.subjectName}
+                                  </td>
+                                  <td className="p-3 text-center">
+                                    {subEval.hasTh ? (
+                                      <span className="font-mono">
+                                        {subEval.thMarks !== null && subEval.thMarks !== undefined ? subEval.thMarks : '-'} <span className="text-slate-400">/ {subEval.thFullMarks}</span>
                                       </span>
-                                    </td>
-                                  </tr>
-                                );
-                              })}
+                                    ) : (
+                                      <span className="text-slate-400 text-[10px]">N/A</span>
+                                    )}
+                                  </td>
+                                  <td className="p-3 text-center">
+                                    {subEval.hasPr ? (
+                                      <span className="font-mono text-emerald-700 dark:text-emerald-400 font-bold">
+                                        {subEval.prMarks !== null && subEval.prMarks !== undefined ? subEval.prMarks : '-'} <span className="text-slate-400">/ {subEval.prFullMarks}</span>
+                                      </span>
+                                    ) : (
+                                      <span className="text-slate-400 text-[10px]">N/A</span>
+                                    )}
+                                  </td>
+                                  <td className="p-3 text-center font-mono font-bold text-slate-900 dark:text-white">
+                                    {subEval.displayObtained} <span className="text-slate-400 font-normal">/ {subEval.totalFullMarks}</span>
+                                  </td>
+                                  <td className="p-3 text-center font-mono font-bold text-blue-600 dark:text-blue-400">
+                                    {subEval.gradePointDisplay}
+                                  </td>
+                                  <td className="p-3 text-center font-black">
+                                    <span className={`px-2 py-0.5 rounded text-[10px] ${
+                                      subEval.finalGrade === 'NG'
+                                        ? 'bg-red-100 text-red-700 dark:bg-red-950 dark:text-red-300'
+                                        : subEval.finalGrade === '-'
+                                          ? 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+                                          : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'
+                                    }`}>
+                                      {subEval.finalGrade}
+                                    </span>
+                                  </td>
+                                </tr>
+                              ))}
                             </tbody>
                           </table>
                         </div>
 
                         {/* Summary Metric Cards */}
-                        <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 pt-1">
+                        <div className={`grid grid-cols-2 ${evaluation.authorizedHistoricalRank ? 'sm:grid-cols-5' : 'sm:grid-cols-4'} gap-3 pt-1`}>
                           <div className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-center">
                             <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">Total Marks</span>
                             <span className="text-sm font-black font-mono text-slate-800 dark:text-slate-100">
-                              {examResult.total} <span className="text-slate-400 text-xs">/ {examResult.fullTotal}</span>
+                              {evaluation.totalObtained} <span className="text-slate-400 text-xs">/ {evaluation.totalFullMarks}</span>
                             </span>
                           </div>
 
                           <div className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-center">
                             <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">Percentage</span>
                             <span className="text-sm font-black font-mono text-slate-800 dark:text-slate-100">
-                              {examResult.percentage ? Number(examResult.percentage).toFixed(2) : 0}%
+                              {evaluation.isNg ? '-' : evaluation.percentageDisplay}
                             </span>
                           </div>
 
                           <div className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-center">
                             <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">Terminal GPA</span>
                             <span className="text-base font-black font-mono text-blue-600 dark:text-blue-400">
-                              {examResult.gpa ? Number(examResult.gpa).toFixed(2) : '0.00'}
+                              {evaluation.gpaDisplay}
                             </span>
                           </div>
+
+                          {evaluation.authorizedHistoricalRank && (
+                            <div className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-center">
+                              <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">Historical Rank</span>
+                              <span className="text-base font-black font-mono text-amber-600 dark:text-amber-400">
+                                #{evaluation.authorizedHistoricalRank}
+                              </span>
+                            </div>
+                          )}
 
                           <div className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-center">
-                            <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">Class Rank</span>
-                            <span className="text-base font-black font-mono text-amber-600 dark:text-amber-400">
-                              {examResult.rank ? `#${examResult.rank}` : '-'}
-                            </span>
-                          </div>
-
-                          <div className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-center col-span-2 sm:col-span-1">
                             <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">Final Grade</span>
-                            <span className="text-base font-black text-emerald-600 dark:text-emerald-400">
-                              {examResult.grade || 'PASS'}
+                            <span className={`text-base font-black ${evaluation.isNg ? 'text-red-600 dark:text-red-400' : evaluation.isPassed ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-500'}`}>
+                              {evaluation.overallGrade}
                             </span>
                           </div>
                         </div>
 
-                        {examResult.classTeacherRemark && (
+                        {evaluation.personalizedRemark && (
                           <div className="p-2.5 px-3 bg-amber-50/60 dark:bg-amber-950/30 rounded-xl border border-amber-200/80 dark:border-amber-900 text-xs text-amber-900 dark:text-amber-200">
-                            <strong>Teacher Remark:</strong> {examResult.classTeacherRemark}
+                            <span className="font-semibold">Teacher Remark:</span> <strong className="font-extrabold">{evaluation.personalizedRemark}</strong>
                           </div>
                         )}
                       </div>
@@ -802,14 +806,17 @@ export function IndividualStudentResultTab({
                   type="button"
                   onClick={() => handleDownloadSinglePdf(printModalRecord)}
                   disabled={generatingPdf}
-                  className="px-3.5 py-1.5 bg-primary text-white rounded-xl text-xs font-bold flex items-center gap-1.5 hover:opacity-90 transition-all cursor-pointer"
+                  aria-busy={generatingPdf}
+                  className="erp-btn erp-btn-primary px-3.5 py-1.5 rounded-xl text-xs font-bold gap-1.5 cursor-pointer"
                 >
-                  <Download className="w-3.5 h-3.5" /> Download PDF
+                  {generatingPdf ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
+                  {generatingPdf ? 'Generating...' : 'Download PDF'}
                 </button>
                 <button
                   type="button"
                   onClick={() => setPrintModalRecord(null)}
-                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-200 transition-colors"
+                  aria-label="Close marksheet preview"
+                  className="erp-btn-icon p-1.5 rounded-lg text-slate-500 cursor-pointer"
                 >
                   <X className="w-5 h-5" />
                 </button>
@@ -822,15 +829,6 @@ export function IndividualStudentResultTab({
                 <ReportCardTemplate student={printModalRecord} />
               </div>
             </div>
-          </div>
-        </div>
-      )}
-
-      {/* Off-screen Container for PDF Blob Generation */}
-      {printPreviewRecord && (
-        <div style={{ position: 'absolute', top: -9999, left: -9999, width: '794px' }}>
-          <div ref={hiddenPdfRef} style={{ background: '#ffffff', color: '#000000', width: '794px' }}>
-            <ReportCardTemplate student={printPreviewRecord} />
           </div>
         </div>
       )}

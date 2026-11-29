@@ -9,6 +9,7 @@ import { getBSYearMonthDate, formatBSDate } from '../../lib/nepaliDate';
 import CashReceiptModal, { CashReceiptData } from './CashReceiptModal';
 import BillingCoverageReconciliationModal from './BillingCoverageReconciliationModal';
 import { getStudentBillingCoverage } from '../../lib/nepaliBillingCoverage';
+import { escapeHtml } from '../../lib/htmlSanitize';
 
 const MONTHS = ['Baisakh', 'Jestha', 'Asar', 'Shrawan', 'Bhadra', 'Ashwin', 'Kartik', 'Mangsir', 'Poush', 'Magh', 'Falgun', 'Chaitra'];
 
@@ -423,14 +424,14 @@ export default function StudentLedgerDetailTab({
             if (item.amount > 0) {
                 itemsHtml += `
                     <tr>
-                        <td style="border: 1px solid #e5e7eb; padding: 10px; font-size: 13px;">${item.name}</td>
+                        <td style="border: 1px solid #e5e7eb; padding: 10px; font-size: 13px;">${escapeHtml(item.name)}</td>
                         <td style="border: 1px solid #e5e7eb; padding: 10px; font-size: 13px; text-align: right; font-weight: bold;">NRs. ${item.amount.toLocaleString()}</td>
                         <td style="border: 1px solid #e5e7eb; padding: 10px; font-size: 13px; text-align: center;">
                             <span style="font-weight: bold; font-size: 11px; padding: 2px 8px; border-radius: 9999px; background-color: ${item.status === 'paid' ? '#dcfce7; color: #15803d;' : '#fee2e2; color: #b91c1c;'}">
                                 ${item.status === 'paid' ? 'PAID' : (item.status === 'partial' ? 'PARTIAL' : 'NOT DONE')}
                             </span>
                         </td>
-                        <td style="border: 1px solid #e5e7eb; padding: 10px; font-size: 13px; text-align: right; font-family: monospace;">${item.receiptNo}</td>
+                        <td style="border: 1px solid #e5e7eb; padding: 10px; font-size: 13px; text-align: right; font-family: monospace;">${escapeHtml(item.receiptNo)}</td>
                     </tr>
                 `;
             }
@@ -438,7 +439,7 @@ export default function StudentLedgerDetailTab({
 
         printWindow.document.write(`
             <html>
-            <head><title>Ledger - ${selectedStudent.name} (${monthData.month})</title></head>
+            <head><title>Ledger - ${escapeHtml(selectedStudent.name)} (${escapeHtml(monthData.month)})</title></head>
             <body onload="window.print();" style="font-family: Arial, sans-serif; padding: 30px; color: #1f2937;">
                 <div style="max-width: 650px; margin: 0 auto; border: 2px solid #e5e7eb; padding: 25px; border-radius: 12px;">
                     <div style="text-align: center; border-bottom: 2px solid #1e3a8a; padding-bottom: 12px; margin-bottom: 20px;">
@@ -446,19 +447,19 @@ export default function StudentLedgerDetailTab({
                         <h2 style="margin: 0; color: #1e3a8a; font-size: 20px; font-weight: 800; letter-spacing: 0.5px;">SHIKSHANTAR ACADEMY</h2>
                         <p style="margin: 3px 0; font-size: 11px; color: #4b5563; font-weight: 500;">Bastipur, Karjanha-05, Siraha, Nepal &bull; Regd: 1482/071</p>
                         <p style="margin: 2px 0; font-size: 10px; color: #6b7280;">Phone: +977 9709867048, +977 9807790805 &bull; Email: academyshikshantar@gmail.com</p>
-                        <p style="margin: 6px 0 0 0; font-size: 12px; font-weight: 800; color: #10b981; text-transform: uppercase;">OFFICIAL MONTHLY FEE STATEMENT: ${monthData.month.toUpperCase()}</p>
+                        <p style="margin: 6px 0 0 0; font-size: 12px; font-weight: 800; color: #10b981; text-transform: uppercase;">OFFICIAL MONTHLY FEE STATEMENT: ${escapeHtml(String(monthData.month || '').toUpperCase())}</p>
                     </div>
                     
                     <div style="display: flex; justify-content: space-between; margin-bottom: 20px; font-size: 13px;">
                         <div>
-                            <strong>Student:</strong> ${selectedStudent.name}<br/>
-                            <strong>Student ID:</strong> ${selectedStudent.studentId || '-'}<br/>
-                            <strong>Class:</strong> ${selectedStudent.class} | <strong>Roll:</strong> ${selectedStudent.rollNumber || '-'}
+                            <strong>Student:</strong> ${escapeHtml(selectedStudent.name)}<br/>
+                            <strong>Student ID:</strong> ${escapeHtml(selectedStudent.studentId || '-')}<br/>
+                            <strong>Class:</strong> ${escapeHtml(selectedStudent.class)} | <strong>Roll:</strong> ${escapeHtml(selectedStudent.rollNumber || '-')}
                         </div>
                         <div style="text-align: right;">
-                            <strong>Guardian:</strong> ${selectedStudent.guardianName || '-'}<br/>
-                            <strong>Phone:</strong> ${selectedStudent.guardianPhone || '-'}<br/>
-                            <strong>Generated Date:</strong> ${new Date().toLocaleDateString()}
+                            <strong>Guardian:</strong> ${escapeHtml(selectedStudent.guardianName || '-')}<br/>
+                            <strong>Phone:</strong> ${escapeHtml(selectedStudent.guardianPhone || '-')}<br/>
+                            <strong>Generated Date:</strong> ${escapeHtml(new Date().toLocaleDateString())}
                         </div>
                     </div>
 
@@ -505,7 +506,7 @@ export default function StudentLedgerDetailTab({
         let html = `
             <html>
             <head>
-                <title>Audited Ledger - ${selectedStudent.name}</title>
+                <title>Audited Ledger - ${escapeHtml(selectedStudent.name)}</title>
                 <style>
                     body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; padding: 25px; color: #1f2937; margin: 0; }
                     .header { text-align: center; border-bottom: 2px solid #1e3a8a; padding-bottom: 12px; margin-bottom: 18px; }
@@ -537,12 +538,12 @@ export default function StudentLedgerDetailTab({
 
                 <div style="display: flex; justify-content: space-between; margin-bottom: 15px; font-size: 12px; background: #f8fafc; padding: 10px; border-radius: 8px; border: 1px solid #e2e8f0;">
                     <div>
-                        <strong>Student Name:</strong> ${selectedStudent.name} (ID: ${selectedStudent.studentId || selectedStudent.id})<br/>
-                        <strong>Class:</strong> ${selectedStudent.class} &bull; <strong>Roll No:</strong> ${selectedStudent.rollNumber || '-'}
+                        <strong>Student Name:</strong> ${escapeHtml(selectedStudent.name)} (ID: ${escapeHtml(selectedStudent.studentId || selectedStudent.id)})<br/>
+                        <strong>Class:</strong> ${escapeHtml(selectedStudent.class)} &bull; <strong>Roll No:</strong> ${escapeHtml(selectedStudent.rollNumber || '-')}
                     </div>
                     <div style="text-align: right;">
-                        <strong>Guardian:</strong> ${selectedStudent.guardianName || '-'}<br/>
-                        <strong>Statement Date:</strong> ${formatBSDate(new Date())} (${new Date().toLocaleDateString()})
+                        <strong>Guardian:</strong> ${escapeHtml(selectedStudent.guardianName || '-')}<br/>
+                        <strong>Statement Date:</strong> ${escapeHtml(formatBSDate(new Date()))} (${escapeHtml(new Date().toLocaleDateString())})
                     </div>
                 </div>
 
@@ -579,10 +580,10 @@ export default function StudentLedgerDetailTab({
                     <tbody>
                         ${studentTransactions.length === 0 ? '<tr><td colspan="8" style="text-align:center; color:#9ca3af; padding: 15px;">No transactions recorded.</td></tr>' : studentTransactions.map(t => `
                             <tr>
-                                <td style="font-family: monospace;">${t.date || '-'}</td>
-                                <td style="font-family: monospace; font-weight: bold;">${t.receiptNo || t.receipt || '-'}</td>
-                                <td>${t.particulars || 'Fee Collection'}</td>
-                                <td>${t.collectedBy || 'Administration Counter'}</td>
+                                <td style="font-family: monospace;">${escapeHtml(t.date || '-')}</td>
+                                <td style="font-family: monospace; font-weight: bold;">${escapeHtml(t.receiptNo || t.receipt || '-')}</td>
+                                <td>${escapeHtml(t.particulars || 'Fee Collection')}</td>
+                                <td>${escapeHtml(t.collectedBy || 'Administration Counter')}</td>
                                 <td>
                                     <span class="badge ${t.isPartial ? 'badge-partial' : 'badge-paid'}">
                                         ${t.isPartial ? 'PARTIAL PAYMENT' : 'FULL SETTLEMENT'}
@@ -590,7 +591,7 @@ export default function StudentLedgerDetailTab({
                                 </td>
                                 <td style="text-align: right; font-weight: bold; font-family: monospace; color: #065f46;">NRs. ${Number(t.amount || 0).toLocaleString()}</td>
                                 <td style="text-align: right; font-family: monospace; color: #991b1b;">${t.remainingDue !== undefined ? `NRs. ${Number(t.remainingDue).toLocaleString()}` : '-'}</td>
-                                <td>${t.method || 'Cash'}</td>
+                                <td>${escapeHtml(t.method || 'Cash')}</td>
                             </tr>
                         `).join('')}
                     </tbody>
@@ -610,7 +611,7 @@ export default function StudentLedgerDetailTab({
                     <tbody>
                         ${detailedLedger.map(r => `
                             <tr>
-                                <td><strong>${r.month}</strong></td>
+                                <td><strong>${escapeHtml(r.month)}</strong></td>
                                 <td style="text-align: right; font-family: monospace;">NRs. ${r.totalBilled.toLocaleString()}</td>
                                 <td style="text-align: right; font-family: monospace; color: #065f46; font-weight: bold;">NRs. ${r.totalPaid.toLocaleString()}</td>
                                 <td style="text-align: right; font-family: monospace; color: ${r.totalDue > 0 ? '#991b1b' : '#6b7280'};">NRs. ${r.totalDue.toLocaleString()}</td>

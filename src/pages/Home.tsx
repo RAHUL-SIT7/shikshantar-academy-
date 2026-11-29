@@ -666,105 +666,25 @@ export default function Home() {
 
                 if (userDoc.data().status !== "pending") {
                   const fetchResults = async () => {
-                    const examsSnap = await getDocs(
-                      query(
-                        collection(db, "exams"),
-                        where("published", "==", true),
-                      ),
-                    );
-                    const publishedExamIds = new Set<string>();
-                    examsSnap.forEach((doc) => publishedExamIds.add(doc.id));
-
-                    const studentIdVal = userDoc.data().studentId || user.uid;
-                    let sumsRef;
-                    try {
-                      sumsRef = await getDocs(
-                        query(
-                          collection(db, "resultSummary"),
-                          where("studentUid", "==", user.uid),
-                          where("published", "==", true),
-                        ),
-                      );
-                    } catch (err: any) {
-                      console.error(
-                        "fetchResults error - failed to fetch resultSummary for studentUid",
-                        user.uid,
-                        err,
-                      );
-                      handleFirestoreError(
-                        err,
-                        OperationType.LIST,
-                        "resultSummary",
-                      );
+                    const idToken = await user.getIdToken();
+                    const res = await fetch("/api/student/published-results", {
+                      headers: { Authorization: `Bearer ${idToken}` },
+                    });
+                    if (!res.ok) {
+                      throw new Error(`Published results fetch failed (${res.status})`);
                     }
-                    const summaryList: any[] = [];
-                    if (sumsRef) {
-                      sumsRef.forEach((d) => {
-                        const data = d.data();
-                        if (publishedExamIds.has(data.examId)) {
-                          summaryList.push({ id: d.id, ...data });
-                        }
-                      });
-                    }
-
-                    // fetch detailed subjects
-                    let resultsRef;
-                    try {
-                      resultsRef = await getDocs(
-                        query(
-                          collection(
-                            db,
-                            "results_secure",
-                            user.uid,
-                            "records",
-                          ),
-                          where("published", "==", true)
-                        ),
-                      );
-                    } catch (err: any) {
-                      console.error(
-                        "fetchResults error - failed to fetch results_secure for studentId",
-                        studentIdVal,
-                        err,
-                      );
-                      handleFirestoreError(
-                        err,
-                        OperationType.LIST,
-                        "results_secure/" + studentIdVal + "/records",
-                      );
-                    }
-                    const resultsByExamId: Record<
-                      string,
-                      Record<string, any>
-                    > = {};
-
-                    if (resultsRef) {
-                      resultsRef.forEach((doc) => {
-                        const data = doc.data();
-                        if (publishedExamIds.has(data.examId)) {
-                          if (!resultsByExamId[data.examId])
-                            resultsByExamId[data.examId] = {};
-                          resultsByExamId[data.examId][data.subject] = {
-                            fullMarks: data.fullMarks,
-                            obtained: data.marks,
-                          };
-                        }
-                      });
-                    }
-
-                    const formattedResults = summaryList.map((sum) => ({
-                      examId: sum.examId,
-                      examType: sum.examType,
-                      percentage: sum.percentage,
-                      total: sum.total,
-                      subjects: resultsByExamId[sum.examId] || {},
+                    const json = await res.json();
+                    const rawList: any[] = Array.isArray(json.results) ? json.results : [];
+                    const formattedResults = rawList.map((r: any) => ({
+                      examId: r.examId,
+                      examType: r.examType,
+                      percentage: r.percentage ?? null,
+                      total: r.total ?? r.totalMarks ?? 0,
+                      subjects: r.subjects || {},
                     }));
-
-                    // sort by term (Terminal 1, 2, 3...)
                     formattedResults.sort((a, b) =>
                       (a.examType || "").localeCompare(b.examType || ""),
                     );
-
                     if (!isCancelled) setStudentResults(formattedResults);
                   };
                   fetchResults().catch((e) =>
@@ -792,16 +712,24 @@ export default function Home() {
                 const uData = userDoc.data();
                 setStudentData(uData);
 
-                // Fetch exams for publishing
-                getDocs(query(collection(db, "exams")))
-                  .then((examsSnap) => {
-                    if (isCancelled) return;
-                    const list: any[] = [];
-                    examsSnap.forEach((doc) => {
-                      list.push({ id: doc.id, ...doc.data() });
-                    });
-                    setUnpublishedExams(list);
-                  });
+                // Fetch scoped teacher exams via backend endpoint (avoids unrestricted exams list)
+                user
+                  .getIdToken()
+                  .then((idToken) =>
+                    fetch("/api/teacher/dashboard-results", {
+                      headers: { Authorization: `Bearer ${idToken}` },
+                    })
+                  )
+                  .then(async (res) => {
+                    if (isCancelled || !res.ok) return;
+                    const json = await res.json();
+                    if (!isCancelled && Array.isArray(json.exams)) {
+                      setUnpublishedExams(json.exams);
+                    }
+                  })
+                  .catch((err) =>
+                    console.warn("Could not load teacher dashboard exams:", err)
+                  );
 
                 // Fetch latest salary
                 getDocs(query(collection(db, "salary_records"), where("teacherId", "==", user.uid)))
@@ -3130,7 +3058,7 @@ export default function Home() {
                                 SHIKSHANTAR ACADEMY
                               </div>
                               <div className="text-[#F0A500] text-[10px] sm:text-xs font-medium tracking-widest uppercase mt-0.5 font-mono">
-                                Bastipur, Karjanha-02, Siraha
+                                Karjanha Municipality-05, Bastipur, Siraha
                               </div>
                             </div>
                           </div>

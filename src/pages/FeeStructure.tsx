@@ -13,6 +13,7 @@ import DOMPurify from 'isomorphic-dompurify';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { getSchoolLogoBase64 } from '../lib/logoHelper';
+import { showAppConfirm } from '../lib/appDialog';
 
 interface ColumnConfig {
   key: string;
@@ -492,7 +493,7 @@ const FeeStructure = ({ isGlobalView = false }: { isGlobalView?: boolean }) => {
   };
 
   const handleDeleteOfficialDoc = async (docId: string) => {
-    if (!window.confirm('Are you sure you want to delete this official document registry?')) return;
+    if (!(await showAppConfirm('Are you sure you want to delete this official document registry?'))) return;
     const filtered = officialDocs.filter(d => d.id !== docId);
     setOfficialDocs(filtered);
     try {

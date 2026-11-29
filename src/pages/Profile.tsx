@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { Camera, Edit2, Lock, FileText, CheckCircle2, MonitorSmartphone, Calendar, Check, X, Eye, EyeOff } from 'lucide-react';
+import { Camera, Edit2, Lock, FileText, CheckCircle2, MonitorSmartphone, Calendar, Check, X, Eye, EyeOff, Copy, Users, ArrowRightLeft } from 'lucide-react';
 import { auth, db } from '../firebase';
 import { updatePassword, EmailAuthProvider, reauthenticateWithCredential } from 'firebase/auth';
 import { doc, getDoc, updateDoc, collection, query, where, getDocs } from 'firebase/firestore';
@@ -9,6 +9,14 @@ import AdminProfileView from './AdminProfileView';
 import { useAuth } from '../contexts/AuthContext';
 import SecuritySessionsPanel, { SecuritySessionsSummary } from '../components/SecuritySessionsPanel';
 import { formatBSDateTime } from '../lib/nepaliDate';
+import {
+  fetchLinkedSiblingsForUser,
+  getActiveSiblingUid,
+  setActiveSiblingChild,
+  SiblingChildSummary,
+  SIBLING_SWITCH_EVENT,
+} from '../lib/siblingFamilyAccountEngine';
+import { generateNextStudentId, generateNextTeacherId, normalizePermanentUserId } from '../lib/permanentIdentityEngine';
 
 export default function Profile() {
   const { userRole } = useAuth();
@@ -46,6 +54,12 @@ function StandardProfileView() {
   const [rollNo, setRollNo] = useState('');
   const [guardianName, setGuardianName] = useState('');
   const [guardianPhone, setGuardianPhone] = useState('');
+  const [copiedUserId, setCopiedUserId] = useState(false);
+
+  // Mobile Banking Sibling Switcher state
+  const [linkedSiblings, setLinkedSiblings] = useState<SiblingChildSummary[]>([]);
+  const [activeSiblingUid, setActiveSiblingUidState] = useState<string>('');
+  const [familyId, setFamilyId] = useState<string | null>(null);
 
   const [isEditingPersonal, setIsEditingPersonal] = useState(false);
 
@@ -87,52 +101,118 @@ function StandardProfileView() {
     setSessionSummary(summaryData);
   }, []);
 
+  const loadProfileForTargetUid = useCallback(async (targetUid: string) => {
+    if (!auth.currentUser) return;
+    try {
+      const docRef = doc(db, 'users', targetUid);
+      const docSnap = await getDoc(docRef);
+      if (docSnap.exists()) {
+        const data = docSnap.data();
+        const childData = data.children?.[0] || {};
+
+        setEmail(data.email || (targetUid === auth.currentUser.uid ? auth.currentUser.email || '' : ''));
+        setFullName(data.fullName || data.name || childData.name || auth.currentUser.displayName || 'User');
+        setPhone(data.phone || childData.phone || '');
+        setDob(data.dob || childData.dob || '');
+        setAddress(data.address || childData.address || '');
+        setGender(data.gender || childData.gender || 'Not Specified');
+        setAvatarUrl(data.avatarUrl || '');
+
+        if (isTeacher) {
+          let canonicalTchId = normalizePermanentUserId(data.permanentTeacherId || data.teacherId || data.employeeId || '');
+          if (!/^TCH[A-Z0-9]{4,8}$/i.test(canonicalTchId)) {
+            try {
+              canonicalTchId = await generateNextTeacherId();
+              await updateDoc(docRef, {
+                permanentTeacherId: canonicalTchId,
+                teacherId: canonicalTchId,
+                employeeId: canonicalTchId,
+              });
+            } catch {
+              canonicalTchId = canonicalTchId || 'TCH000001';
+            }
+          } else if (data.permanentTeacherId !== canonicalTchId || data.teacherId !== canonicalTchId) {
+            updateDoc(docRef, {
+              permanentTeacherId: canonicalTchId,
+              teacherId: canonicalTchId,
+              employeeId: canonicalTchId,
+            }).catch(() => {});
+          }
+          setTeacherEmployeeId(canonicalTchId);
+          setTeacherSubject(Array.isArray(data.subjects) ? data.subjects.join(', ') : (data.subject || ''));
+          setTeacherDepartment(data.department || 'Academic Faculty');
+          setAssignedClassLabel(data.assignedClass ? `Class ${data.assignedClass}${data.assignedSection ? ` (${data.assignedSection})` : ''}` : '');
+        } else {
+          let canonicalStuId = normalizePermanentUserId(data.permanentStudentId || data.studentId || childData.studentId || '');
+          if (!/^STU[A-Z0-9]{4,8}$/i.test(canonicalStuId)) {
+            try {
+              canonicalStuId = await generateNextStudentId();
+              await updateDoc(docRef, {
+                permanentStudentId: canonicalStuId,
+                studentId: canonicalStuId,
+              });
+            } catch {
+              canonicalStuId = canonicalStuId || 'STU000001';
+            }
+          } else if (data.permanentStudentId !== canonicalStuId || data.studentId !== canonicalStuId) {
+            updateDoc(docRef, {
+              permanentStudentId: canonicalStuId,
+              studentId: canonicalStuId,
+            }).catch(() => {});
+          }
+          setStudentId(canonicalStuId);
+          setStudentClass(data.class || childData.studentClass || '');
+          setSection(data.section || childData.section || '');
+          setRollNo(String(data.rollNo || data.rollNumber || childData.rollNumber || childData.rollNo || ''));
+          setGuardianName(data.guardianName || data.fatherName || childData.fatherName || '');
+          setGuardianPhone(data.guardianPhone || childData.phone || data.phone || '');
+        }
+
+        if (data.passwordUpdatedAt) {
+          const d = new Date(data.passwordUpdatedAt);
+          const diff = Math.floor((new Date().getTime() - d.getTime()) / (1000 * 3600 * 24));
+          setPasswordLastChanged(diff === 0 ? 'Today' : `${diff} days ago`);
+        } else {
+          setPasswordLastChanged('Unknown');
+        }
+      }
+    } catch (e) {
+      console.warn("Could not fetch profile details:", e);
+    }
+  }, [isTeacher]);
+
   useEffect(() => {
     const fetchProfileData = async () => {
       if (auth.currentUser) {
-        try {
-          setEmail(auth.currentUser.email || '');
-          const docRef = doc(db, 'users', auth.currentUser.uid);
-          const docSnap = await getDoc(docRef);
-          if (docSnap.exists()) {
-            const data = docSnap.data();
-            const childData = data.children?.[0] || {};
-            
-            setFullName(data.fullName || data.name || childData.name || auth.currentUser.displayName || auth.currentUser.email?.split('@')[0] || 'User');
-            setPhone(data.phone || childData.phone || '');
-            setDob(data.dob || childData.dob || '');
-            setAddress(data.address || childData.address || '');
-            setGender(data.gender || childData.gender || 'Not Specified');
-            setAvatarUrl(data.avatarUrl || '');
-            
-            setStudentId(data.permanentStudentId || data.studentId || childData.studentId || '');
-            setStudentClass(data.class || childData.studentClass || '');
-            setSection(data.section || childData.section || '');
-            setRollNo(data.rollNo || data.rollNumber || childData.rollNumber || childData.rollNo || '');
-            setGuardianName(data.guardianName || data.fatherName || childData.fatherName || '');
-            setGuardianPhone(data.guardianPhone || childData.phone || '');
-
-            setTeacherSubject(Array.isArray(data.subjects) ? data.subjects.join(', ') : (data.subject || ''));
-            setTeacherDepartment(data.department || 'Academic Faculty');
-            setTeacherEmployeeId(data.employeeId || data.teacherId || '');
-            setAssignedClassLabel(data.assignedClass ? `Class ${data.assignedClass}${data.assignedSection ? ` (${data.assignedSection})` : ''}` : '');
-
-            if (data.passwordUpdatedAt) {
-              const d = new Date(data.passwordUpdatedAt);
-              const diff = Math.floor((new Date().getTime() - d.getTime()) / (1000 * 3600 * 24));
-              setPasswordLastChanged(diff === 0 ? 'Today' : `${diff} days ago`);
-            } else {
-              setPasswordLastChanged('Unknown');
-            }
-          }
-        } catch (e) {
-          console.warn("Could not fetch profile details:", e);
+        const loginUid = auth.currentUser.uid;
+        if (!isTeacher) {
+          const siblingInfo = await fetchLinkedSiblingsForUser(loginUid);
+          setLinkedSiblings(siblingInfo.siblings);
+          setFamilyId(siblingInfo.familyId);
+          const selectedUid = getActiveSiblingUid(loginUid, siblingInfo.siblings);
+          setActiveSiblingUidState(selectedUid);
+          await loadProfileForTargetUid(selectedUid);
+        } else {
+          setActiveSiblingUidState(loginUid);
+          await loadProfileForTargetUid(loginUid);
         }
       }
       setLoading(false);
     };
     fetchProfileData();
-  }, []);
+  }, [isTeacher, loadProfileForTargetUid]);
+
+  useEffect(() => {
+    const handleSiblingSwitch = (e: Event) => {
+      const detail = (e as CustomEvent<SiblingChildSummary>).detail;
+      if (detail?.uid) {
+        setActiveSiblingUidState(detail.uid);
+        loadProfileForTargetUid(detail.uid);
+      }
+    };
+    window.addEventListener(SIBLING_SWITCH_EVENT, handleSiblingSwitch);
+    return () => window.removeEventListener(SIBLING_SWITCH_EVENT, handleSiblingSwitch);
+  }, [loadProfileForTargetUid]);
 
   const handlePhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -274,7 +354,64 @@ function StandardProfileView() {
         </div>
       )}
 
-      {/* SECTION 1 - STUDENT HERO CARD */}
+      {/* MOBILE BANKING STYLE SIBLING SWITCHER (For Merged Family Accounts) */}
+      {!isTeacher && linkedSiblings.length > 1 && (
+        <div className="mb-5 bg-white border border-blue-200 rounded-2xl p-4 shadow-sm flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-blue-600 text-white flex items-center justify-center shrink-0 shadow-xs">
+              <Users className="w-5 h-5" />
+            </div>
+            <div>
+              <div className="flex items-center gap-2">
+                <span className="text-[11px] font-black uppercase tracking-wider text-blue-700 bg-blue-50 border border-blue-200 px-2 py-0.5 rounded-md">
+                  Merged Sibling Accounts ({linkedSiblings.length} Children)
+                </span>
+                {familyId && (
+                  <span className="text-[10px] font-mono font-bold text-slate-500">
+                    {familyId}
+                  </span>
+                )}
+              </div>
+              <p className="text-xs font-semibold text-slate-600 mt-0.5">
+                Switch between your children to view their individual profile, User ID, and fee statements.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+            {linkedSiblings.map((sib) => {
+              const isSelected = sib.uid === activeSiblingUid;
+              return (
+                <button
+                  key={sib.uid}
+                  type="button"
+                  onClick={() => {
+                    setActiveSiblingChild(sib);
+                    setActiveSiblingUidState(sib.uid);
+                    loadProfileForTargetUid(sib.uid);
+                    showToast(`Switched to ${sib.name} (${sib.studentId})`);
+                  }}
+                  className={`px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-2 transition-all cursor-pointer border ${
+                    isSelected
+                      ? 'bg-blue-600 text-white border-blue-600 shadow-sm'
+                      : 'bg-slate-50 hover:bg-blue-50 text-slate-700 border-slate-200'
+                  }`}
+                >
+                  <ArrowRightLeft className="w-3.5 h-3.5 opacity-80" />
+                  <div className="text-left">
+                    <div className="leading-tight font-black">{sib.name}</div>
+                    <div className={`text-[10px] font-mono ${isSelected ? 'text-blue-100' : 'text-slate-500'}`}>
+                      {sib.studentId} • Class {sib.studentClass}
+                    </div>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* SECTION 1 - STUDENT / TEACHER HERO CARD */}
       <div className="bg-gradient-to-r from-indigo-500 to-blue-500 rounded-2xl p-6 md:p-8 shadow-lg flex flex-col md:flex-row items-center md:items-start gap-6 relative overflow-hidden mb-6 text-center md:text-left">
          {/* Background decoration */}
          <div className="absolute top-0 right-0 w-96 h-96 bg-white/10 rounded-full blur-3xl -mr-20 -mt-20 pointer-events-none"></div>
@@ -319,9 +456,20 @@ function StandardProfileView() {
                     </span>
                   )}
                   {teacherEmployeeId && (
-                    <span className="bg-indigo-700/50 text-indigo-100 text-xs font-bold px-3 py-1 rounded-full">
-                      ID: {teacherEmployeeId}
-                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigator.clipboard.writeText(teacherEmployeeId);
+                        setCopiedUserId(true);
+                        showToast(`Copied Unique User ID: ${teacherEmployeeId}`);
+                        setTimeout(() => setCopiedUserId(false), 2000);
+                      }}
+                      className="bg-amber-400/25 hover:bg-amber-400/35 text-amber-100 border border-amber-200/40 text-xs font-mono font-black px-3 py-1 rounded-full inline-flex items-center gap-1.5 cursor-pointer"
+                      title="Click to copy your Unique Login User ID"
+                    >
+                      <span>USER ID: {teacherEmployeeId}</span>
+                      {copiedUserId ? <Check className="w-3.5 h-3.5 text-emerald-300" /> : <Copy className="w-3.5 h-3.5" />}
+                    </button>
                   )}
                 </>
               ) : (
@@ -330,9 +478,20 @@ function StandardProfileView() {
                     {studentClass ? `Class ${studentClass}` : 'Student'}{rollNo ? ` | Roll No: ${rollNo}` : ''}
                   </span>
                   {studentId && (
-                    <span className="bg-indigo-700/50 text-indigo-100 text-xs font-bold px-3 py-1 rounded-full">
-                      {studentId}
-                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigator.clipboard.writeText(studentId);
+                        setCopiedUserId(true);
+                        showToast(`Copied Unique User ID: ${studentId}`);
+                        setTimeout(() => setCopiedUserId(false), 2000);
+                      }}
+                      className="bg-amber-400/25 hover:bg-amber-400/35 text-amber-100 border border-amber-200/40 text-xs font-mono font-black px-3 py-1 rounded-full inline-flex items-center gap-1.5 cursor-pointer"
+                      title="Click to copy your Unique Login User ID"
+                    >
+                      <span>USER ID: {studentId}</span>
+                      {copiedUserId ? <Check className="w-3.5 h-3.5 text-emerald-300" /> : <Copy className="w-3.5 h-3.5" />}
+                    </button>
                   )}
                 </>
               )}
@@ -419,6 +578,26 @@ function StandardProfileView() {
              ) : (
                <div className="space-y-5">
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-y-5 gap-x-4">
+                    <div className="bg-blue-50/70 p-3 rounded-lg border border-blue-200 flex items-start justify-between gap-2">
+                      <div>
+                        <p className="text-[11px] font-bold text-blue-600 uppercase">Unique User ID (Login ID)</p>
+                        <p className="text-sm font-mono font-black text-blue-900">{isTeacher ? (teacherEmployeeId || '-') : (studentId || '-')}</p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const idToCopy = isTeacher ? teacherEmployeeId : studentId;
+                          if (idToCopy) {
+                            navigator.clipboard.writeText(idToCopy);
+                            showToast(`Copied Unique User ID: ${idToCopy}`);
+                          }
+                        }}
+                        className="text-blue-600 hover:text-blue-800 p-1 rounded cursor-pointer"
+                        title="Copy Unique User ID"
+                      >
+                        <Copy className="w-4 h-4" />
+                      </button>
+                    </div>
                     <div className="bg-[#F8F8F8] p-3 rounded-lg border border-gray-100 flex items-start gap-2 cursor-not-allowed">
                       <Lock className="w-3.5 h-3.5 text-gray-400 mt-0.5 shrink-0" />
                       <div>

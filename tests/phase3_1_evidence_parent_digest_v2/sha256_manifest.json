@@ -1,0 +1,87 @@
+{
+  "generatedAt": "2026-11-28T11:45:14.507Z",
+  "changedOrCreatedFiles": [
+    {
+      "path": "api/_lib/auth.ts",
+      "bytes": 66656,
+      "sha256": "f2ec280e35d2a0dc7b1dd9508f86de1f00f5e7a3ac1d63fc676c19e812b02d12"
+    },
+    {
+      "path": "api/_lib/parentDigestEngine.ts",
+      "bytes": 47924,
+      "sha256": "33b2ecef31f4d7ce87f37a4aff8c8b7bde958c132b8aa44056d43418de989193"
+    },
+    {
+      "path": "server.ts",
+      "bytes": 481439,
+      "sha256": "84e21a2bfe54aac6527b43c255a5e82328e9e12fdcdabfe30cdd68fa827163a1"
+    },
+    {
+      "path": "src/components/admin/BulkPublicationCenterTab.tsx",
+      "bytes": 32768,
+      "sha256": "9cf91e0fd0275ad8f3e4ee45501baf383d58544c68c6cc3db4b7b807c98ee87b"
+    },
+    {
+      "path": "src/pages/Admin.tsx",
+      "bytes": 37154,
+      "sha256": "1e77c0ed5584b84fb4947d31734f8811909863697eb8ab506fd7b7f4a5bb7431"
+    },
+    {
+      "path": "src/pages/Result.tsx",
+      "bytes": 75370,
+      "sha256": "a47ab8995111e01e64fbb7ec44a5099ea8c33b6018823c832e1897202b133ced"
+    },
+    {
+      "path": "tests/phase3_1_parent_digest_v2.ts",
+      "bytes": 79266,
+      "sha256": "89bb3289c0c1944e24ef4fd322030a2d9ac36ed343c96d58e9fd0f925f548c82"
+    }
+  ],
+  "untouchedLockedFiles": [
+    {
+      "path": "firestore.rules",
+      "bytes": 35739,
+      "sha256": "f477503ac52142d6d2f947faddf84e338d00e73af8f4fa4afd80a05f044f4579"
+    },
+    {
+      "path": "package.json",
+      "bytes": 1893,
+      "sha256": "b4eeb460015fe1c2d253627b44167e5496293e3f5ce2ca14491935f98abcdebf"
+    },
+    {
+      "path": "src/lib/nepalGradingEngine.ts",
+      "bytes": 18783,
+      "sha256": "1918bae6811edd84f5e9a87767b98dfb9d29f0232f7b610ee1d39ae0f527f4a8"
+    },
+    {
+      "path": "src/lib/reportCardPdfGenerator.ts",
+      "bytes": 38791,
+      "sha256": "d595e4abc637267cc2b463e03c803155599b552691d7e23414f45306a56373ee"
+    },
+    {
+      "path": "src/lib/notoDevanagariFonts.ts",
+      "bytes": 622955,
+      "sha256": "9a073904c8bd98cb3322fa846ec81f25f699fd844933ab8add4688bbdf216e48"
+    },
+    {
+      "path": "src/components/admin/UploadTab.tsx",
+      "bytes": 38377,
+      "sha256": "cfa91a2e375e19cbdb49cf29e9456022a4f1c418708d65d07aefa09f0d2104ca"
+    },
+    {
+      "path": "tests/phase3_1_parent_email_remediation.ts",
+      "bytes": 58987,
+      "sha256": "6c909c10f696a674eb2b2fdf285829fece58a0d70d28c6da3e6c85153e6e486e"
+    },
+    {
+      "path": "tests/phase3_1_stage8_notifications.ts",
+      "bytes": 58530,
+      "sha256": "03f619bbc0aba2f7cbf6ea33adda919c76904f2ccb509164673b9b4beb50aba8"
+    },
+    {
+      "path": "tests/phase3_1_stage12_result_lock_and_promotion_safety.ts",
+      "bytes": 120730,
+      "sha256": "42bb761f604dbdfc5ef279d64d1804d3586285ceaac775d83837aa2a224482bf"
+    }
+  ]
+}

@@ -1,63 +1,84 @@
 const logoImage = '/logo.png';
 
-let cachedLogoBase64: string | null = null;
+const imageDataUrlCache = new Map<string, string>();
+
+function inferMimeFromUrl(url: string): 'image/png' | 'image/jpeg' {
+  const lower = url.toLowerCase();
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) {
+    return 'image/jpeg';
+  }
+  return 'image/png';
+}
 
 /**
- * Loads the official school logo and converts it to a base64 DataURL
- * suitable for embedding directly into jsPDF instances via pdf.addImage(...)
+ * Loads an image URL or path (such as '/logo.png', external HTTPS URL, or data URI)
+ * and converts it into a base64 DataURL usable by jsPDF.addImage in both Browser and Node.
+ * Returns null safely if the asset is missing, unreadable, or invalid.
  */
-export const getSchoolLogoBase64 = async (): Promise<string | null> => {
-  if (cachedLogoBase64) {
-    return cachedLogoBase64;
+export const loadTemplateImageAsDataUrl = async (src?: string | null): Promise<string | null> => {
+  const cleanSrc = typeof src === 'string' ? src.trim() : '';
+  if (!cleanSrc) return null;
+
+  if (cleanSrc.startsWith('data:image/')) {
+    return cleanSrc;
   }
 
-  // Strategy 0: Node.js environment fallback (FS read of public/logo.png)
+  const cached = imageDataUrlCache.get(cleanSrc);
+  if (cached) {
+    return cached;
+  }
+
+  // Strategy 0: Node.js environment fallback (reads local files under public/ safely)
   if (typeof window === 'undefined') {
     try {
       const fs = await import('fs');
       const path = await import('path');
-      const logoPath = path.join(process.cwd(), 'public', 'logo.png');
-      if (fs.existsSync(logoPath)) {
-        const buf = fs.readFileSync(logoPath);
-        const b64 = `data:image/png;base64,${buf.toString('base64')}`;
-        cachedLogoBase64 = b64;
-        return b64;
+      if (!/^https?:\/\//i.test(cleanSrc)) {
+        const relPath = cleanSrc.replace(/^\/+/, '');
+        const candidatePaths = [
+          path.resolve(process.cwd(), 'public', relPath),
+          path.resolve(process.cwd(), relPath),
+        ];
+        for (const filePath of candidatePaths) {
+          if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
+            const buf = fs.readFileSync(filePath);
+            if (buf.length > 0) {
+              const mime = inferMimeFromUrl(filePath);
+              const b64 = `data:${mime};base64,${buf.toString('base64')}`;
+              imageDataUrlCache.set(cleanSrc, b64);
+              return b64;
+            }
+          }
+        }
       }
     } catch {
-      // Continue to browser strategies
+      // Continue cleanly to fetch fallback
     }
   }
 
-  const sources = [logoImage, '/logo.png'];
-
-  for (const src of sources) {
-    if (!src) continue;
-
-    // Strategy 1: HTML Image + Canvas rasterization
+  // Strategy 1: Browser HTML Image + Canvas rasterization (handles PNG, JPEG, SVG, WebP -> PNG)
+  if (typeof document !== 'undefined') {
     try {
       const base64 = await new Promise<string | null>((resolve) => {
         const img = document.createElement('img');
         img.crossOrigin = 'anonymous';
-        img.src = src;
+        img.src = cleanSrc;
 
-        const timer = setTimeout(() => {
-          resolve(null);
-        }, 1500);
+        const timer = setTimeout(() => resolve(null), 2000);
 
         img.onload = () => {
           clearTimeout(timer);
           try {
             const canvas = document.createElement('canvas');
-            canvas.width = img.naturalWidth || 200;
-            canvas.height = img.naturalHeight || 200;
+            canvas.width = img.naturalWidth || 240;
+            canvas.height = img.naturalHeight || 240;
             const ctx = canvas.getContext('2d');
-            if (ctx) {
-              ctx.drawImage(img, 0, 0);
-              const dataUrl = canvas.toDataURL('image/png');
-              resolve(dataUrl);
-            } else {
+            if (!ctx) {
               resolve(null);
+              return;
             }
+            ctx.drawImage(img, 0, 0);
+            resolve(canvas.toDataURL('image/png'));
           } catch {
             resolve(null);
           }
@@ -70,17 +91,19 @@ export const getSchoolLogoBase64 = async (): Promise<string | null> => {
       });
 
       if (base64) {
-        cachedLogoBase64 = base64;
+        imageDataUrlCache.set(cleanSrc, base64);
         return base64;
       }
     } catch {
-      // Continue to next strategy
+      // Continue to fetch fallback
     }
+  }
 
-    // Strategy 2: Fetch + FileReader
-    try {
-      const resp = await fetch(src);
-      if (resp.ok) {
+  // Strategy 2: Fetch + ArrayBuffer/FileReader
+  try {
+    const resp = await fetch(cleanSrc);
+    if (resp.ok) {
+      if (typeof FileReader !== 'undefined') {
         const blob = await resp.blob();
         const base64 = await new Promise<string>((resolve, reject) => {
           const reader = new FileReader();
@@ -88,15 +111,34 @@ export const getSchoolLogoBase64 = async (): Promise<string | null> => {
           reader.onerror = reject;
           reader.readAsDataURL(blob);
         });
-        if (base64) {
-          cachedLogoBase64 = base64;
+        if (base64 && base64.startsWith('data:image/')) {
+          imageDataUrlCache.set(cleanSrc, base64);
           return base64;
         }
+      } else {
+        const arrBuf = await resp.arrayBuffer();
+        const buf = Buffer.from(arrBuf);
+        if (buf.length > 0) {
+          const contentType = resp.headers.get('content-type') || inferMimeFromUrl(cleanSrc);
+          if (contentType.startsWith('image/')) {
+            const b64 = `data:${contentType.split(';')[0]};base64,${buf.toString('base64')}`;
+            imageDataUrlCache.set(cleanSrc, b64);
+            return b64;
+          }
+        }
       }
-    } catch {
-      // Continue to next candidate
     }
+  } catch {
+    // Missing or blocked network image safely degrades to null
   }
 
   return null;
+};
+
+/**
+ * Loads the official school logo and converts it to a base64 DataURL
+ * suitable for embedding directly into jsPDF instances via pdf.addImage(...)
+ */
+export const getSchoolLogoBase64 = async (): Promise<string | null> => {
+  return (await loadTemplateImageAsDataUrl(logoImage)) ?? (await loadTemplateImageAsDataUrl('/logo.png'));
 };

@@ -20,6 +20,7 @@ import {
     sanitizeDigitsOnly
 } from '../../lib/cashPaymentEngine';
 import { allocateNextDocumentNumber } from '../../lib/documentNumberingEngine';
+import { escapeHtml } from '../../lib/htmlSanitize';
 
 const MONTHS = ['Baisakh', 'Jestha', 'Asar', 'Shrawan', 'Bhadra', 'Ashwin', 'Kartik', 'Mangsir', 'Poush', 'Magh', 'Falgun', 'Chaitra'];
 
@@ -988,7 +989,7 @@ export default function SimpleStudentLedgerTab({
                     additionalRows += `
                         <tr>
                             <td>
-                                <strong>${item.purpose || 'Other'}</strong>
+                                <strong>${escapeHtml(item.purpose || 'Other')}</strong>
                             </td>
                             <td class="text-right font-mono">NRs. ${amt.toLocaleString(undefined, {minimumFractionDigits: 2})}</td>
                         </tr>
@@ -1015,7 +1016,7 @@ export default function SimpleStudentLedgerTab({
                     discountRows += `
                         <tr>
                             <td>
-                                <strong>${item.purpose || 'Scholarship'}</strong>
+                                <strong>${escapeHtml(item.purpose || 'Scholarship')}</strong>
                             </td>
                             <td class="text-right font-mono" style="color: #b91c1c;">- NRs. ${amt.toLocaleString(undefined, {minimumFractionDigits: 2})}</td>
                         </tr>
@@ -1037,7 +1038,7 @@ export default function SimpleStudentLedgerTab({
             <!DOCTYPE html>
             <html>
             <head>
-                <title>Receipt - ${receiptNo}</title>
+                <title>Receipt - ${escapeHtml(receiptNo)}</title>
                 <style>
                     @media print {
                         @page {
@@ -1110,30 +1111,30 @@ export default function SimpleStudentLedgerTab({
                     </div>
 
                     <div class="receipt-title-bar">
-                        <div class="receipt-title">${customReceiptTitle}</div>
+                        <div class="receipt-title">${escapeHtml(customReceiptTitle)}</div>
                     </div>
 
                     <!-- Student & Bill Info -->
                     <div class="info-grid">
                         <div class="info-item">
                             <span>Receipt / Bill No</span>
-                            <strong class="font-mono" style="color: #1e3a8a;">${receiptNo}</strong>
+                            <strong class="font-mono" style="color: #1e3a8a;">${escapeHtml(receiptNo)}</strong>
                         </div>
                         <div class="info-item" style="text-align: right;">
                             <span>Date (B.S.)</span>
-                            <strong>${date}</strong>
+                            <strong>${escapeHtml(date)}</strong>
                         </div>
                         <div class="info-item">
                             <span>Student Name / Roll</span>
-                            <strong>${student.name} (Roll: ${student.rollNumber || '-'})</strong>
+                            <strong>${escapeHtml(student.name)} (Roll: ${escapeHtml(student.rollNumber || '-')})</strong>
                         </div>
                         <div class="info-item" style="text-align: right;">
                             <span>Class</span>
-                            <strong>Class ${student.class}</strong>
+                            <strong>Class ${escapeHtml(student.class)}</strong>
                         </div>
                         <div class="info-item">
                             <span>Payment Mode</span>
-                            <strong>${breakdown.mode || 'Direct Cash'}</strong>
+                            <strong>${escapeHtml(breakdown.mode || 'Direct Cash')}</strong>
                         </div>
                         <div class="info-item" style="text-align: right;">
                             <span>Monthly Tuition Fee</span>
@@ -1147,7 +1148,7 @@ export default function SimpleStudentLedgerTab({
                         <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 6px;">
                             <div>
                                 <span style="display: block; font-size: 8px; font-weight: bold; color: #d97706; text-transform: uppercase;">Register Book & Page</span>
-                                <strong style="color: #111827;">${ledgerPageNo || 'N/A'}</strong>
+                                <strong style="color: #111827;">${escapeHtml(ledgerPageNo || 'N/A')}</strong>
                             </div>
                             <div>
                                 <span style="display: block; font-size: 8px; font-weight: bold; color: #d97706; text-transform: uppercase;">Registered Amount</span>
@@ -1157,7 +1158,7 @@ export default function SimpleStudentLedgerTab({
                         <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 6px; border-top: 1px dashed #fbd38d; padding-top: 4px;">
                             <div>
                                 <span style="display: block; font-size: 8px; font-weight: bold; color: #d97706; text-transform: uppercase;">Slip Serial</span>
-                                <strong style="color: #111827;">${breakdown.handwrittenReceiptSerial || 'N/A'}</strong>
+                                <strong style="color: #111827;">${escapeHtml(breakdown.handwrittenReceiptSerial || 'N/A')}</strong>
                             </div>
                             <div style="text-align: right;">
                                 <span style="font-size: 9px; font-weight: bold; color: #16a34a;">
@@ -1180,7 +1181,7 @@ export default function SimpleStudentLedgerTab({
                             <tr>
                                 <td>
                                     <strong>Base Fee / Tuition dues</strong><br/>
-                                    <span style="font-size: 11px; color: #6b7280;">Covering tuition duration: ${breakdown.mode || 'Selected duration'}</span>
+                                    <span style="font-size: 11px; color: #6b7280;">Covering tuition duration: ${escapeHtml(breakdown.mode || 'Selected duration')}</span>
                                 </td>
                                 <td class="text-right font-mono">NRs. ${baseAmount.toLocaleString(undefined, {minimumFractionDigits: 2})}</td>
                             </tr>
@@ -1238,14 +1239,14 @@ export default function SimpleStudentLedgerTab({
                     <!-- Remarks -->
                     ${breakdown.remarks ? `
                     <div class="notes-box">
-                        <strong>Notes / Remarks:</strong> ${breakdown.remarks}
+                        <strong>Notes / Remarks:</strong> ${escapeHtml(breakdown.remarks)}
                     </div>
                     ` : ''}
 
                     <!-- Footer -->
                     <div class="footer">
                         <div>
-                            <p style="margin: 0; font-size: 10px; color: #9ca3af; font-family: monospace;">SYSTEM GEN ID: ${receiptNo}</p>
+                            <p style="margin: 0; font-size: 10px; color: #9ca3af; font-family: monospace;">SYSTEM GEN ID: ${escapeHtml(receiptNo)}</p>
                             <p style="margin: 2px 0 0; font-size: 10px; color: #9ca3af; font-family: monospace;">Thank you for your payment!</p>
                         </div>
                         <div class="signature-area">
@@ -1269,7 +1270,7 @@ export default function SimpleStudentLedgerTab({
                 <!DOCTYPE html>
                 <html>
                 <head>
-                    <title>Receipt - ${receiptNo}</title>
+                    <title>Receipt - ${escapeHtml(receiptNo)}</title>
                     <style>
                         body { font-family: sans-serif; padding: 40px; color: #333; line-height: 1.6; }
                         .container { max-width: 600px; margin: 0 auto; border: 1px solid #ccc; padding: 20px; border-radius: 8px; box-shadow: 0 4px 6px -1px rgba(0,0,0,0.1); }
@@ -1291,12 +1292,12 @@ export default function SimpleStudentLedgerTab({
                                  <span class="badge">OFFICIAL RECEIPT</span>
                              </div>
                         </div>
-                        <p><strong>Receipt Number:</strong> ${receiptNo}</p>
-                        <p><strong>Date:</strong> ${date} (BS)</p>
+                        <p><strong>Receipt Number:</strong> ${escapeHtml(receiptNo)}</p>
+                        <p><strong>Date:</strong> ${escapeHtml(date)} (BS)</p>
                         <hr/>
-                        <p><strong>Student Name:</strong> ${student.fullName || student.name} (Class ${student.class || 'N/A'})</p>
-                        <p><strong>Payment Category:</strong> ${breakdown.mode}</p>
-                        ${breakdown.remarks ? `<p><strong>Remarks:</strong> ${breakdown.remarks}</p>` : ''}
+                        <p><strong>Student Name:</strong> ${escapeHtml(student.fullName || student.name)} (Class ${escapeHtml(student.class || 'N/A')})</p>
+                        <p><strong>Payment Category:</strong> ${escapeHtml(breakdown.mode)}</p>
+                        ${breakdown.remarks ? `<p><strong>Remarks:</strong> ${escapeHtml(breakdown.remarks)}</p>` : ''}
                         <hr/>
                         <div class="flex-row"><span>Base/Monthly Fee Total:</span><span>NRs. ${baseAmount.toLocaleString()}</span></div>
                         ${additionalCharge > 0 ? `<div class="flex-row"><span>Additional Charges:</span><span>NRs. ${additionalCharge.toLocaleString()}</span></div>` : ''}
@@ -1522,20 +1523,20 @@ export default function SimpleStudentLedgerTab({
                 : (mRow.totalDue <= 0 && mRow.totalPaid > 0 ? 'FULLY PAID' : (mRow.totalPaid > 0 ? `PARTIAL (${Math.round((mRow.totalPaid / (mRow.totalBilled || 1)) * 100)}%)` : 'UNPAID DUE'));
 
             const statusColor = isWaived ? '#6b21a8' : (mRow.totalDue <= 0 ? '#15803d' : (mRow.totalPaid > 0 ? '#b45309' : '#b91c1c'));
-            const particulars = mRow.feeHeads.map((h: any) => `${h.type} (NRs. ${h.itemBilled.toLocaleString()})`).join(', ');
+            const particulars = mRow.feeHeads.map((h: any) => `${escapeHtml(h.type)} (NRs. ${h.itemBilled.toLocaleString()})`).join(', ');
 
             tableRows += `
                 <tr>
                     <td style="border: 1px solid #d1d5db; padding: 7px 10px; font-weight: bold; text-align: center;">${rowCounter}</td>
                     <td style="border: 1px solid #d1d5db; padding: 7px 10px;">
-                        <strong>${mRow.month}</strong>
+                        <strong>${escapeHtml(mRow.month)}</strong>
                         <div style="font-size: 10px; color: #4b5563; margin-top: 2px;">${particulars}</div>
                     </td>
                     <td style="border: 1px solid #d1d5db; padding: 7px 10px; text-align: right; font-family: monospace;">NRs. ${mRow.totalBilled.toLocaleString()}</td>
                     <td style="border: 1px solid #d1d5db; padding: 7px 10px; text-align: right; font-family: monospace; color: #15803d; font-weight: bold;">NRs. ${mRow.totalPaid.toLocaleString()}</td>
                     <td style="border: 1px solid #d1d5db; padding: 7px 10px; text-align: right; font-family: monospace; color: ${mRow.totalDue > 0 ? '#b91c1c' : '#4b5563'}; font-weight: bold;">NRs. ${mRow.totalDue.toLocaleString()}</td>
-                    <td style="border: 1px solid #d1d5db; padding: 7px 10px; text-align: center; font-size: 10px; font-weight: bold; color: ${statusColor};">${statusLabel}</td>
-                    <td style="border: 1px solid #d1d5db; padding: 7px 10px; font-size: 11px; font-family: monospace; color: #374151;">${mRow.receipts.length > 0 ? mRow.receipts.join(', ') : '-'}</td>
+                    <td style="border: 1px solid #d1d5db; padding: 7px 10px; text-align: center; font-size: 10px; font-weight: bold; color: ${statusColor};">${escapeHtml(statusLabel)}</td>
+                    <td style="border: 1px solid #d1d5db; padding: 7px 10px; font-size: 11px; font-family: monospace; color: #374151;">${mRow.receipts.length > 0 ? escapeHtml(mRow.receipts.join(', ')) : '-'}</td>
                 </tr>
             `;
         });
@@ -1558,13 +1559,13 @@ export default function SimpleStudentLedgerTab({
                 <tr>
                     <td style="border: 1px solid #d1d5db; padding: 7px 10px; font-weight: bold; text-align: center;">${rowCounter}</td>
                     <td style="border: 1px solid #d1d5db; padding: 7px 10px;">
-                        <strong>${f.month}</strong> <span style="font-size: 10px; color: #4b5563;">(${f.type || 'Charge'})</span>
+                        <strong>${escapeHtml(f.month)}</strong> <span style="font-size: 10px; color: #4b5563;">(${escapeHtml(f.type || 'Charge')})</span>
                     </td>
                     <td style="border: 1px solid #d1d5db; padding: 7px 10px; text-align: right; font-family: monospace;">NRs. ${rowTotal.toLocaleString()}</td>
                     <td style="border: 1px solid #d1d5db; padding: 7px 10px; text-align: right; font-family: monospace; color: #15803d; font-weight: bold;">NRs. ${paidAmt.toLocaleString()}</td>
                     <td style="border: 1px solid #d1d5db; padding: 7px 10px; text-align: right; font-family: monospace; color: ${dueAmt > 0 ? '#b91c1c' : '#4b5563'}; font-weight: bold;">NRs. ${dueAmt.toLocaleString()}</td>
-                    <td style="border: 1px solid #d1d5db; padding: 7px 10px; text-align: center; font-size: 10px; font-weight: bold; color: ${statusColor};">${statusLabel}</td>
-                    <td style="border: 1px solid #d1d5db; padding: 7px 10px; font-size: 11px; font-family: monospace; color: #374151;">${f.receiptNo || '-'}</td>
+                    <td style="border: 1px solid #d1d5db; padding: 7px 10px; text-align: center; font-size: 10px; font-weight: bold; color: ${statusColor};">${escapeHtml(statusLabel)}</td>
+                    <td style="border: 1px solid #d1d5db; padding: 7px 10px; font-size: 11px; font-family: monospace; color: #374151;">${escapeHtml(f.receiptNo || '-')}</td>
                 </tr>
             `;
         });
@@ -1576,13 +1577,13 @@ export default function SimpleStudentLedgerTab({
             paymentRows += `
                 <tr>
                     <td style="border: 1px solid #d1d5db; padding: 6px 10px; text-align: center;">${pIdx + 1}</td>
-                    <td style="border: 1px solid #d1d5db; padding: 6px 10px; font-family: monospace;">${tx.date || '-'}</td>
-                    <td style="border: 1px solid #d1d5db; padding: 6px 10px; font-family: monospace; font-weight: bold;">${tx.receiptNo || tx.receipt || '-'}</td>
+                    <td style="border: 1px solid #d1d5db; padding: 6px 10px; font-family: monospace;">${escapeHtml(tx.date || '-')}</td>
+                    <td style="border: 1px solid #d1d5db; padding: 6px 10px; font-family: monospace; font-weight: bold;">${escapeHtml(tx.receiptNo || tx.receipt || '-')}</td>
                     <td style="border: 1px solid #d1d5db; padding: 6px 10px;">
-                        <div>${tx.particulars || 'Fee Collection'}</div>
-                        ${tx.remarks ? `<div style="font-size: 10px; color: #64748b; margin-top: 2px;">${tx.remarks}</div>` : ''}
+                        <div>${escapeHtml(tx.particulars || 'Fee Collection')}</div>
+                        ${tx.remarks ? `<div style="font-size: 10px; color: #64748b; margin-top: 2px;">${escapeHtml(tx.remarks)}</div>` : ''}
                     </td>
-                    <td style="border: 1px solid #d1d5db; padding: 6px 10px; text-align: center; font-size: 10px; font-weight: bold; color: #1e3a8a;">${tx.collectedBy || getOperatorName()}</td>
+                    <td style="border: 1px solid #d1d5db; padding: 6px 10px; text-align: center; font-size: 10px; font-weight: bold; color: #1e3a8a;">${escapeHtml(tx.collectedBy || getOperatorName())}</td>
                     <td style="border: 1px solid #d1d5db; padding: 6px 10px; text-align: center;">
                         <span style="font-size: 9px; font-weight: bold; padding: 2px 6px; border-radius: 4px; background: ${isPartial ? '#fef3c7' : '#dcfce7'}; color: ${isPartial ? '#92400e' : '#166534'};">
                             ${isPartial ? 'PARTIAL PAYMENT' : 'FULL CLEARANCE'}
@@ -1590,7 +1591,7 @@ export default function SimpleStudentLedgerTab({
                     </td>
                     <td style="border: 1px solid #d1d5db; padding: 6px 10px; text-align: right; font-family: monospace; font-weight: bold; color: #15803d;">NRs. ${Number(tx.amount || 0).toLocaleString()}</td>
                     <td style="border: 1px solid #d1d5db; padding: 6px 10px; text-align: right; font-family: monospace; color: #b91c1c;">${tx.remainingDue !== undefined ? `NRs. ${Number(tx.remainingDue).toLocaleString()}` : '-'}</td>
-                    <td style="border: 1px solid #d1d5db; padding: 6px 10px; text-align: center; font-size: 10px; color: #4b5563;">${tx.method || 'Cash'}</td>
+                    <td style="border: 1px solid #d1d5db; padding: 6px 10px; text-align: center; font-size: 10px; color: #4b5563;">${escapeHtml(tx.method || 'Cash')}</td>
                 </tr>
             `;
         });
@@ -1598,7 +1599,7 @@ export default function SimpleStudentLedgerTab({
         printWindow.document.write(`
             <html>
             <head>
-                <title>Audited Fee Statement - ${s.name}</title>
+                <title>Audited Fee Statement - ${escapeHtml(s.name)}</title>
                 <style>
                     body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; padding: 25px; color: #1f2937; line-height: 1.4; }
                     .header { text-align: center; border-bottom: 2px solid #1e3a8a; padding-bottom: 12px; margin-bottom: 16px; }
@@ -1624,13 +1625,13 @@ export default function SimpleStudentLedgerTab({
                 <div style="background: #fdfdfd; border: 1px solid #e5e7eb; border-radius: 6px; padding: 10px 14px; margin-bottom: 12px; font-size: 12px;">
                     <table style="width: 100%; border: none; margin: 0;">
                         <tr style="background: transparent;">
-                            <td style="border: none; padding: 3px 0;"><strong>Student Name:</strong> ${s.name}</td>
-                            <td style="border: none; padding: 3px 0;"><strong>Student ID:</strong> ${s.studentId || s.id || '-'}</td>
-                            <td style="border: none; padding: 3px 0;"><strong>Class &amp; Roll:</strong> Class ${s.class} (Roll: ${s.rollNumber || '-'})</td>
+                            <td style="border: none; padding: 3px 0;"><strong>Student Name:</strong> ${escapeHtml(s.name)}</td>
+                            <td style="border: none; padding: 3px 0;"><strong>Student ID:</strong> ${escapeHtml(s.studentId || s.id || '-')}</td>
+                            <td style="border: none; padding: 3px 0;"><strong>Class &amp; Roll:</strong> Class ${escapeHtml(s.class)} (Roll: ${escapeHtml(s.rollNumber || '-')})</td>
                         </tr>
                         <tr style="background: transparent;">
-                            <td style="border: none; padding: 3px 0;"><strong>Guardian Name:</strong> ${s.guardianName || s.fatherName || '-'}</td>
-                            <td style="border: none; padding: 3px 0;"><strong>Contact:</strong> ${s.guardianPhone || '-'}</td>
+                            <td style="border: none; padding: 3px 0;"><strong>Guardian Name:</strong> ${escapeHtml(s.guardianName || s.fatherName || '-')}</td>
+                            <td style="border: none; padding: 3px 0;"><strong>Contact:</strong> ${escapeHtml(s.guardianPhone || '-')}</td>
                             <td style="border: none; padding: 3px 0;"><strong>Monthly Base Tuition:</strong> NRs. ${(Number(s.monthlyFee || 0)).toLocaleString()}</td>
                         </tr>
                     </table>
@@ -1955,12 +1956,88 @@ export default function SimpleStudentLedgerTab({
                                             >
                                                 <ShieldCheck className="w-3.5 h-3.5 hidden xl:block text-purple-600" /> Audit
                                             </button>
-                                            <button onClick={(e) => { e.stopPropagation(); 
+                                            <button
+                                              type="button"
+                                              onClick={async (e) => {
+                                                e.stopPropagation();
                                                 const rows = getRealisticLedgerRows(student);
-                                                const unpaidMonths = rows.filter((r: any) => r.status === 'due').map((r: any) => r.month);
-                                                window.open(`https://wa.me/977${student.guardianPhone}?text=${encodeURIComponent(`Namaste ${student.guardianName} ji, SHIKSHANTAR ACADEMY Siraha bata suchit garinchhau ki ${student.name} (Class ${student.class}) ko ${unpaidMonths.length > 0 ? unpaidMonths.join(', ') + ' mahina ko ' : ''}fee NRs. ${getStudentDue(student)} baki chha. Kripaya school aaera tirna anurodh chha. Dhanyabad.`)}`, '_blank');
-                                            }} className="bg-white text-gray-700 hover:text-primary border border-gray-200 px-3 py-1.5 rounded-lg text-xs font-bold transition-colors flex items-center gap-1.5 shadow-sm min-w-[75px] justify-center" title="Send WhatsApp Reminder">
-                                              <Bell className="w-3.5 h-3.5 hidden xl:block" /> Remind
+                                                const unpaidMonths = rows
+                                                  .filter((r: any) => r.status === 'due' || r.status === 'partial')
+                                                  .map((r: any) => r.month);
+                                                const dueAmt = getStudentDue(student);
+                                                const targetEmail =
+                                                  student.guardianEmail ||
+                                                  student.parentEmail ||
+                                                  student.email ||
+                                                  '';
+                                                if (!targetEmail) {
+                                                  setSuccessMessage('');
+                                                  setErrorMessage(
+                                                    `Cannot send reminder email for ${student.name}: Parent/Guardian email address is missing in User Management.`
+                                                  );
+                                                  return;
+                                                }
+                                                try {
+                                                  const idToken = await auth.currentUser?.getIdToken();
+                                                  const res = await fetch('/api/fees/send-bill-reminders', {
+                                                    method: 'POST',
+                                                    headers: {
+                                                      'Content-Type': 'application/json',
+                                                      ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+                                                    },
+                                                    body: JSON.stringify({
+                                                      mode: 'fee_reminder',
+                                                      portalUrl: window.location.origin,
+                                                      items: [
+                                                        {
+                                                          studentUid: student.id,
+                                                          studentId: String(
+                                                            student.permanentStudentId ||
+                                                              student.studentId ||
+                                                              student.id ||
+                                                              ''
+                                                          )
+                                                            .toUpperCase()
+                                                            .replace(/[^A-Z0-9]/g, ''),
+                                                          studentName: student.name,
+                                                          className: student.class,
+                                                          rollNumber: student.rollNumber || '',
+                                                          guardianName:
+                                                            student.guardianName || 'आदरणीय अभिभावकज्यू',
+                                                          guardianEmail: targetEmail,
+                                                          guardianPhone: student.guardianPhone || '',
+                                                          billingPeriod:
+                                                            unpaidMonths.length > 0
+                                                              ? unpaidMonths.join(', ')
+                                                              : 'Pending Dues',
+                                                          totalAmount: dueAmt,
+                                                          dueAmount: dueAmt,
+                                                        },
+                                                      ],
+                                                    }),
+                                                  });
+                                                  const data = await res.json().catch(() => ({}));
+                                                  if (!res.ok || !data.success) {
+                                                    throw new Error(
+                                                      data.error || 'Failed to send fee reminder email.'
+                                                    );
+                                                  }
+                                                  setErrorMessage('');
+                                                  setSuccessMessage(
+                                                    `Bilingual Nepali + English Fee Reminder Email sent to ${targetEmail} for ${student.name} (NRs. ${dueAmt.toLocaleString()})!`
+                                                  );
+                                                } catch (err: any) {
+                                                  setSuccessMessage('');
+                                                  setErrorMessage(
+                                                    err.message ||
+                                                      'Failed to dispatch fee reminder email.'
+                                                  );
+                                                }
+                                              }}
+                                              className="bg-white text-indigo-700 hover:bg-indigo-50 border border-indigo-200 px-3 py-1.5 rounded-lg text-xs font-bold transition-colors flex items-center gap-1.5 shadow-sm min-w-[75px] justify-center cursor-pointer"
+                                              title="Send Bilingual Nepali + English Fee Reminder Email to Parent"
+                                            >
+                                              <Bell className="w-3.5 h-3.5 hidden xl:block text-indigo-600" /> Remind
                                             </button>
                                         </div>
                                     </td>

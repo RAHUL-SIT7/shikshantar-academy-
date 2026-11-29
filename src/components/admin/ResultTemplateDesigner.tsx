@@ -23,11 +23,16 @@ import {
   AlignCenter,
   AlignRight,
   Crosshair,
-  Copy
+  Copy,
+  Loader2
 } from 'lucide-react';
 import { doc, getDoc, setDoc, collection, addDoc, getDocs, query, orderBy, limit } from 'firebase/firestore';
 import { db, auth } from '../../firebase';
-import { generatePersonalizedRemark, getSubjectPassMarkDisplay } from '../../lib/personalizedRemarkEngine';
+import { evaluateStudentResultCanonical } from '../../lib/canonicalResultEvaluator';
+import { computeMinPassMarks, NEPAL_CDC_GRADING_SCALE } from '../../lib/nepalGradingEngine';
+import { resolveTemplateFontCss } from '../../lib/reportCardPdfGenerator';
+import { ReportCardTemplate } from './ReportCardTemplate';
+import { ModalPortal } from '../common/ModalPortal';
 
 export interface TemplateElement {
   id: string;
@@ -61,6 +66,7 @@ export interface ResultTemplateConfig {
   updatedAt: string;
   updatedBy: string;
   schoolName: string;
+  schoolMotto?: string;
   schoolAddress: string;
   schoolLogoUrl: string;
   headerLogoSize: number; // px width
@@ -158,29 +164,26 @@ export const DEFAULT_SHIKSHANTAR_TEMPLATE: ResultTemplateConfig = {
   ]
 };
 
-// Sample student data for live template preview
+// Sample student data for live template preview (Nepal CDC 35% compliant — NO fabricated ranks or traits)
 const SAMPLE_PREVIEW_STUDENT = {
   studentName: 'Aarav Sharma',
-  class: '10-A',
+  class: '10',
+  section: 'A',
   rollNo: '04',
-  registrationNo: 'SA-REG-2083-1042',
-  studentId: 'STU-10042',
+  studentId: 'STU-000001',
   academicYear: '2083–2084 B.S.',
   examType: 'First Terminal Examination',
-  totalMarks: 500,
-  percentage: 83.33,
-  gpa: 3.65,
-  grade: 'A',
-  rank: '2',
   subjects: {
-    'Mathematics': { fullMarks: 100, thMarks: 88, prMarks: '-', obtained: 88 },
-    'Science': { fullMarks: 100, thMarks: 58, prMarks: 23, obtained: 81 },
-    'English': { fullMarks: 100, thMarks: 56, prMarks: 22, obtained: 78 },
-    'Nepali': { fullMarks: 100, thMarks: 60, prMarks: 20, obtained: 80 },
-    'Social Studies': { fullMarks: 100, thMarks: 62, prMarks: 21, obtained: 83 },
-    'Computer': { fullMarks: 100, thMarks: 48, prMarks: 42, obtained: 90 }
+    'Mathematics': { hasTh: true, hasPr: false, thFull: 100, prFull: 0, thPass: 35, prPass: 0, fullMarks: 100, thMarks: 88, prMarks: null, obtained: 88 },
+    'Science': { hasTh: true, hasPr: true, thFull: 75, prFull: 25, thPass: computeMinPassMarks(75), prPass: computeMinPassMarks(25), fullMarks: 100, thMarks: 58, prMarks: 23, obtained: 81 },
+    'English': { hasTh: true, hasPr: true, thFull: 75, prFull: 25, thPass: computeMinPassMarks(75), prPass: computeMinPassMarks(25), fullMarks: 100, thMarks: 56, prMarks: 22, obtained: 78 },
+    'Nepali': { hasTh: true, hasPr: true, thFull: 75, prFull: 25, thPass: computeMinPassMarks(75), prPass: computeMinPassMarks(25), fullMarks: 100, thMarks: 60, prMarks: 20, obtained: 80 },
+    'Social Studies': { hasTh: true, hasPr: true, thFull: 75, prFull: 25, thPass: computeMinPassMarks(75), prPass: computeMinPassMarks(25), fullMarks: 100, thMarks: 62, prMarks: 21, obtained: 83 },
+    'Computer': { hasTh: true, hasPr: true, thFull: 50, prFull: 50, thPass: computeMinPassMarks(50), prPass: computeMinPassMarks(50), fullMarks: 100, thMarks: 42, prMarks: 44, obtained: 86 }
   }
 };
+
+const SAMPLE_PREVIEW_EVALUATION = evaluateStudentResultCanonical(SAMPLE_PREVIEW_STUDENT);
 
 export function ResultTemplateDesigner({ setStatus, userRole }: { setStatus: (s: any) => void; userRole: string }) {
   const [template, setTemplate] = useState<ResultTemplateConfig>(DEFAULT_SHIKSHANTAR_TEMPLATE);
@@ -190,6 +193,7 @@ export function ResultTemplateDesigner({ setStatus, userRole }: { setStatus: (s:
   const [isActivating, setIsActivating] = useState(false);
   const [historyList, setHistoryList] = useState<any[]>([]);
   const [showHistoryModal, setShowHistoryModal] = useState(false);
+  const [showRestoreConfirmModal, setShowRestoreConfirmModal] = useState(false);
 
   // Load Active Template on mount
   useEffect(() => {
@@ -224,7 +228,7 @@ export function ResultTemplateDesigner({ setStatus, userRole }: { setStatus: (s:
     try {
       const qSnap = await getDocs(query(collection(db, 'template_versions'), orderBy('updatedAt', 'desc'), limit(10)));
       const list: any[] = [];
-      qSnap.forEach(d => list.push({ id: d.id, ...d.data() }));
+      qSnap.forEach(d => list.push({ id: d.id, ...d.data(), docId: d.id }));
       setHistoryList(list);
       setShowHistoryModal(true);
     } catch (e) {
@@ -337,35 +341,33 @@ export function ResultTemplateDesigner({ setStatus, userRole }: { setStatus: (s:
     }
   };
 
-  // Activate Template as Authoritative Official Template
+  // Activate Template as Authoritative Official Template via Trusted Server API (with Audit Log)
   const handleActivateTemplate = async () => {
     setIsActivating(true);
     try {
-      const nextVersionNum = (template.versionNumber || 1) + 1;
-      const activeTemplate = {
-        ...template,
-        versionNumber: nextVersionNum,
-        versionName: `v${nextVersionNum}.0 Official Template`,
-        isActive: true,
-        updatedAt: new Date().toISOString(),
-        updatedBy: auth.currentUser?.displayName || (userRole === 'admin' ? 'Admin' : 'Teacher')
-      };
-
-      // Set authoritative settings document
-      await setDoc(doc(db, 'settings', 'result_template'), activeTemplate);
-
-      // Record version history safely
-      try {
-        await addDoc(collection(db, 'template_versions'), {
-          ...activeTemplate,
-          isDraft: false
-        });
-      } catch (verErr) {
-        console.warn('Could not record template version history:', verErr);
+      const idToken = await auth.currentUser?.getIdToken();
+      if (!idToken) {
+        throw new Error('Authentication required. Please sign in as Admin.');
       }
 
-      setTemplate(activeTemplate);
-      setStatus({ type: 'success', message: `Activated ${activeTemplate.versionName}! All report cards will now use this active template.` });
+      const res = await fetch('/api/templates/activate', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`
+        },
+        body: JSON.stringify({ template })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Server rejected template activation.');
+      }
+
+      setTemplate(data.template);
+      setStatus({
+        type: 'success',
+        message: `Activated ${data.template.versionName}! Future published report cards will use this template (historical published snapshots remain preserved).`
+      });
     } catch (e: any) {
       setStatus({ type: 'error', message: 'Failed to activate template: ' + (e.message || String(e)) });
     } finally {
@@ -373,50 +375,40 @@ export function ResultTemplateDesigner({ setStatus, userRole }: { setStatus: (s:
     }
   };
 
-  // Restore Default Shikshantar Marksheet
+  // Restore Default Shikshantar Marksheet (in-app modal confirmation — no window.confirm)
   const handleRestoreDefault = () => {
-    if (window.confirm('Restore official Shikshantar Academy default marksheet template? Any custom visual modifications will be reset.')) {
-      setTemplate(DEFAULT_SHIKSHANTAR_TEMPLATE);
-      setSelectedElementId('el-header');
-      setStatus({ type: 'success', message: 'Restored official Shikshantar Academy marksheet template.' });
-    }
+    setShowRestoreConfirmModal(true);
   };
 
-  // Evaluate dynamic field tokens for preview safely
+  const confirmRestoreDefault = () => {
+    setTemplate(DEFAULT_SHIKSHANTAR_TEMPLATE);
+    setSelectedElementId('el-header');
+    setShowRestoreConfirmModal(false);
+    setStatus({ type: 'success', message: 'Restored official Shikshantar Academy marksheet template.' });
+  };
+
+  // Evaluate dynamic field tokens for preview safely using canonical evaluator
   const evaluateFieldToken = (tokenStr?: string) => {
     if (!tokenStr) return '';
-    let res = tokenStr;
     const s = SAMPLE_PREVIEW_STUDENT;
+    const ev = SAMPLE_PREVIEW_EVALUATION;
 
-    // Safe automated remark evaluation using personalizedRemarkEngine
-    const remarkObj = generatePersonalizedRemark({
-      studentName: s.studentName,
-      class: s.class,
-      percentage: s.percentage,
-      grade: s.grade,
-      subjects: s.subjects
-    });
-
-    const remarkAny: any = remarkObj;
-    const remarkText = remarkAny?.fullText || remarkAny?.formattedText || remarkAny?.text || 'Demonstrates exceptional diligence and consistent academic performance across all subject areas.';
-
-    res = res.replace('{studentName}', s.studentName || '');
-    res = res.replace('{class}', s.class || '');
-    res = res.replace('{rollNo}', s.rollNo || '');
-    res = res.replace('{registrationNo}', s.registrationNo || '');
-    res = res.replace('{studentId}', s.studentId || '');
-    res = res.replace('{academicYear}', s.academicYear || '');
-    res = res.replace('{examType}', s.examType || '');
-    res = res.replace('{totalMarks}', String(s.totalMarks || 0));
-    res = res.replace('{percentage}', `${s.percentage || 0}%`);
-    res = res.replace('{gpa}', (s.gpa || 0).toFixed(2));
-    res = res.replace('{grade}', s.grade || '');
-    res = res.replace('{rank}', `#${s.rank || '-'}`);
-    res = res.replace('{schoolName}', template.schoolName || 'SHIKSHANTAR ACADEMY');
-    res = res.replace('{schoolAddress}', template.schoolAddress || '');
-    res = res.replace('{automatedRemarks}', remarkText);
-
-    return res;
+    return tokenStr
+      .replace(/\{studentName\}/g, s.studentName || '')
+      .replace(/\{class\}/g, s.class || '')
+      .replace(/\{rollNo\}/g, s.rollNo || '')
+      .replace(/\{registrationNo\}/g, s.studentId || '')
+      .replace(/\{studentId\}/g, s.studentId || '')
+      .replace(/\{academicYear\}/g, s.academicYear || '')
+      .replace(/\{examType\}/g, s.examType || '')
+      .replace(/\{totalMarks\}/g, `${ev.totalObtained}/${ev.totalFullMarks}`)
+      .replace(/\{percentage\}/g, ev.percentageDisplay)
+      .replace(/\{gpa\}/g, ev.gpaDisplay)
+      .replace(/\{grade\}/g, ev.overallGrade)
+      .replace(/\{rank\}/g, '-')
+      .replace(/\{schoolName\}/g, (template.schoolName || 'SHIKSHANTAR ACADEMY').toUpperCase())
+      .replace(/\{schoolAddress\}/g, template.schoolAddress || '')
+      .replace(/\{automatedRemarks\}/g, ev.personalizedRemark || '');
   };
 
   // Render Selection Handles Box around active canvas element
@@ -451,9 +443,10 @@ export function ResultTemplateDesigner({ setStatus, userRole }: { setStatus: (s:
         {/* Action Buttons */}
         <div className="flex flex-wrap items-center gap-2">
           <button
+            type="button"
             onClick={() => setIsPreviewActive(!isPreviewActive)}
-            className={`px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all ${
-              isPreviewActive ? 'bg-purple-600 text-white shadow-sm' : 'bg-gray-100 text-gray-700 hover:bg-gray-200'
+            className={`erp-btn px-3.5 py-2 rounded-xl text-xs font-bold gap-1.5 cursor-pointer ${
+              isPreviewActive ? 'erp-btn-primary' : 'erp-btn-secondary'
             }`}
           >
             <Eye className="w-4 h-4" />
@@ -461,37 +454,43 @@ export function ResultTemplateDesigner({ setStatus, userRole }: { setStatus: (s:
           </button>
 
           <button
+            type="button"
             onClick={fetchHistory}
-            className="px-3.5 py-2 rounded-xl bg-gray-100 hover:bg-gray-200 text-gray-700 font-bold text-xs flex items-center gap-1.5 transition-colors"
+            className="erp-btn erp-btn-secondary px-3.5 py-2 rounded-xl font-bold text-xs gap-1.5 cursor-pointer"
           >
             <History className="w-4 h-4" />
             Version History
           </button>
 
           <button
+            type="button"
             onClick={handleRestoreDefault}
-            className="px-3.5 py-2 rounded-xl border border-gray-200 hover:bg-gray-50 text-gray-600 font-bold text-xs flex items-center gap-1.5 transition-colors"
+            className="erp-btn erp-btn-secondary px-3.5 py-2 rounded-xl font-bold text-xs gap-1.5 cursor-pointer"
           >
             <RotateCcw className="w-4 h-4" />
             Restore Default
           </button>
 
           <button
+            type="button"
             onClick={handleSaveDraft}
-            disabled={isSaving}
-            className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs flex items-center gap-1.5 shadow-sm transition-all disabled:opacity-50"
+            disabled={isSaving || isActivating}
+            aria-busy={isSaving}
+            className="erp-btn erp-btn-primary px-4 py-2 rounded-xl font-bold text-xs gap-1.5 shadow-sm cursor-pointer"
           >
-            <Save className="w-4 h-4" />
-            Save Draft
+            {isSaving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
+            {isSaving ? 'Saving...' : 'Save Draft'}
           </button>
 
           <button
+            type="button"
             onClick={handleActivateTemplate}
-            disabled={isActivating}
-            className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs flex items-center gap-1.5 shadow-md transition-all disabled:opacity-50"
+            disabled={isActivating || isSaving}
+            aria-busy={isActivating}
+            className="erp-btn erp-btn-success px-4 py-2 rounded-xl font-black text-xs gap-1.5 shadow-md cursor-pointer"
           >
-            <Sparkles className="w-4 h-4" />
-            Activate Template
+            {isActivating ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
+            {isActivating ? 'Activating...' : 'Activate Template'}
           </button>
         </div>
       </div>
@@ -507,22 +506,25 @@ export function ResultTemplateDesigner({ setStatus, userRole }: { setStatus: (s:
             </h3>
             <div className="grid grid-cols-2 gap-2">
               <button
+                type="button"
                 onClick={() => handleAddElement('text')}
-                className="p-2.5 bg-gray-50 hover:bg-purple-50 hover:border-purple-200 border border-gray-200 rounded-xl text-xs font-bold text-gray-700 flex items-center gap-2 transition-colors text-left"
+                className="p-2.5 bg-gray-50 hover:bg-purple-50 hover:border-purple-200 border border-gray-200 rounded-xl text-xs font-bold text-gray-700 flex items-center gap-2 transition-colors text-left cursor-pointer"
               >
                 <Type className="w-4 h-4 text-purple-600" />
                 Text Block
               </button>
               <button
+                type="button"
                 onClick={() => handleAddElement('field')}
-                className="p-2.5 bg-gray-50 hover:bg-purple-50 hover:border-purple-200 border border-gray-200 rounded-xl text-xs font-bold text-gray-700 flex items-center gap-2 transition-colors text-left"
+                className="p-2.5 bg-gray-50 hover:bg-purple-50 hover:border-purple-200 border border-gray-200 rounded-xl text-xs font-bold text-gray-700 flex items-center gap-2 transition-colors text-left cursor-pointer"
               >
                 <BookOpen className="w-4 h-4 text-blue-600" />
                 Dynamic Field
               </button>
               <button
+                type="button"
                 onClick={() => handleAddElement('divider')}
-                className="p-2.5 bg-gray-50 hover:bg-purple-50 hover:border-purple-200 border border-gray-200 rounded-xl text-xs font-bold text-gray-700 flex items-center gap-2 transition-colors text-left"
+                className="p-2.5 bg-gray-50 hover:bg-purple-50 hover:border-purple-200 border border-gray-200 rounded-xl text-xs font-bold text-gray-700 flex items-center gap-2 transition-colors text-left cursor-pointer"
               >
                 <Minus className="w-4 h-4 text-amber-600" />
                 Hairline Divider
@@ -533,7 +535,7 @@ export function ResultTemplateDesigner({ setStatus, userRole }: { setStatus: (s:
           {/* School Branding & Header Logo Controls */}
           <div className="bg-white p-5 rounded-2xl border border-gray-200/80 shadow-sm space-y-4">
             <h3 className="text-xs font-black uppercase tracking-wider text-gray-500 flex items-center gap-1.5">
-              <ImageIcon className="w-4 h-4 text-purple-600" /> School Header & Logo
+              <ImageIcon className="w-4 h-4 text-purple-600" /> School Header, Typography &amp; Palette
             </h3>
             <div className="space-y-3 text-xs">
               <div>
@@ -576,6 +578,90 @@ export function ResultTemplateDesigner({ setStatus, userRole }: { setStatus: (s:
                     value={template.headerLogoSize || 96}
                     onChange={e => setTemplate(prev => ({ ...prev, headerLogoSize: parseInt(e.target.value, 10) }))}
                     className="w-full accent-purple-600"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3 pt-1 border-t border-gray-100">
+                <div>
+                  <label className="block text-[11px] font-bold text-gray-600 mb-1">Header Logo Align</label>
+                  <div className="grid grid-cols-2 gap-1">
+                    {(['left', 'center'] as const).map(alignOpt => (
+                      <button
+                        key={alignOpt}
+                        type="button"
+                        onClick={() => setTemplate(prev => ({ ...prev, headerLogoAlign: alignOpt }))}
+                        className={`py-1.5 rounded-lg text-[11px] font-bold capitalize border transition-colors cursor-pointer ${
+                          template.headerLogoAlign === alignOpt
+                            ? 'bg-purple-600 text-white border-purple-600'
+                            : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-gray-100'
+                        }`}
+                      >
+                        {alignOpt}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-gray-600 mb-1">Typography Font</label>
+                  <select
+                    value={template.typography.primaryFont || 'sans-serif'}
+                    onChange={e =>
+                      setTemplate(prev => ({
+                        ...prev,
+                        typography: { ...prev.typography, primaryFont: e.target.value, headerFont: e.target.value }
+                      }))
+                    }
+                    className="w-full px-2.5 py-1.5 border rounded-xl font-bold text-[11px] bg-gray-50 focus:bg-white outline-none"
+                  >
+                    <option value="sans-serif">Sans-Serif (Helvetica)</option>
+                    <option value="serif">Serif (Times)</option>
+                    <option value="monospace">Monospace (Courier)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2 pt-1">
+                <div>
+                  <label className="block text-[10px] font-bold text-gray-600 mb-1">Primary Color</label>
+                  <input
+                    type="color"
+                    value={template.typography.primaryColor || '#1a2b4c'}
+                    onChange={e =>
+                      setTemplate(prev => ({
+                        ...prev,
+                        typography: { ...prev.typography, primaryColor: e.target.value, accentColor: e.target.value }
+                      }))
+                    }
+                    className="w-full h-8 rounded-lg border border-gray-200 cursor-pointer bg-white p-0.5"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-bold text-gray-600 mb-1">Border Color</label>
+                  <input
+                    type="color"
+                    value={template.typography.borderColor || '#1a2b4c'}
+                    onChange={e =>
+                      setTemplate(prev => ({
+                        ...prev,
+                        typography: { ...prev.typography, borderColor: e.target.value }
+                      }))
+                    }
+                    className="w-full h-8 rounded-lg border border-gray-200 cursor-pointer bg-white p-0.5"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-bold text-gray-600 mb-1">Table Header</label>
+                  <input
+                    type="color"
+                    value={template.typography.pinkHeaderBg || '#f0a4c2'}
+                    onChange={e =>
+                      setTemplate(prev => ({
+                        ...prev,
+                        typography: { ...prev.typography, pinkHeaderBg: e.target.value }
+                      }))
+                    }
+                    className="w-full h-8 rounded-lg border border-gray-200 cursor-pointer bg-white p-0.5"
                   />
                 </div>
               </div>
@@ -763,16 +849,18 @@ export function ResultTemplateDesigner({ setStatus, userRole }: { setStatus: (s:
                 </h3>
                 <div className="flex items-center gap-1">
                   <button
+                    type="button"
                     onClick={() => handleDuplicateElement(selectedElement.id)}
-                    className="p-1 text-gray-400 hover:text-purple-600 transition-colors"
+                    className="p-1 text-gray-400 hover:text-purple-600 transition-colors cursor-pointer"
                     title="Duplicate Element"
                   >
                     <Copy className="w-4 h-4" />
                   </button>
                   {!['el-header', 'el-subject-table', 'el-footer-signatures'].includes(selectedElement.id) && (
                     <button
+                      type="button"
                       onClick={() => handleRemoveElement(selectedElement.id)}
-                      className="p-1 text-gray-400 hover:text-rose-600 transition-colors"
+                      className="p-1 text-gray-400 hover:text-rose-600 transition-colors cursor-pointer"
                       title="Delete Element"
                     >
                       <Trash2 className="w-4 h-4" />
@@ -834,29 +922,118 @@ export function ResultTemplateDesigner({ setStatus, userRole }: { setStatus: (s:
                   </div>
                 )}
 
-                {/* Font Size & Weight */}
-                {['text', 'field'].includes(selectedElement.type) && (
-                  <div className="grid grid-cols-2 gap-3 pt-2 border-t border-gray-100">
+                {/* Font Size, Weight, Alignment & Color for Custom Elements */}
+                {['text', 'field', 'divider'].includes(selectedElement.type) && (
+                  <div className="space-y-3 pt-2 border-t border-gray-100">
+                    {['text', 'field'].includes(selectedElement.type) && (
+                      <>
+                        <div className="grid grid-cols-2 gap-3">
+                          <div>
+                            <label className="block text-[10px] font-bold text-gray-500 mb-1">Font Size (px)</label>
+                            <input
+                              type="number"
+                              value={selectedElement.fontSize || 12}
+                              onChange={e => updateSelectedElement('fontSize', parseInt(e.target.value, 10) || 12)}
+                              className="w-full px-2 py-1 border rounded-lg font-mono font-bold text-xs"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[10px] font-bold text-gray-500 mb-1">Font Weight</label>
+                            <select
+                              value={selectedElement.fontWeight || 'bold'}
+                              onChange={e => updateSelectedElement('fontWeight', e.target.value)}
+                              className="w-full px-2 py-1 border rounded-lg font-bold text-xs"
+                            >
+                              <option value="normal">Normal (400)</option>
+                              <option value="bold">Bold (700)</option>
+                              <option value="black">Black (900)</option>
+                            </select>
+                          </div>
+                        </div>
+
+                        <div>
+                          <label className="block text-[10px] font-bold text-gray-500 mb-1">Text Alignment</label>
+                          <div className="grid grid-cols-3 gap-1">
+                            {([
+                              { val: 'left', icon: AlignLeft, title: 'Align Left' },
+                              { val: 'center', icon: AlignCenter, title: 'Align Center' },
+                              { val: 'right', icon: AlignRight, title: 'Align Right' },
+                            ] as const).map(({ val, icon: Icon, title }) => (
+                              <button
+                                key={val}
+                                type="button"
+                                title={title}
+                                onClick={() => updateSelectedElement('textAlign', val)}
+                                className={`py-1.5 rounded-lg border flex items-center justify-center transition-colors cursor-pointer ${
+                                  (selectedElement.textAlign || 'left') === val
+                                    ? 'bg-purple-600 text-white border-purple-600'
+                                    : 'bg-gray-50 text-gray-600 border-gray-200 hover:bg-gray-100'
+                                }`}
+                              >
+                                <Icon className="w-3.5 h-3.5" />
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      </>
+                    )}
+
                     <div>
-                      <label className="block text-[10px] font-bold text-gray-500 mb-1">Font Size (px)</label>
+                      <label className="block text-[10px] font-bold text-gray-500 mb-1">Element Color</label>
                       <input
-                        type="number"
-                        value={selectedElement.fontSize || 12}
-                        onChange={e => updateSelectedElement('fontSize', parseInt(e.target.value, 10) || 12)}
-                        className="w-full px-2 py-1 border rounded-lg font-mono font-bold text-xs"
+                        type="color"
+                        value={selectedElement.color || template.typography.primaryColor || '#1a2b4c'}
+                        onChange={e => updateSelectedElement('color', e.target.value)}
+                        className="w-full h-8 rounded-lg border border-gray-200 cursor-pointer bg-white p-0.5"
                       />
                     </div>
+
                     <div>
-                      <label className="block text-[10px] font-bold text-gray-500 mb-1">Font Weight</label>
-                      <select
-                        value={selectedElement.fontWeight || 'bold'}
-                        onChange={e => updateSelectedElement('fontWeight', e.target.value)}
-                        className="w-full px-2 py-1 border rounded-lg font-bold text-xs"
-                      >
-                        <option value="normal">Normal (400)</option>
-                        <option value="bold">Bold (700)</option>
-                        <option value="black">Black (900)</option>
-                      </select>
+                      <div className="flex items-center justify-between mb-1">
+                        <label className="text-[10px] font-bold text-gray-500">Custom Coordinates (mm on A4)</label>
+                        {(typeof selectedElement.x === 'number' || typeof selectedElement.y === 'number') && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setTemplate(prev => ({
+                                ...prev,
+                                layoutElements: prev.layoutElements.map(el =>
+                                  el.id === selectedElement.id ? { ...el, x: undefined, y: undefined } : el
+                                ),
+                              }));
+                            }}
+                            className="text-[10px] font-bold text-purple-700 hover:underline cursor-pointer"
+                          >
+                            Reset to Flow
+                          </button>
+                        )}
+                      </div>
+                      <div className="grid grid-cols-2 gap-2">
+                        <input
+                          type="number"
+                          min={15}
+                          max={195}
+                          placeholder="Auto Flow X"
+                          value={typeof selectedElement.x === 'number' ? selectedElement.x : ''}
+                          onChange={e => {
+                            const raw = e.target.value.trim();
+                            updateSelectedElement('x', raw === '' ? undefined : Number(raw));
+                          }}
+                          className="w-full px-2 py-1 border rounded-lg font-mono text-xs"
+                        />
+                        <input
+                          type="number"
+                          min={15}
+                          max={282}
+                          placeholder="Auto Flow Y"
+                          value={typeof selectedElement.y === 'number' ? selectedElement.y : ''}
+                          onChange={e => {
+                            const raw = e.target.value.trim();
+                            updateSelectedElement('y', raw === '' ? undefined : Number(raw));
+                          }}
+                          className="w-full px-2 py-1 border rounded-lg font-mono text-xs"
+                        />
+                      </div>
                     </div>
                   </div>
                 )}
@@ -870,18 +1047,31 @@ export function ResultTemplateDesigner({ setStatus, userRole }: { setStatus: (s:
         </div>
 
         {/* Right Side Live Canvas (8 Cols) */}
-        <div className="lg:col-span-8">
-          <div className="bg-slate-900 p-6 rounded-2xl shadow-xl border border-slate-800 flex justify-center overflow-x-auto">
-            {/* A4 Sheet Canvas Container */}
+        <div className="lg:col-span-8 min-w-0">
+          <div className="bg-slate-900 p-4 sm:p-6 rounded-2xl shadow-xl border border-slate-800 overflow-x-auto">
+            <div className="w-fit mx-auto">
+            {isPreviewActive ? (
+              <div className="shadow-2xl">
+                <ReportCardTemplate student={SAMPLE_PREVIEW_STUDENT} templateOverride={template} />
+              </div>
+            ) : (
+            /* A4 Sheet Canvas Container */
             <div
-              className="bg-white w-[210mm] min-h-[297mm] p-6 shadow-2xl relative flex flex-col font-sans text-gray-900 box-border overflow-hidden select-none"
+              className="bg-white w-[210mm] min-h-[297mm] p-6 shadow-2xl relative flex flex-col text-gray-900 box-border overflow-hidden select-none"
               style={{
+                fontFamily: resolveTemplateFontCss(template.typography.primaryFont),
                 borderColor: template.typography.borderColor
               }}
             >
-              {/* Double Navy Border Frame */}
-              <div className="border-[3px] border-[#1a2b4c] rounded-sm flex-1 flex flex-col p-1 relative z-0 box-border h-full">
-                <div className="border border-[#1a2b4c] rounded-sm flex-1 flex flex-col relative z-0 box-border p-5">
+              {/* Double Border Frame */}
+              <div
+                className="border-[3px] rounded-sm flex-1 flex flex-col p-1 relative z-0 box-border h-full"
+                style={{ borderColor: template.typography.borderColor || '#1a2b4c' }}
+              >
+                <div
+                  className="border rounded-sm flex-1 flex flex-col relative z-0 box-border p-5"
+                  style={{ borderColor: template.typography.borderColor || '#1a2b4c' }}
+                >
                   {/* Watermark Image Layer */}
                   {template.watermark.enabled && (
                     <div
@@ -916,26 +1106,48 @@ export function ResultTemplateDesigner({ setStatus, userRole }: { setStatus: (s:
                         }`}
                       >
                         {selectedElementId === 'el-header' && renderSelectionHandles()}
-                        <div className="flex flex-row justify-between items-center pb-3 border-b-2 border-[#1a2b4c]">
+                        <div
+                          className={`flex ${
+                            template.headerLogoAlign === 'center' ? 'flex-col items-center gap-2' : 'flex-row justify-between items-center'
+                          } pb-3 border-b-2`}
+                          style={{ borderColor: template.typography.borderColor || '#1a2b4c' }}
+                        >
                           <img
                             src={template.schoolLogoUrl}
                             alt="Logo"
                             style={{ width: `${template.headerLogoSize || 96}px`, height: `${template.headerLogoSize || 96}px` }}
-                            className="object-contain"
+                            className="object-contain shrink-0"
                           />
-                          <div className="text-center flex-1 pr-10">
-                            <h1 className="text-3xl font-black text-[#1a2b4c] uppercase tracking-wider mb-1">
+                          <div className={`text-center flex-1 ${template.headerLogoAlign === 'left' ? 'px-4' : ''}`}>
+                            <h1
+                              className="text-3xl font-black uppercase tracking-wider mb-1"
+                              style={{ color: template.typography.primaryColor || '#1a2b4c' }}
+                            >
                               {template.schoolName}
                             </h1>
+                            {template.schoolMotto && (
+                              <p
+                                className="text-[11px] font-serif italic mt-0.5 mb-1"
+                                style={{ color: template.typography.primaryColor || '#1a2b4c' }}
+                              >
+                                &ldquo;{template.schoolMotto}&rdquo;
+                              </p>
+                            )}
                             <h2 className="text-xs font-bold text-gray-600 tracking-widest uppercase mb-1">
                               {template.schoolAddress}
                             </h2>
-                            <div className="inline-block mt-2 bg-[#1a2b4c] text-white px-5 py-1 rounded-full shadow-sm">
+                            <div
+                              className="inline-block mt-2 text-white px-5 py-1 rounded-full shadow-sm"
+                              style={{ backgroundColor: template.typography.primaryColor || '#1a2b4c' }}
+                            >
                               <span className="text-[11px] uppercase tracking-[0.2em] font-bold">
                                 Academic Progress Report
                               </span>
                             </div>
                           </div>
+                          {template.headerLogoAlign === 'left' && (
+                            <div style={{ width: `${Math.min(template.headerLogoSize || 96, 64)}px` }} className="shrink-0" />
+                          )}
                         </div>
                       </div>
                     )}
@@ -951,13 +1163,16 @@ export function ResultTemplateDesigner({ setStatus, userRole }: { setStatus: (s:
                         }`}
                       >
                         {selectedElementId === 'el-exam-heading' && renderSelectionHandles()}
-                        <div className="font-black text-base text-[#1a2b4c] uppercase tracking-widest py-1.5 border border-blue-100 rounded bg-blue-50/30">
-                          {SAMPLE_PREVIEW_STUDENT.examType} - {SAMPLE_PREVIEW_STUDENT.academicYear}
+                        <div
+                          className="font-black text-base uppercase tracking-widest py-1.5 border border-blue-100 rounded bg-blue-50/30"
+                          style={{ color: template.typography.primaryColor || '#1a2b4c' }}
+                        >
+                          {SAMPLE_PREVIEW_STUDENT.examType} — Academic Year {SAMPLE_PREVIEW_STUDENT.academicYear}
                         </div>
                       </div>
                     )}
 
-                    {/* C. Student Info Panel (Structured 2-column) */}
+                    {/* C. Student Info Panel (Structured 2-column — matches ReportCardTemplate & PDF) */}
                     {template.layoutElements.find(e => e.id === 'el-student-info')?.visible !== false && (
                       <div
                         onClick={() => setSelectedElementId('el-student-info')}
@@ -968,27 +1183,42 @@ export function ResultTemplateDesigner({ setStatus, userRole }: { setStatus: (s:
                         }`}
                       >
                         {selectedElementId === 'el-student-info' && renderSelectionHandles()}
-                        <div className="border-[#1a2b4c] border rounded-lg p-3 grid grid-cols-2 gap-y-2 text-xs font-bold uppercase tracking-wide bg-white/80">
-                          <div className="border-r border-[#1a2b4c]/10 pr-2">
-                            Name: <span className="font-bold text-[#1a2b4c] ml-2 text-sm normal-case">{SAMPLE_PREVIEW_STUDENT.studentName}</span>
+                        <div
+                          className="border rounded-lg p-3 grid grid-cols-2 gap-y-2 text-xs font-bold uppercase tracking-wide bg-white/80"
+                          style={{ borderColor: template.typography.borderColor || '#1a2b4c' }}
+                        >
+                          <div className="border-r border-slate-200 pr-2">
+                            Name:{' '}
+                            <span
+                              className="font-bold ml-2 text-sm normal-case"
+                              style={{ color: template.typography.primaryColor || '#1a2b4c' }}
+                            >
+                              {SAMPLE_PREVIEW_STUDENT.studentName}
+                            </span>
                           </div>
                           <div className="pl-4">
-                            Class: <span className="font-bold text-[#1a2b4c] ml-2">{SAMPLE_PREVIEW_STUDENT.class}</span>
+                            Class / Section:{' '}
+                            <span className="font-bold ml-2" style={{ color: template.typography.primaryColor || '#1a2b4c' }}>
+                              {SAMPLE_PREVIEW_STUDENT.class} ({SAMPLE_PREVIEW_STUDENT.section})
+                            </span>
                           </div>
-                          <div className="border-r border-[#1a2b4c]/10 pr-2 pt-2 border-t border-[#1a2b4c]/10">
-                            Regd No: <span className="font-bold text-[#1a2b4c] ml-2">{SAMPLE_PREVIEW_STUDENT.registrationNo}</span>
+                          <div className="border-r border-slate-200 pr-2 pt-2 border-t border-slate-200">
+                            Student ID:{' '}
+                            <span className="font-bold ml-2 font-mono normal-case" style={{ color: template.typography.primaryColor || '#1a2b4c' }}>
+                              {SAMPLE_PREVIEW_STUDENT.studentId}
+                            </span>
                           </div>
-                          <div className="pl-4 pt-2 border-t border-[#1a2b4c]/10">
-                            Roll No: <span className="font-bold text-[#1a2b4c] ml-2">{SAMPLE_PREVIEW_STUDENT.rollNo}</span>
-                          </div>
-                          <div className="col-span-2 pt-2 border-t border-[#1a2b4c]/10 text-gray-600 text-[11px]">
-                            Student ID: <span className="font-bold text-[#1a2b4c] ml-2 font-mono">{SAMPLE_PREVIEW_STUDENT.studentId}</span>
+                          <div className="pl-4 pt-2 border-t border-slate-200">
+                            Roll No:{' '}
+                            <span className="font-bold ml-2" style={{ color: template.typography.primaryColor || '#1a2b4c' }}>
+                              {SAMPLE_PREVIEW_STUDENT.rollNo}
+                            </span>
                           </div>
                         </div>
                       </div>
                     )}
 
-                    {/* D. Subject Marks Table (Pink Header) */}
+                    {/* D. Subject Marks Table */}
                     {template.layoutElements.find(e => e.id === 'el-subject-table')?.visible !== false && (
                       <div
                         onClick={() => setSelectedElementId('el-subject-table')}
@@ -999,30 +1229,42 @@ export function ResultTemplateDesigner({ setStatus, userRole }: { setStatus: (s:
                         }`}
                       >
                         {selectedElementId === 'el-subject-table' && renderSelectionHandles()}
-                        <div className="border border-[#1a2b4c] overflow-hidden rounded-none">
-                          <table className="w-full border-collapse text-[11px] text-[#1a2b4c]">
+                        <div
+                          className="border overflow-hidden rounded-none"
+                          style={{ borderColor: template.typography.borderColor || '#1a2b4c' }}
+                        >
+                          <table
+                            className="w-full border-collapse text-[11px]"
+                            style={{ color: template.typography.primaryColor || '#1a2b4c' }}
+                          >
                             <thead style={{ backgroundColor: template.typography.pinkHeaderBg }}>
                               <tr>
-                                <th className="border border-[#1a2b4c] p-1.5 w-8 text-center" rowSpan={2}>S.N.</th>
-                                <th className="border border-[#1a2b4c] p-1.5 text-left" rowSpan={2}>Subject</th>
-                                <th className="border border-[#1a2b4c] p-1.5 w-16 text-center" rowSpan={2}>Full Mark</th>
-                                <th className="border border-[#1a2b4c] p-1.5 w-16 text-center" rowSpan={2}>Pass Mark</th>
-                                <th className="border border-[#1a2b4c] p-1 text-center" colSpan={2}>Marked Obtained</th>
+                                <th className="border p-1.5 w-8 text-center" style={{ borderColor: template.typography.borderColor || '#1a2b4c' }} rowSpan={2}>S.N.</th>
+                                <th className="border p-1.5 text-left" style={{ borderColor: template.typography.borderColor || '#1a2b4c' }} rowSpan={2}>Subject</th>
+                                <th className="border p-1.5 w-14 text-center" style={{ borderColor: template.typography.borderColor || '#1a2b4c' }} rowSpan={2}>Full Mark</th>
+                                <th className="border p-1.5 w-20 text-center" style={{ borderColor: template.typography.borderColor || '#1a2b4c' }} rowSpan={2}>Pass Mark (35%)</th>
+                                <th className="border p-1 text-center" style={{ borderColor: template.typography.borderColor || '#1a2b4c' }} colSpan={2}>Marks Obtained</th>
+                                <th className="border p-1.5 w-14 text-center" style={{ borderColor: template.typography.borderColor || '#1a2b4c' }} rowSpan={2}>Total</th>
+                                <th className="border p-1.5 w-12 text-center" style={{ borderColor: template.typography.borderColor || '#1a2b4c' }} rowSpan={2}>Grade</th>
                               </tr>
                               <tr>
-                                <th className="border border-[#1a2b4c] p-1 w-16 text-center font-normal text-[10px]">Theory</th>
-                                <th className="border border-[#1a2b4c] p-1 w-16 text-center font-normal text-[10px]">Practical</th>
+                                <th className="border p-1 w-14 text-center font-normal text-[10px]" style={{ borderColor: template.typography.borderColor || '#1a2b4c' }}>Theory</th>
+                                <th className="border p-1 w-14 text-center font-normal text-[10px]" style={{ borderColor: template.typography.borderColor || '#1a2b4c' }}>Practical</th>
                               </tr>
                             </thead>
                             <tbody className="bg-white/80">
-                              {Object.entries(SAMPLE_PREVIEW_STUDENT.subjects).map(([sub, data], i) => (
-                                <tr key={sub}>
-                                  <td className="border border-[#1a2b4c]/50 p-1 text-center">{i + 1}.</td>
-                                  <td className="border border-[#1a2b4c]/50 p-1 font-bold">{sub}</td>
-                                  <td className="border border-[#1a2b4c]/50 p-1 text-center text-[10px]">{data.fullMarks}</td>
-                                  <td className="border border-[#1a2b4c]/50 p-1 text-center text-[10px]">40</td>
-                                  <td className="border border-[#1a2b4c]/50 p-1 text-center font-bold">{data.thMarks}</td>
-                                  <td className="border border-[#1a2b4c]/50 p-1 text-center font-bold text-gray-600">{data.prMarks}</td>
+                              {SAMPLE_PREVIEW_EVALUATION.subjects.map((sub, i) => (
+                                <tr key={sub.subjectName}>
+                                  <td className="border border-slate-300 p-1 text-center">{i + 1}.</td>
+                                  <td className="border border-slate-300 p-1 font-bold">{sub.subjectName}</td>
+                                  <td className="border border-slate-300 p-1 text-center text-[10px]">{sub.totalFullMarks}</td>
+                                  <td className="border border-slate-300 p-1 text-center text-[10px]">
+                                    {sub.hasTh && sub.hasPr ? `${sub.thPassMarks}+${sub.prPassMarks}` : sub.thPassMarks}
+                                  </td>
+                                  <td className="border border-slate-300 p-1 text-center font-bold">{sub.thMarks ?? '-'}</td>
+                                  <td className="border border-slate-300 p-1 text-center font-bold text-gray-600">{sub.hasPr ? (sub.prMarks ?? '-') : 'N/A'}</td>
+                                  <td className="border border-slate-300 p-1 text-center font-bold">{sub.displayObtained}</td>
+                                  <td className="border border-slate-300 p-1 text-center font-black">{sub.finalGrade}</td>
                                 </tr>
                               ))}
                             </tbody>
@@ -1031,7 +1273,7 @@ export function ResultTemplateDesigner({ setStatus, userRole }: { setStatus: (s:
                       </div>
                     )}
 
-                    {/* E. 4 Performance Summary Cards */}
+                    {/* E. Performance Summary Cards (Canonical Nepal CDC — No fabricated Rank) */}
                     {template.layoutElements.find(e => e.id === 'el-summary-cards')?.visible !== false && (
                       <div
                         onClick={() => setSelectedElementId('el-summary-cards')}
@@ -1042,28 +1284,33 @@ export function ResultTemplateDesigner({ setStatus, userRole }: { setStatus: (s:
                         }`}
                       >
                         {selectedElementId === 'el-summary-cards' && renderSelectionHandles()}
-                        <div className="grid grid-cols-4 gap-3">
-                          <div className="border border-[#1a2b4c] rounded-lg p-2 text-center bg-white/90 shadow-sm">
-                            <p className="text-gray-500 text-[9px] font-black uppercase tracking-widest mb-0.5">Total Marks</p>
-                            <p className="text-base font-black text-[#1a2b4c]">{SAMPLE_PREVIEW_STUDENT.totalMarks}</p>
-                          </div>
-                          <div className="border border-[#1a2b4c] rounded-lg p-2 text-center bg-white/90 shadow-sm">
-                            <p className="text-gray-500 text-[9px] font-black uppercase tracking-widest mb-0.5">Percentage</p>
-                            <p className="text-base font-black text-[#1a2b4c]">{SAMPLE_PREVIEW_STUDENT.percentage}%</p>
-                          </div>
-                          <div className="border border-[#1a2b4c] rounded-lg p-2 text-center bg-white/90 shadow-sm">
-                            <p className="text-gray-500 text-[9px] font-black uppercase tracking-widest mb-0.5">Rank</p>
-                            <p className="text-base font-black text-[#1a2b4c]">#{SAMPLE_PREVIEW_STUDENT.rank}</p>
-                          </div>
-                          <div className="border border-[#1a2b4c] rounded-lg p-2 text-center bg-white/90 shadow-sm">
-                            <p className="text-gray-500 text-[9px] font-black uppercase tracking-widest mb-0.5">Final Grade</p>
-                            <p className="text-base font-black text-[#1a2b4c]">{SAMPLE_PREVIEW_STUDENT.grade}</p>
-                          </div>
+                        <div className="grid grid-cols-5 gap-2">
+                          {[
+                            { label: 'Total Marks', val: `${SAMPLE_PREVIEW_EVALUATION.totalObtained}/${SAMPLE_PREVIEW_EVALUATION.totalFullMarks}`, isStatus: false },
+                            { label: 'Percentage', val: SAMPLE_PREVIEW_EVALUATION.percentageDisplay, isStatus: false },
+                            { label: 'GPA (CDC)', val: SAMPLE_PREVIEW_EVALUATION.gpaDisplay, isStatus: false },
+                            { label: 'Final Grade', val: SAMPLE_PREVIEW_EVALUATION.overallGrade, isStatus: false },
+                            { label: 'Status', val: 'PASSED', isStatus: true },
+                          ].map(card => (
+                            <div
+                              key={card.label}
+                              className="border rounded-lg p-2 text-center bg-white/90 shadow-sm"
+                              style={{ borderColor: template.typography.borderColor || '#1a2b4c' }}
+                            >
+                              <p className="text-gray-500 text-[9px] font-black uppercase tracking-widest mb-0.5">{card.label}</p>
+                              <p
+                                className={card.isStatus ? 'text-xs font-black text-emerald-700 mt-1' : 'text-base font-black'}
+                                style={!card.isStatus ? { color: template.typography.primaryColor || '#1a2b4c' } : undefined}
+                              >
+                                {card.val}
+                              </p>
+                            </div>
+                          ))}
                         </div>
                       </div>
                     )}
 
-                    {/* F. Lower Section: Traits & Performance Grade Table */}
+                    {/* F. Lower Section: Assessment & Personalized Remark + Nepal CDC Scale */}
                     {template.layoutElements.find(e => e.id === 'el-lower-section')?.visible !== false && (
                       <div
                         onClick={() => setSelectedElementId('el-lower-section')}
@@ -1075,52 +1322,47 @@ export function ResultTemplateDesigner({ setStatus, userRole }: { setStatus: (s:
                       >
                         {selectedElementId === 'el-lower-section' && renderSelectionHandles()}
                         <div className="flex gap-3">
-                          {/* Left: Behavioral Traits + Remarks */}
-                          <div className="border border-gray-300 rounded-lg overflow-hidden flex-[0.45] flex flex-col bg-white">
-                            <div className="px-3 py-1.5 bg-[#1a2b4c] text-white">
-                              <h3 className="text-[10px] font-black uppercase tracking-widest">Traits & Behavioral</h3>
+                          <div
+                            className="border rounded-lg overflow-hidden flex-[0.45] flex flex-col bg-white"
+                            style={{ borderColor: template.typography.borderColor || '#1a2b4c' }}
+                          >
+                            <div className="px-3 py-1.5 text-white" style={{ backgroundColor: template.typography.primaryColor || '#1a2b4c' }}>
+                              <h3 className="text-[10px] font-black uppercase tracking-widest">Assessment &amp; Remarks</h3>
                             </div>
-                            <div className="p-2.5 flex flex-col justify-between flex-1 text-[10px] space-y-1.5">
-                              <div className="space-y-1">
-                                <div className="flex justify-between border-b pb-0.5"><span className="font-bold">i. CONDUCT</span><span className="font-black">A</span></div>
-                                <div className="flex justify-between border-b pb-0.5"><span className="font-bold">ii. DISCIPLINE</span><span className="font-black">A</span></div>
-                                <div className="flex justify-between border-b pb-0.5"><span className="font-bold">iii. NEATNESS</span><span className="font-black">A</span></div>
-                                <div className="flex justify-between border-b pb-0.5"><span className="font-bold">iv. STUDIES</span><span className="font-black">A</span></div>
+                            <div className="p-2.5 flex flex-col justify-between flex-1 text-[10px] space-y-2">
+                              <div>
+                                <p className="text-[9px] font-bold uppercase text-gray-500 mb-1">Behavioral Traits</p>
+                                <p className="text-[10px] italic text-gray-500">Not recorded for this examination.</p>
                               </div>
                               <div className="pt-2 border-t border-gray-200">
-                                <p className="font-bold text-[#1a2b4c] leading-tight">
-                                  <span className="italic mr-1">Remarks:</span>
-                                  {evaluateFieldToken('{automatedRemarks}')}
+                                <p className="text-[9px] font-bold uppercase text-gray-500 mb-1">Personalized Remark</p>
+                                <p className="font-bold leading-tight" style={{ color: template.typography.primaryColor || '#1a2b4c' }}>
+                                  <strong className="font-extrabold">{SAMPLE_PREVIEW_EVALUATION.personalizedRemark}</strong>
                                 </p>
                               </div>
                             </div>
                           </div>
 
-                          {/* Right: Performance Grade mapping table */}
-                          <div className="border border-[#1a2b4c] rounded-lg overflow-hidden flex-[0.55] flex flex-col bg-white">
+                          <div
+                            className="border rounded-lg overflow-hidden flex-[0.55] flex flex-col bg-white"
+                            style={{ borderColor: template.typography.borderColor || '#1a2b4c' }}
+                          >
                             <table className="w-full text-left text-[9px] border-collapse">
-                              <thead className="bg-[#1a2b4c] text-white font-bold">
+                              <thead className="text-white font-bold" style={{ backgroundColor: template.typography.primaryColor || '#1a2b4c' }}>
                                 <tr>
-                                  <th className="px-2 py-1 uppercase">Performance</th>
+                                  <th className="px-2 py-1 uppercase">Interval (%)</th>
                                   <th className="px-2 py-1 uppercase text-center">Grade</th>
-                                  <th className="px-2 py-1 uppercase text-center">Percentage</th>
+                                  <th className="px-2 py-1 uppercase text-center">GPA</th>
+                                  <th className="px-2 py-1 uppercase">Description</th>
                                 </tr>
                               </thead>
-                              <tbody className="divide-y divide-gray-100 font-bold text-[#1a2b4c]">
-                                {[
-                                  ['Outstanding', 'A+', '90% & above'],
-                                  ['Excellent', 'A', '80% to 89%'],
-                                  ['Very good', 'B+', '70% to 79%'],
-                                  ['Good', 'B', '60% to 69%'],
-                                  ['Satisfactory', 'C+', '50% to 59%'],
-                                  ['Acceptable', 'C', '40% to 49%'],
-                                  ['Basic', 'D', '35% to 39%'],
-                                  ['Non-Graded', 'NG', 'Below 35%']
-                                ].map((row, i) => (
-                                  <tr key={i}>
-                                    <td className="px-2 py-0.5">{row[0]}</td>
-                                    <td className="px-2 py-0.5 text-center font-black">{row[1]}</td>
-                                    <td className="px-2 py-0.5 text-center text-gray-500">{row[2]}</td>
+                              <tbody className="divide-y divide-gray-100 font-bold" style={{ color: template.typography.primaryColor || '#1a2b4c' }}>
+                                {NEPAL_CDC_GRADING_SCALE.map((row) => (
+                                  <tr key={row.grade} className={row.grade === 'NG' ? 'bg-rose-50/50' : ''}>
+                                    <td className="px-2 py-0.5">{row.interval}</td>
+                                    <td className="px-2 py-0.5 text-center font-black">{row.grade}</td>
+                                    <td className="px-2 py-0.5 text-center font-mono">{row.gpa}</td>
+                                    <td className="px-2 py-0.5 text-slate-700">{row.description}</td>
                                   </tr>
                                 ))}
                               </tbody>
@@ -1130,9 +1372,23 @@ export function ResultTemplateDesigner({ setStatus, userRole }: { setStatus: (s:
                       </div>
                     )}
 
-                    {/* Render Custom Dynamic Text/Field elements added by user */}
+                    {/* Render Flow Custom Dynamic Text/Field/Divider elements */}
                     {template.layoutElements
-                      .filter(el => !['el-header', 'el-exam-heading', 'el-student-info', 'el-subject-table', 'el-summary-cards', 'el-lower-section', 'el-footer-signatures'].includes(el.id) && el.visible !== false)
+                      .filter(
+                        el =>
+                          ![
+                            'el-header',
+                            'el-exam-heading',
+                            'el-student-info',
+                            'el-subject-table',
+                            'el-summary-cards',
+                            'el-lower-section',
+                            'el-footer-signatures',
+                          ].includes(el.id) &&
+                          el.visible !== false &&
+                          typeof el.x !== 'number' &&
+                          typeof el.y !== 'number'
+                      )
                       .map(el => {
                         const isSelected = selectedElementId === el.id;
                         return (
@@ -1146,16 +1402,20 @@ export function ResultTemplateDesigner({ setStatus, userRole }: { setStatus: (s:
                             }`}
                           >
                             {isSelected && renderSelectionHandles()}
-                            <div
-                              style={{
-                                fontSize: `${el.fontSize || 12}px`,
-                                fontWeight: el.fontWeight === 'black' ? 900 : el.fontWeight === 'bold' ? 700 : 400,
-                                color: el.color || '#1a2b4c',
-                                textAlign: el.textAlign || 'left'
-                              }}
-                            >
-                              {el.type === 'field' ? evaluateFieldToken(el.fieldToken) : el.content}
-                            </div>
+                            {el.type === 'divider' ? (
+                              <hr className="border-t" style={{ borderColor: el.color || template.typography.borderColor || '#1a2b4c' }} />
+                            ) : (
+                              <div
+                                style={{
+                                  fontSize: `${el.fontSize || 12}px`,
+                                  fontWeight: el.fontWeight === 'black' ? 900 : el.fontWeight === 'bold' ? 700 : 400,
+                                  color: el.color || template.typography.primaryColor || '#1a2b4c',
+                                  textAlign: el.textAlign || 'left'
+                                }}
+                              >
+                                {el.type === 'field' ? evaluateFieldToken(el.fieldToken) : el.content}
+                              </div>
+                            )}
                           </div>
                         );
                       })}
@@ -1176,17 +1436,17 @@ export function ResultTemplateDesigner({ setStatus, userRole }: { setStatus: (s:
                         {selectedElementId === 'el-footer-signatures' && renderSelectionHandles()}
                         <div className="flex justify-between items-end px-4 pt-4 border-t border-gray-200">
                           <div className="text-center">
-                            <div className="text-[10px] font-bold text-gray-500">2083/08/15</div>
-                            <div className="w-28 border-b-2 border-[#1a2b4c] my-1" />
-                            <div className="text-[9px] font-black uppercase text-[#1a2b4c]">Date</div>
+                            <div className="text-[10px] font-bold" style={{ color: template.typography.primaryColor || '#1a2b4c' }}>2083/08/15</div>
+                            <div className="w-28 border-b-2 my-1" style={{ borderColor: template.typography.borderColor || '#1a2b4c' }} />
+                            <div className="text-[9px] font-black uppercase" style={{ color: template.typography.primaryColor || '#1a2b4c' }}>Date of Issue</div>
                           </div>
                           <div className="text-center">
-                            <div className="w-28 border-b-2 border-[#1a2b4c] my-1 mt-4" />
-                            <div className="text-[9px] font-black uppercase text-[#1a2b4c]">Class Teacher</div>
+                            <div className="w-28 border-b-2 my-1 mt-4" style={{ borderColor: template.typography.borderColor || '#1a2b4c' }} />
+                            <div className="text-[9px] font-black uppercase" style={{ color: template.typography.primaryColor || '#1a2b4c' }}>Class Teacher</div>
                           </div>
                           <div className="text-center">
-                            <div className="w-28 border-b-2 border-[#1a2b4c] my-1 mt-4" />
-                            <div className="text-[9px] font-black uppercase text-[#1a2b4c]">Principal Stamp</div>
+                            <div className="w-28 border-b-2 my-1 mt-4" style={{ borderColor: template.typography.borderColor || '#1a2b4c' }} />
+                            <div className="text-[9px] font-black uppercase" style={{ color: template.typography.primaryColor || '#1a2b4c' }}>Principal</div>
                           </div>
                         </div>
                       </div>
@@ -1194,6 +1454,70 @@ export function ResultTemplateDesigner({ setStatus, userRole }: { setStatus: (s:
                   </div>
                 </div>
               </div>
+
+              {/* Positioned Custom Elements (x / y mm coordinates) */}
+              {template.layoutElements
+                .filter(
+                  el =>
+                    ![
+                      'el-header',
+                      'el-exam-heading',
+                      'el-student-info',
+                      'el-subject-table',
+                      'el-summary-cards',
+                      'el-lower-section',
+                      'el-footer-signatures',
+                    ].includes(el.id) &&
+                    el.visible !== false &&
+                    (typeof el.x === 'number' || typeof el.y === 'number')
+                )
+                .map(el => {
+                  const isSelected = selectedElementId === el.id;
+                  const px = Math.max(15, Math.min(195, Number(el.x ?? 17)));
+                  const py = Math.max(15, Math.min(282, Number(el.y ?? 240)));
+                  const transformX =
+                    el.textAlign === 'center' ? '-50%' : el.textAlign === 'right' ? '-100%' : '0%';
+                  return (
+                    <div
+                      key={el.id}
+                      onClick={() => setSelectedElementId(el.id)}
+                      className={`absolute z-20 cursor-pointer p-1 rounded border-2 whitespace-nowrap ${
+                        isSelected
+                          ? 'border-purple-600 ring-2 ring-purple-600 bg-purple-50/30'
+                          : 'border-transparent hover:border-purple-300'
+                      }`}
+                      style={{
+                        left: `${px}mm`,
+                        top: `${py}mm`,
+                        transform: `translateX(${transformX})`,
+                      }}
+                    >
+                      {isSelected && renderSelectionHandles()}
+                      {el.type === 'divider' ? (
+                        <hr
+                          className="border-t"
+                          style={{
+                            width: `${Math.max(10, Math.min(180, Number(el.width || 60)))}mm`,
+                            borderColor: el.color || template.typography.borderColor || '#1a2b4c',
+                          }}
+                        />
+                      ) : (
+                        <div
+                          style={{
+                            fontSize: `${el.fontSize || 12}px`,
+                            fontWeight: el.fontWeight === 'black' ? 900 : el.fontWeight === 'bold' ? 700 : 400,
+                            color: el.color || template.typography.primaryColor || '#1a2b4c',
+                            textAlign: el.textAlign || 'left',
+                          }}
+                        >
+                          {el.type === 'field' ? evaluateFieldToken(el.fieldToken) : el.content}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+            </div>
+            )}
             </div>
           </div>
         </div>
@@ -1201,7 +1525,8 @@ export function ResultTemplateDesigner({ setStatus, userRole }: { setStatus: (s:
 
       {/* 3. Version History Modal */}
       {showHistoryModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-gray-900/60 backdrop-blur-sm animate-fadeIn">
+        <ModalPortal>
+        <div className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-gray-900/60 backdrop-blur-sm animate-fadeIn">
           <div className="bg-white rounded-2xl shadow-2xl border border-gray-200 w-full max-w-lg p-6 space-y-4">
             <h3 className="text-base font-black text-gray-900 flex items-center gap-2">
               <History className="w-5 h-5 text-purple-600" />
@@ -1212,9 +1537,9 @@ export function ResultTemplateDesigner({ setStatus, userRole }: { setStatus: (s:
             </p>
 
             <div className="max-h-64 overflow-y-auto space-y-2">
-              {historyList.map(item => (
+              {historyList.map((item, idx) => (
                 <div
-                  key={item.id}
+                  key={item.docId || `${item.id}-${idx}`}
                   className="p-3 bg-gray-50 border rounded-xl flex items-center justify-between hover:bg-purple-50 hover:border-purple-200 transition-colors"
                 >
                   <div>
@@ -1225,7 +1550,8 @@ export function ResultTemplateDesigner({ setStatus, userRole }: { setStatus: (s:
                   </div>
                   <button
                     onClick={() => {
-                      setTemplate(item as ResultTemplateConfig);
+                      const { docId: _docId, ...restoredTemplate } = item;
+                      setTemplate(restoredTemplate as ResultTemplateConfig);
                       setShowHistoryModal(false);
                       setStatus({ type: 'success', message: `Restored template snapshot: ${item.versionName || item.id}` });
                     }}
@@ -1250,6 +1576,40 @@ export function ResultTemplateDesigner({ setStatus, userRole }: { setStatus: (s:
             </div>
           </div>
         </div>
+        </ModalPortal>
+      )}
+
+      {/* 4. In-App Restore Default Confirmation Modal (No window.confirm) */}
+      {showRestoreConfirmModal && (
+        <ModalPortal>
+        <div className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-gray-900/60 backdrop-blur-sm">
+          <div className="bg-white rounded-2xl shadow-2xl border border-gray-200 w-full max-w-md p-6 space-y-4">
+            <h3 className="text-base font-black text-gray-900 flex items-center gap-2">
+              <RotateCcw className="w-5 h-5 text-amber-600" />
+              Restore Default Marksheet Template?
+            </h3>
+            <p className="text-xs text-gray-600 leading-relaxed">
+              This resets the visual editor canvas back to the official Shikshantar Academy default template. Previously published student report cards retain their own immutable snapshots.
+            </p>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setShowRestoreConfirmModal(false)}
+                className="px-4 py-2 border border-gray-200 rounded-xl font-bold text-xs text-gray-600 hover:bg-gray-100"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={confirmRestoreDefault}
+                className="px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-xl font-bold text-xs shadow-sm"
+              >
+                Restore Default
+              </button>
+            </div>
+          </div>
+        </div>
+        </ModalPortal>
       )}
     </div>
   );

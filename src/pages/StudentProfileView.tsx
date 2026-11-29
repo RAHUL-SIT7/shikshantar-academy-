@@ -145,7 +145,8 @@ export default function StudentProfileView() {
     );
   }
 
-  const permanentId = student.permanentStudentId || student.studentId || `STU-${student.id.substring(0, 6)}`;
+  const rawPermanentId = student.permanentStudentId || student.studentId || `STU${student.id.substring(0, 6).toUpperCase()}`;
+  const permanentId = String(rawPermanentId).replace(/^(STU)[-_]+/i, 'STU').toUpperCase();
   const emis = student.emisNumber || student.studentEmis || 'N/A';
   const displayClass = student.class ? `Class ${student.class}` : 'Unassigned Class';
   const displaySection = student.section ? `Section ${student.section}` : '';
@@ -294,8 +295,15 @@ export default function StudentProfileView() {
             </div>
 
             <div>
-              <p className="text-[10px] font-black text-slate-400 uppercase tracking-wider mb-1">Permanent Student ID</p>
-              <p className="font-mono font-bold text-blue-600 dark:text-blue-400 text-sm">{permanentId}</p>
+              <p className="text-[10px] font-black text-slate-400 uppercase tracking-wider mb-1">Portal Login User ID (Username)</p>
+              <p className="font-mono font-black text-blue-600 dark:text-blue-400 text-sm select-all">{permanentId}</p>
+            </div>
+
+            <div>
+              <p className="text-[10px] font-black text-slate-400 uppercase tracking-wider mb-1">Issued System Password</p>
+              <p className="font-mono font-black text-emerald-700 dark:text-emerald-400 text-sm select-all">
+                {student.adminIssuedPassword || 'Set / Reset via Edit Profile'}
+              </p>
             </div>
 
             <div>
@@ -304,9 +312,9 @@ export default function StudentProfileView() {
             </div>
 
             <div>
-              <p className="text-[10px] font-black text-slate-400 uppercase tracking-wider mb-1">Account Email</p>
+              <p className="text-[10px] font-black text-slate-400 uppercase tracking-wider mb-1">Parent / Guardian Email</p>
               <p className="font-medium text-slate-800 dark:text-slate-100 flex items-center gap-1.5 truncate">
-                <Mail className="w-3.5 h-3.5 text-slate-400 shrink-0" /> {student.email || 'N/A'}
+                <Mail className="w-3.5 h-3.5 text-slate-400 shrink-0" /> {student.guardianEmail || student.parentEmail || student.email || 'N/A'}
               </p>
             </div>
 

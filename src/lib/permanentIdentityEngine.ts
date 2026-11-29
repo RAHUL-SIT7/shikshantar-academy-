@@ -29,6 +29,54 @@ export function getCurrentBSAcademicYear(academicYearInput?: string): number {
 }
 
 /**
+ * Formats a sequence integer into a 6-character lifetime code:
+ * - 1..999,999 -> '000001'..'999999'
+ * - 1,000,000..3,599,973 -> 'A00001'..'Z99999'
+ * - 3,599,974..10,359,297 -> 'AA0001'..'ZZ9999'
+ * - Beyond -> 6-char uppercase Base-36 (up to 2.17 Billion unique IDs)
+ */
+export function formatLifetimeSequenceCode(seqInput: number): string {
+  const seq = Math.max(1, Math.floor(Number(seqInput) || 1));
+  if (seq <= 999999) {
+    return String(seq).padStart(6, '0');
+  }
+  const phase2Offset = seq - 1000000;
+  const phase2Capacity = 26 * 99999; // 2,599,974
+  if (phase2Offset < phase2Capacity) {
+    const letterIdx = Math.floor(phase2Offset / 99999);
+    const numPart = (phase2Offset % 99999) + 1;
+    const letter = String.fromCharCode(65 + letterIdx);
+    return `${letter}${String(numPart).padStart(5, '0')}`;
+  }
+  const phase3Offset = phase2Offset - phase2Capacity;
+  const phase3Capacity = 26 * 26 * 9999; // 6,759,324
+  if (phase3Offset < phase3Capacity) {
+    const pairIdx = Math.floor(phase3Offset / 9999);
+    const numPart = (phase3Offset % 9999) + 1;
+    const firstLetter = String.fromCharCode(65 + Math.floor(pairIdx / 26));
+    const secondLetter = String.fromCharCode(65 + (pairIdx % 26));
+    return `${firstLetter}${secondLetter}${String(numPart).padStart(4, '0')}`;
+  }
+  return seq.toString(36).toUpperCase().padStart(6, '0').slice(-6);
+}
+
+/**
+ * Strips any hyphen/underscore after STU, TCH, ADM so all IDs render cleanly as STU000001, TCH000001, ADM000001.
+ */
+export function normalizePermanentUserId(rawId?: string | null): string {
+  const trimmed = String(rawId || '').trim();
+  if (!trimmed) return '';
+  const m = trimmed.match(/^(STU|TCH|ADM)[-_]+([A-Z0-9]{4,8})$/i);
+  if (m) {
+    return `${m[1].toUpperCase()}${m[2].toUpperCase()}`;
+  }
+  if (/^(STU|TCH|ADM)[A-Z0-9]{4,8}$/i.test(trimmed)) {
+    return trimmed.toUpperCase();
+  }
+  return trimmed;
+}
+
+/**
  * Scans existing user collections to discover the highest existing sequence counter for seeding.
  */
 async function scanHighestExistingIdentitySeq(prefix: 'STU' | 'TCH' | 'ADM'): Promise<number> {
@@ -41,8 +89,8 @@ async function scanHighestExistingIdentitySeq(prefix: 'STU' | 'TCH' | 'ADM'): Pr
       const idToCheck = prefix === 'STU' 
         ? (u.studentId || u.permanentStudentId || '') 
         : prefix === 'TCH' 
-        ? (u.teacherId || u.staffId || '') 
-        : (u.adminId || u.staffId || '');
+        ? (u.teacherId || u.permanentTeacherId || u.staffId || '') 
+        : (u.adminId || u.permanentAdminId || u.staffId || '');
       
       const m = String(idToCheck).trim().match(regex);
       if (m && m[1]) {
@@ -85,7 +133,7 @@ async function scanHighestExistingEnrollmentSeq(bsYear: number): Promise<number>
 
 /**
  * Concurrency-safe atomic generator for Permanent Student ID.
- * Format: STU-000001, STU-000002, STU-000003...
+ * Format: STU000001, STU000002... (auto-overflows to STUA00001, STUAA0001)
  */
 export async function generateNextStudentId(): Promise<string> {
   const seqRef = doc(db, 'document_sequences', 'SEQ_STUDENT');
@@ -102,7 +150,7 @@ export async function generateNextStudentId(): Promise<string> {
       nextSeq = highest + 1;
     }
 
-    const formattedId = `STU-${String(nextSeq).padStart(6, '0')}`;
+    const formattedId = `STU${formatLifetimeSequenceCode(nextSeq)}`;
     
     tx.set(seqRef, {
       prefix: 'STU',
@@ -117,7 +165,7 @@ export async function generateNextStudentId(): Promise<string> {
 
 /**
  * Concurrency-safe atomic generator for Permanent Teacher ID.
- * Format: TCH-000001, TCH-000002, TCH-000003...
+ * Format: TCH000001, TCH000002... (auto-overflows to TCHA00001, TCHAA0001)
  */
 export async function generateNextTeacherId(): Promise<string> {
   const seqRef = doc(db, 'document_sequences', 'SEQ_TEACHER');
@@ -134,7 +182,7 @@ export async function generateNextTeacherId(): Promise<string> {
       nextSeq = highest + 1;
     }
 
-    const formattedId = `TCH-${String(nextSeq).padStart(6, '0')}`;
+    const formattedId = `TCH${formatLifetimeSequenceCode(nextSeq)}`;
     
     tx.set(seqRef, {
       prefix: 'TCH',
@@ -149,7 +197,7 @@ export async function generateNextTeacherId(): Promise<string> {
 
 /**
  * Concurrency-safe atomic generator for Permanent Admin ID.
- * Format: ADM-000001, ADM-000002, ADM-000003...
+ * Format: ADM000001, ADM000002... (auto-overflows to ADMA00001, ADMAA0001)
  */
 export async function generateNextAdminId(): Promise<string> {
   const seqRef = doc(db, 'document_sequences', 'SEQ_ADMIN');
@@ -166,7 +214,7 @@ export async function generateNextAdminId(): Promise<string> {
       nextSeq = highest + 1;
     }
 
-    const formattedId = `ADM-${String(nextSeq).padStart(6, '0')}`;
+    const formattedId = `ADM${formatLifetimeSequenceCode(nextSeq)}`;
     
     tx.set(seqRef, {
       prefix: 'ADM',
@@ -305,18 +353,29 @@ export async function ensurePermanentIdentitiesForExistingUsers(): Promise<{ mig
       const updates: any = {};
 
       if (u.role === 'student') {
-        const hasValidPermanentId = u.permanentStudentId && /^STU-\d{6}$/i.test(u.permanentStudentId);
-        if (!hasValidPermanentId) {
-          if (u.studentId && /^STU-\d{6}$/i.test(u.studentId)) {
-            updates.permanentStudentId = u.studentId.toUpperCase();
-          } else {
-            if (u.studentId && !u.legacyStudentId) {
-              updates.legacyStudentId = u.studentId;
-            }
-            const newStuId = await generateNextStudentId();
-            updates.permanentStudentId = newStuId;
-            updates.studentId = newStuId;
+        const currentStuRaw = String(u.permanentStudentId || u.studentId || '').trim();
+        const isNoDashStu = /^STU[A-Z0-9]{6}$/i.test(currentStuRaw);
+        const isDashedStu = /^STU[-_][A-Z0-9]{6}$/i.test(currentStuRaw);
+
+        if (isNoDashStu) {
+          const cleanId = currentStuRaw.toUpperCase();
+          if (u.permanentStudentId !== cleanId || u.studentId !== cleanId) {
+            updates.permanentStudentId = cleanId;
+            updates.studentId = cleanId;
+            migratedCount++;
           }
+        } else if (isDashedStu) {
+          const cleanId = normalizePermanentUserId(currentStuRaw);
+          updates.permanentStudentId = cleanId;
+          updates.studentId = cleanId;
+          migratedCount++;
+        } else {
+          if (u.studentId && !u.legacyStudentId) {
+            updates.legacyStudentId = u.studentId;
+          }
+          const newStuId = await generateNextStudentId();
+          updates.permanentStudentId = newStuId;
+          updates.studentId = newStuId;
           migratedCount++;
         }
 
@@ -343,8 +402,25 @@ export async function ensurePermanentIdentitiesForExistingUsers(): Promise<{ mig
           }
         }
       } else if (u.role === 'teacher') {
-        const hasValidTeacherId = (u.teacherId && /^TCH-\d{6}$/i.test(u.teacherId)) || (u.permanentTeacherId && /^TCH-\d{6}$/i.test(u.permanentTeacherId));
-        if (!hasValidTeacherId) {
+        const currentTchRaw = String(u.permanentTeacherId || u.teacherId || u.staffId || '').trim();
+        const isNoDashTch = /^TCH[A-Z0-9]{6}$/i.test(currentTchRaw);
+        const isDashedTch = /^TCH[-_][A-Z0-9]{6}$/i.test(currentTchRaw);
+
+        if (isNoDashTch) {
+          const cleanId = currentTchRaw.toUpperCase();
+          if (u.permanentTeacherId !== cleanId || u.teacherId !== cleanId) {
+            updates.permanentTeacherId = cleanId;
+            updates.teacherId = cleanId;
+            updates.staffId = cleanId;
+            migratedCount++;
+          }
+        } else if (isDashedTch) {
+          const cleanId = normalizePermanentUserId(currentTchRaw);
+          updates.permanentTeacherId = cleanId;
+          updates.teacherId = cleanId;
+          updates.staffId = cleanId;
+          migratedCount++;
+        } else {
           const newTchId = await generateNextTeacherId();
           updates.permanentTeacherId = newTchId;
           updates.teacherId = newTchId;
@@ -352,8 +428,25 @@ export async function ensurePermanentIdentitiesForExistingUsers(): Promise<{ mig
           migratedCount++;
         }
       } else if (u.role === 'admin') {
-        const hasValidAdminId = (u.adminId && /^ADM-\d{6}$/i.test(u.adminId)) || (u.permanentAdminId && /^ADM-\d{6}$/i.test(u.permanentAdminId));
-        if (!hasValidAdminId) {
+        const currentAdmRaw = String(u.permanentAdminId || u.adminId || u.staffId || '').trim();
+        const isNoDashAdm = /^ADM[A-Z0-9]{6}$/i.test(currentAdmRaw);
+        const isDashedAdm = /^ADM[-_][A-Z0-9]{6}$/i.test(currentAdmRaw);
+
+        if (isNoDashAdm) {
+          const cleanId = currentAdmRaw.toUpperCase();
+          if (u.permanentAdminId !== cleanId || u.adminId !== cleanId) {
+            updates.permanentAdminId = cleanId;
+            updates.adminId = cleanId;
+            updates.staffId = cleanId;
+            migratedCount++;
+          }
+        } else if (isDashedAdm) {
+          const cleanId = normalizePermanentUserId(currentAdmRaw);
+          updates.permanentAdminId = cleanId;
+          updates.adminId = cleanId;
+          updates.staffId = cleanId;
+          migratedCount++;
+        } else {
           const newAdmId = await generateNextAdminId();
           updates.permanentAdminId = newAdmId;
           updates.adminId = newAdmId;

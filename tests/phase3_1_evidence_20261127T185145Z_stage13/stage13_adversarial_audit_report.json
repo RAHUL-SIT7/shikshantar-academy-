@@ -1,0 +1,1025 @@
+{
+  "stage": "STAGE 13 — INDEPENDENT ADVERSARIAL AUDIT & DEEP VERIFICATION",
+  "timestampUtc": "2026-11-27T18:53:25.429Z",
+  "evidenceDirectory": "tests/phase3_1_evidence_20261127T185145Z_stage13",
+  "finalDecision": "CONDITIONALLY ACCEPTED",
+  "baselineIntegrity": {
+    "preHashes": {
+      "serverTs": "341d3b0f7f21326d8ec3d73b133c1075ba523b4b69407e1789f099746e1405ff",
+      "firestoreRules": "f477503ac52142d6d2f947faddf84e338d00e73af8f4fa4afd80a05f044f4579",
+      "packageJson": "b4eeb460015fe1c2d253627b44167e5496293e3f5ce2ca14491935f98abcdebf",
+      "srcTreeSha256": "b139a723cbe1e941b36dadfee96fe59c914134700b4de5243122949a286cd57e",
+      "distBundleSha256": "a2f2b0966497842477a3217c7409065da8b7b1ba87ab7c82cf9aaa08a30a84f1"
+    },
+    "postHashes": {
+      "serverTs": "341d3b0f7f21326d8ec3d73b133c1075ba523b4b69407e1789f099746e1405ff",
+      "firestoreRules": "f477503ac52142d6d2f947faddf84e338d00e73af8f4fa4afd80a05f044f4579",
+      "packageJson": "b4eeb460015fe1c2d253627b44167e5496293e3f5ce2ca14491935f98abcdebf",
+      "srcTreeSha256": "b139a723cbe1e941b36dadfee96fe59c914134700b4de5243122949a286cd57e",
+      "distBundleSha256": "a2f2b0966497842477a3217c7409065da8b7b1ba87ab7c82cf9aaa08a30a84f1"
+    },
+    "sourceUnmodified": true,
+    "productionDataTouched": false,
+    "productionNetworkHits": 0,
+    "externalCommsDispatched": 0,
+    "firestoreInternalAssertionErrors": 0
+  },
+  "stage13AuditSummary": {
+    "totalChecks": 47,
+    "passed": 44,
+    "failed": 3,
+    "blocked": 0,
+    "notTested": 0,
+    "byCategory": {
+      "STRESS": [
+        {
+          "id": "S13-STRESS-01",
+          "status": "PASS"
+        },
+        {
+          "id": "S13-STRESS-02",
+          "status": "PASS"
+        },
+        {
+          "id": "S13-STRESS-03",
+          "status": "PASS"
+        },
+        {
+          "id": "S13-STRESS-04",
+          "status": "PASS"
+        },
+        {
+          "id": "S13-STRESS-05",
+          "status": "PASS"
+        },
+        {
+          "id": "S13-STRESS-06",
+          "status": "PASS"
+        },
+        {
+          "id": "S13-STRESS-07",
+          "status": "FAIL"
+        }
+      ],
+      "SECURITY_AUTH": [
+        {
+          "id": "S13-AUTH-01",
+          "status": "PASS"
+        },
+        {
+          "id": "S13-AUTH-02",
+          "status": "PASS"
+        },
+        {
+          "id": "S13-AUTH-03",
+          "status": "PASS"
+        },
+        {
+          "id": "S13-AUTH-04",
+          "status": "PASS"
+        },
+        {
+          "id": "S13-AUTH-05",
+          "status": "PASS"
+        },
+        {
+          "id": "S13-AUTH-06",
+          "status": "PASS"
+        },
+        {
+          "id": "S13-AUTH-07",
+          "status": "PASS"
+        },
+        {
+          "id": "S13-AUTH-08",
+          "status": "PASS"
+        }
+      ],
+      "ACADEMIC_YEAR": [
+        {
+          "id": "S13-YEAR-01",
+          "status": "PASS"
+        },
+        {
+          "id": "S13-YEAR-02",
+          "status": "PASS"
+        },
+        {
+          "id": "S13-YEAR-03",
+          "status": "PASS"
+        },
+        {
+          "id": "S13-YEAR-04",
+          "status": "PASS"
+        },
+        {
+          "id": "S13-YEAR-05",
+          "status": "PASS"
+        },
+        {
+          "id": "S13-YEAR-07",
+          "status": "PASS"
+        },
+        {
+          "id": "S13-YEAR-06",
+          "status": "PASS"
+        }
+      ],
+      "RESULT_BOUNDARY": [
+        {
+          "id": "S13-RES-01",
+          "status": "PASS"
+        },
+        {
+          "id": "S13-RES-02",
+          "status": "PASS"
+        },
+        {
+          "id": "S13-RES-03",
+          "status": "PASS"
+        },
+        {
+          "id": "S13-RES-04",
+          "status": "PASS"
+        },
+        {
+          "id": "S13-RES-05",
+          "status": "PASS"
+        },
+        {
+          "id": "S13-RES-06",
+          "status": "PASS"
+        },
+        {
+          "id": "S13-RES-07",
+          "status": "PASS"
+        },
+        {
+          "id": "S13-RES-08",
+          "status": "PASS"
+        },
+        {
+          "id": "S13-RES-09",
+          "status": "PASS"
+        },
+        {
+          "id": "S13-RES-10",
+          "status": "PASS"
+        },
+        {
+          "id": "S13-RES-11",
+          "status": "PASS"
+        }
+      ],
+      "HISTORICAL_INTEGRITY": [
+        {
+          "id": "S13-HIST-01",
+          "status": "PASS"
+        },
+        {
+          "id": "S13-HIST-02",
+          "status": "PASS"
+        },
+        {
+          "id": "S13-HIST-03",
+          "status": "PASS"
+        },
+        {
+          "id": "S13-HIST-04",
+          "status": "PASS"
+        },
+        {
+          "id": "S13-HIST-05",
+          "status": "PASS"
+        }
+      ],
+      "PDF_UI": [
+        {
+          "id": "S13-PDF-01",
+          "status": "FAIL"
+        },
+        {
+          "id": "S13-PDF-02",
+          "status": "FAIL"
+        },
+        {
+          "id": "S13-PDF-03",
+          "status": "PASS"
+        },
+        {
+          "id": "S13-PDF-04",
+          "status": "PASS"
+        },
+        {
+          "id": "S13-PDF-05",
+          "status": "PASS"
+        },
+        {
+          "id": "S13-PDF-06",
+          "status": "PASS"
+        }
+      ],
+      "BACKUP_RECOVERY": [
+        {
+          "id": "S13-BACKUP-01",
+          "status": "PASS"
+        },
+        {
+          "id": "S13-BACKUP-02",
+          "status": "PASS"
+        },
+        {
+          "id": "S13-BACKUP-03",
+          "status": "PASS"
+        }
+      ]
+    }
+  },
+  "stage13Checks": [
+    {
+      "id": "S13-STRESS-01",
+      "category": "STRESS",
+      "title": "25 simultaneous promotion requests for the same student and target year",
+      "requirement": "Verify 25 simultaneous POST /api/academic/execute-promotion calls for SA0010 (2083 -> 2084) yield exactly 1 target enrollment with sourceClass preserved.",
+      "status": "PASS",
+      "details": "25 simultaneous requests produced exactly 1 enrollment (ENR-2084-000001), sourceClass='9', promoted=1, skipped=24, failed=0.",
+      "durationMs": 5882
+    },
+    {
+      "id": "S13-STRESS-02",
+      "category": "STRESS",
+      "title": "40 simultaneous promotion requests burst (rate limiter + Firestore lock resilience)",
+      "requirement": "Fire 40 simultaneous POST /api/academic/execute-promotion calls for SA0011 (2083 -> 2084), verifying zero duplicate enrollments and zero corrupted fields even when rateLimiter(30/min) engages.",
+      "status": "PASS",
+      "details": "40 simultaneous requests handled safely: 200 OK=5, 429 Rate-Limited=35; exactly 1 target enrollment (ENR-2084-000002) created with sourceClass='9'.",
+      "durationMs": 3687
+    },
+    {
+      "id": "S13-STRESS-03",
+      "category": "STRESS",
+      "title": "Repeated promotion request with tampered payload does not overwrite original enrollment or source",
+      "requirement": "Repeat promotion for already-promoted SA0010 (2083 -> 2084) with altered currentClass=\"99\", targetClass=\"1\", targetRoll=\"99\" and verify strict immutability.",
+      "status": "PASS",
+      "details": "Repeated tampered promotion returned SKIPPED (skippedCount=1); 2083 source (Class 9 Roll 10) and 2084 target (Class 10 Roll 10, sourceClass='9') untouched.",
+      "durationMs": 418
+    },
+    {
+      "id": "S13-STRESS-04",
+      "category": "STRESS",
+      "title": "Client timeout/abort simulation followed by retry preserves single consistent enrollment",
+      "requirement": "Fire request with immediate AbortController abort (simulating network drop/timeout) and retry identical payload, asserting exactly 1 enrollment.",
+      "status": "PASS",
+      "details": "Post-abort retry yielded HTTP 200 (promoted=0, skipped=1) and exactly 1 consistent target enrollment (ENR-2084-000003).",
+      "durationMs": 385
+    },
+    {
+      "id": "S13-STRESS-05",
+      "category": "STRESS",
+      "title": "Transaction failure rolls back atomically with zero leaked locks or sequence bumps",
+      "requirement": "Submit promotion missing targetClass for SA0003 (PROMOTED) and verify 0 target enrollments, 0 lock docs, and unchanged SEQ_ENR_2084 & /users.",
+      "status": "PASS",
+      "details": "Failed transaction rolled back cleanly: failedCount=1, SEQ_ENR_2084 unchanged (3), 0 lock docs, 0 target enrollments, SA0003 stayed in Class 8.",
+      "durationMs": 66
+    },
+    {
+      "id": "S13-STRESS-06",
+      "category": "STRESS",
+      "title": "Server process restart and retry remains idempotent via persistent Firestore lock",
+      "requirement": "Promote SA0013 (2083 -> 2084), completely restart the backend Express server on port 4174, then retry the same promotion request.",
+      "status": "PASS",
+      "details": "First promotion succeeded (ENR-2084-000004); after full Express server restart, retry cleanly skipped (skippedCount=1) with single enrollment & sourceClass='9' intact.",
+      "durationMs": 2356
+    },
+    {
+      "id": "S13-STRESS-07",
+      "category": "STRESS",
+      "title": "Adversarial cross-request duplicate Roll No. conflict protection in target class/section/year",
+      "requirement": "Promote Student A (SA0010 already occupies Class 10-A Roll 10 in 2084 BS) and test whether a SEPARATE request assigning Student B (SA0003) to Class 10-A Roll 10 is rejected.",
+      "status": "FAIL",
+      "details": "DEFECT FOUND: Cross-request duplicate Roll No. allowed! SA0003 was assigned Class 10 Sec A Roll 10 in 2084 BS even though SA0010 already holds Class 10 Sec A Roll 10 in 2084 BS (2 active enrollments share Roll 10). server.ts checks intra-batch conflicts in batchRollMap (line 5887) but does not validate against existing target-year student_enrollments.",
+      "durationMs": 115,
+      "reproductionSteps": [
+        "1. Promote SA0010 into targetAcademicYear=\"2084\", targetClass=\"10\", targetSection=\"A\", targetRoll=\"10\".",
+        "2. Send a second POST /api/academic/execute-promotion for SA0003 with targetAcademicYear=\"2084\", targetClass=\"10\", targetSection=\"A\", targetRoll=\"10\".",
+        "3. Observe HTTP 200 and 2 enrollments in 2084 BS Class 10-A sharing rollNumber=\"10\"."
+      ],
+      "recommendedFix": "Inside the transaction or pre-transaction target-year check in /api/academic/execute-promotion, load active roll assignments in targetBsYear (excluding the same studentUid) and reject conflicting (targetClass, targetSection, targetRoll) values with HTTP 400 or student failure."
+    },
+    {
+      "id": "S13-AUTH-01",
+      "category": "SECURITY_AUTH",
+      "title": "Missing user UID rejected in promotion",
+      "requirement": "Verify non-existent UID is rejected.",
+      "status": "PASS",
+      "details": "Non-existent studentUid rejected (failedCount=1).",
+      "durationMs": 54
+    },
+    {
+      "id": "S13-AUTH-02",
+      "category": "SECURITY_AUTH",
+      "title": "Deleted user rejected in promotion",
+      "requirement": "Verify deleted student account cannot be promoted.",
+      "status": "PASS",
+      "details": "Deleted student account rejected (failedCount=1, 0 enrollments created).",
+      "durationMs": 63
+    },
+    {
+      "id": "S13-AUTH-03",
+      "category": "SECURITY_AUTH",
+      "title": "User with missing role rejected in promotion",
+      "requirement": "Verify account lacking role field is rejected.",
+      "status": "PASS",
+      "details": "Account with missing role rejected cleanly (failedCount=1, 0 enrollments).",
+      "durationMs": 63
+    },
+    {
+      "id": "S13-AUTH-04",
+      "category": "SECURITY_AUTH",
+      "title": "Teacher attempting promotion rejected HTTP 403",
+      "requirement": "Verify Teacher Bearer token receives HTTP 403 on /api/academic/execute-promotion.",
+      "status": "PASS",
+      "details": "Class Teacher blocked from /api/academic/execute-promotion (HTTP 403 Forbidden).",
+      "durationMs": 13
+    },
+    {
+      "id": "S13-AUTH-05",
+      "category": "SECURITY_AUTH",
+      "title": "Admin account cannot be promoted as student",
+      "requirement": "Verify passing admin-primary-uid (role=\"admin\") as promotion candidate is rejected.",
+      "status": "PASS",
+      "details": "Admin UID rejected from receiving student enrollment (failedCount=1, 0 enrollments).",
+      "durationMs": 44
+    },
+    {
+      "id": "S13-AUTH-06",
+      "category": "SECURITY_AUTH",
+      "title": "Student attempting own or peer promotion rejected HTTP 403",
+      "requirement": "Verify Student Bearer token receives HTTP 403 on /api/academic/execute-promotion.",
+      "status": "PASS",
+      "details": "Student token rejected on both self-promotion and peer-promotion (HTTP 403).",
+      "durationMs": 22
+    },
+    {
+      "id": "S13-AUTH-07",
+      "category": "SECURITY_AUTH",
+      "title": "Manipulated candidate identity fields cannot spoof permanent ID or EMIS",
+      "requirement": "Pass forged studentId=\"SPOOF999\", studentName=\"Fake\", emisNumber=\"FAKE\" for SA0001 and verify server uses authoritative /users/{uid}.",
+      "status": "PASS",
+      "details": "Server ignored forged candidate payload fields and wrote authoritative permanentStudentId='SA0001', studentName='Aarav Shrestha', emisNumber='EMIS-8001'.",
+      "durationMs": 66
+    },
+    {
+      "id": "S13-AUTH-08",
+      "category": "SECURITY_AUTH",
+      "title": "Unauthorized direct Firestore access matrix + L507 rule check",
+      "requirement": "Verify unauthorized client SDK reads/writes on student_enrollments, student_enrollment_locks, audit_logs, resultSummary, and results_secure fail closed.",
+      "status": "PASS",
+      "details": "All 8 unauthorized Firestore direct operations denied cleanly with PERMISSION_DENIED; Student 1 own-enrollment read allowed.",
+      "durationMs": 1107
+    },
+    {
+      "id": "S13-YEAR-01",
+      "category": "ACADEMIC_YEAR",
+      "title": "Same-year transition (2083 -> 2083)",
+      "requirement": "Verify 2083 -> 2083 returns HTTP 400.",
+      "status": "PASS",
+      "details": "2083 -> 2083 rejected with HTTP 400 (INVALID_YEAR_TRANSITION).",
+      "durationMs": 58
+    },
+    {
+      "id": "S13-YEAR-02",
+      "category": "ACADEMIC_YEAR",
+      "title": "Backward transition (2083 -> 2082)",
+      "requirement": "Verify 2083 -> 2082 returns HTTP 400.",
+      "status": "PASS",
+      "details": "2083 -> 2082 rejected with HTTP 400 (INVALID_YEAR_TRANSITION).",
+      "durationMs": 10
+    },
+    {
+      "id": "S13-YEAR-03",
+      "category": "ACADEMIC_YEAR",
+      "title": "Archived source year (2081 -> 2084)",
+      "requirement": "Verify 2081 -> 2084 returns HTTP 403.",
+      "status": "PASS",
+      "details": "2081 -> 2084 rejected with HTTP 403 (ACADEMIC_YEAR_NOT_ACTIVE).",
+      "durationMs": 14
+    },
+    {
+      "id": "S13-YEAR-04",
+      "category": "ACADEMIC_YEAR",
+      "title": "Archived target year (2083 -> 2085 ARCHIVED)",
+      "requirement": "Verify 2083 -> 2085 returns HTTP 403.",
+      "status": "PASS",
+      "details": "2083 -> 2085 rejected with HTTP 403 (TARGET_YEAR_ARCHIVED).",
+      "durationMs": 19
+    },
+    {
+      "id": "S13-YEAR-05",
+      "category": "ACADEMIC_YEAR",
+      "title": "Future source year (2084 -> 2086)",
+      "requirement": "Verify 2084 -> 2086 returns HTTP 403.",
+      "status": "PASS",
+      "details": "2084 -> 2086 rejected with HTTP 403 (ACADEMIC_YEAR_NOT_ACTIVE).",
+      "durationMs": 13
+    },
+    {
+      "id": "S13-YEAR-07",
+      "category": "ACADEMIC_YEAR",
+      "title": "Invalid BS year input (\"2026\" AD)",
+      "requirement": "Verify 2026 -> 2084 returns HTTP 400.",
+      "status": "PASS",
+      "details": "2026 -> 2084 rejected with HTTP 400 (Valid Bikram Sambat (B.S.) source and target academic years are required (e.g., 2083 and 2084).).",
+      "durationMs": 9
+    },
+    {
+      "id": "S13-YEAR-06",
+      "category": "ACADEMIC_YEAR",
+      "title": "Valid forward BS transition (2083 -> 2084)",
+      "requirement": "Verify SA0002 promotes cleanly from 2083 BS (ACTIVE) to 2084 BS.",
+      "status": "PASS",
+      "details": "Valid forward BS promotion 2083 -> 2084 succeeded (HTTP 200, promotedCount=1).",
+      "durationMs": 62
+    },
+    {
+      "id": "S13-RES-01",
+      "category": "RESULT_BOUNDARY",
+      "title": "Exact 35.00% pass vs 34.99% fail boundary across Theory, Practical, and 100-full",
+      "requirement": "Verify 26.25/75, 8.75/25, 35/100 pass (D / 1.6) while 26.24/75, 8.74/25, 34.99/100 fail (NG / 0.0).",
+      "status": "PASS",
+      "details": "Verified exact 35.00% boundary: 26.25/75 + 8.75/25 = D (Pass); 26.24/75 = NG; 8.74/25 = NG; 35/100 = D; 34.99/100 = NG.",
+      "durationMs": 1
+    },
+    {
+      "id": "S13-RES-02",
+      "category": "RESULT_BOUNDARY",
+      "title": "Theory pass + Practical fail (<35%) produces Subject NG and aggregate NG",
+      "requirement": "Verify TH=60/75 + PR=8.5/25 evaluates to theoryGrade=\"A\", practicalGrade=\"NG\", subjectGrade=\"NG\", aggregate GPA=null.",
+      "status": "PASS",
+      "details": "Verified TH=60/75 (A) + PR=8.5/25 (NG) -> subjectGrade=NG, overallStatus=NG, overallGpa=null.",
+      "durationMs": 1
+    },
+    {
+      "id": "S13-RES-03",
+      "category": "RESULT_BOUNDARY",
+      "title": "Practical pass + Theory fail (<35%) produces Subject NG and aggregate NG",
+      "requirement": "Verify TH=26/75 + PR=22/25 evaluates to theoryGrade=\"NG\", practicalGrade=\"A\", subjectGrade=\"NG\", aggregate GPA=null.",
+      "status": "PASS",
+      "details": "Verified TH=26/75 (NG) + PR=22/25 (A) -> subjectGrade=NG, overallStatus=NG, overallGpa=null.",
+      "durationMs": 0
+    },
+    {
+      "id": "S13-RES-04",
+      "category": "RESULT_BOUNDARY",
+      "title": "Zero (0), Absent (AB), and Missing (null) marks preserved distinct through API & Firestore",
+      "requirement": "Save TH=0 / PR=\"AB\" for Student 3, leave Student 3 Science blank (missing), save TH=68/PR=23 for Student 1 & TH=60/PR=8.5 for Student 2.",
+      "status": "PASS",
+      "details": "Verified thMarks=0, prMarks=\"AB\" (isIncomplete=false), and missing Student 3 Science unstored (distinct from 0).",
+      "durationMs": 178
+    },
+    {
+      "id": "S13-RES-05",
+      "category": "RESULT_BOUNDARY",
+      "title": "Marks exceeding full marks rejected (HTTP 400)",
+      "requirement": "Verify 75.5/75 TH and 25.5/25 PR return HTTP 400.",
+      "status": "PASS",
+      "details": "Overflow marks (75.5/75 TH and 25.5/25 PR) both rejected with HTTP 400.",
+      "durationMs": 88
+    },
+    {
+      "id": "S13-RES-06",
+      "category": "RESULT_BOUNDARY",
+      "title": "Negative marks rejected (HTTP 400)",
+      "requirement": "Verify -0.01 TH and -5 PR return HTTP 400.",
+      "status": "PASS",
+      "details": "Negative marks (-0.01, -5) rejected with HTTP 400.",
+      "durationMs": 35
+    },
+    {
+      "id": "S13-RES-07",
+      "category": "RESULT_BOUNDARY",
+      "title": "Incomplete subject submission rejected (HTTP 400)",
+      "requirement": "Attempt submit-subject for Science while Student 3 mark is missing.",
+      "status": "PASS",
+      "details": "Incomplete Science submission blocked with HTTP 400.",
+      "durationMs": 60
+    },
+    {
+      "id": "S13-RES-08",
+      "category": "RESULT_BOUNDARY",
+      "title": "Premature exam approval and publication rejected (HTTP 400)",
+      "requirement": "Attempt approve-exam and publish while exam is still in DRAFT with missing marks.",
+      "status": "PASS",
+      "details": "Premature approve-exam (HTTP 400) and premature publish (HTTP 400) both blocked.",
+      "durationMs": 44
+    },
+    {
+      "id": "S13-RES-09",
+      "category": "RESULT_BOUNDARY",
+      "title": "Unpublish without reason rejected (HTTP 400)",
+      "requirement": "Verify empty and short (<10 chars) unpublish reasons are rejected.",
+      "status": "PASS",
+      "details": "Empty reason and <10 char unpublish reason both rejected with HTTP 400.",
+      "durationMs": 19
+    },
+    {
+      "id": "S13-RES-10",
+      "category": "RESULT_BOUNDARY",
+      "title": "Full unpublish -> correction -> resubmit -> approve -> republish lifecycle",
+      "requirement": "Unpublish SECOND_TERMINAL_8_A_2083, update Student 1 Science TH 64->65, resubmit, re-review, re-approve, and republish.",
+      "status": "PASS",
+      "details": "Unpublished, corrected Science TH 64->65, resubmitted, approved, and republished (SA0001 GPA=3.8, 89%, rank=null).",
+      "durationMs": 684
+    },
+    {
+      "id": "S13-RES-11",
+      "category": "RESULT_BOUNDARY",
+      "title": "Cross-student result access blocked across API and URL tampering",
+      "requirement": "Verify Student 1 querying ?studentId=SA0002 or ?studentId=student-2-uid gets HTTP 403.",
+      "status": "PASS",
+      "details": "Cross-student ?studentId=SA0002 and ?studentId=student-2-uid both rejected with HTTP 403.",
+      "durationMs": 20
+    },
+    {
+      "id": "S13-HIST-01",
+      "category": "HISTORICAL_INTEGRITY",
+      "title": "Historical 2082 & 2083 enrollments remain untouched after stress & result cycles",
+      "requirement": "Verify ENR-2082-000001 and 2083 enrollments retain exact class, section, roll, and bsYear.",
+      "status": "PASS",
+      "details": "Verified 2082 (Class 7 Roll 1) and 2083 (Class 8 Roll 1) enrollments remained untouched.",
+      "durationMs": 11
+    },
+    {
+      "id": "S13-HIST-02",
+      "category": "HISTORICAL_INTEGRITY",
+      "title": "Historical 2082 published result summary & template snapshot untouched",
+      "requirement": "Verify FINAL_TERMINAL_7_A_2082_student-1-uid keeps Rank #1, GPA 4.0, 92%, and 2082 templateSnapshot.",
+      "status": "PASS",
+      "details": "2082 BS published resultSummary & templateSnapshot preserved verbatim (Class 7, Rank #1, GPA 4.0).",
+      "durationMs": 3
+    },
+    {
+      "id": "S13-HIST-03",
+      "category": "HISTORICAL_INTEGRITY",
+      "title": "Permanent student IDs and EMIS numbers identical across users & enrollments",
+      "requirement": "Check SA0001, SA0002, SA0010, SA0011, SA0012, SA0013 across /users and all /student_enrollments.",
+      "status": "PASS",
+      "details": "All permanentStudentId, studentId, and emisNumber fields match 100% across /users and all enrollments.",
+      "durationMs": 169
+    },
+    {
+      "id": "S13-HIST-04",
+      "category": "HISTORICAL_INTEGRITY",
+      "title": "Historical rank preserved while new 2083 results never invent ranks",
+      "requirement": "Confirm 2082 rank=1 preserved while SECOND_TERMINAL_8_A_2083 summaries have rank=null.",
+      "status": "PASS",
+      "details": "2082 historical Rank #1 preserved; new 2083 SECOND_TERMINAL has rank=null (no fabricated ranks).",
+      "durationMs": 12
+    },
+    {
+      "id": "S13-HIST-05",
+      "category": "HISTORICAL_INTEGRITY",
+      "title": "Zero duplicate (studentUid, bsYear) enrollment records across Firestore",
+      "requirement": "Scan entire student_enrollments collection and verify uniqueness of every (studentUid, bsYear) tuple.",
+      "status": "PASS",
+      "details": "Scanned 15 student_enrollments documents: 0 duplicate (studentUid, bsYear) records.",
+      "durationMs": 8
+    },
+    {
+      "id": "S13-PDF-01",
+      "category": "PDF_UI",
+      "title": "PDF geometry check with very long student name (overflow / label collision audit)",
+      "requirement": "Generate report card PDF for a 54-character student name and measure bounding width against Class / Section label position.",
+      "status": "FAIL",
+      "details": "DEFECT FOUND IN PDF LAYOUT: 54-char studentName width is 95.5mm at 9.5pt Bold, exceeding the 58mm column gap between Student Name value (x=47mm) and \"Class / Section:\" label (x=107mm) in src/lib/reportCardPdfGenerator.ts:341 (written unconditionally without maxWidth/truncation/wrapping), colliding with Class/Section.",
+      "durationMs": 79,
+      "evidenceRef": "pdfs/edge_long_name.pdf",
+      "reproductionSteps": [
+        "1. Call buildReportCardPdf with studentName=\"Chandra Bahadur Bishwakarma Adhikari Shrestha Maharjan\".",
+        "2. src/lib/reportCardPdfGenerator.ts:341 calls pdf.text(studentName, contentX + 30, y + 5.8) with no maxWidth/splitTextToSize.",
+        "3. Measured text width (~98mm) extends past x=107mm where \"Class / Section:\" is drawn."
+      ],
+      "recommendedFix": "Apply pdf.splitTextToSize or shrink-to-fit / ellipsis truncation within ~57mm max width on Student Name in src/lib/reportCardPdfGenerator.ts:341."
+    },
+    {
+      "id": "S13-PDF-02",
+      "category": "PDF_UI",
+      "title": "PDF Devanagari / Nepali Unicode script encoding audit",
+      "requirement": "Generate report card PDF containing Nepali Unicode text (\"आरव श्रेष्ठ\") and verify whether jsPDF Helvetica WinAnsi preserves or corrupts Devanagari glyphs.",
+      "status": "FAIL",
+      "details": "DEFECT FOUND IN PDF NEPALI RENDERING: src/lib/reportCardPdfGenerator.ts only maps fonts to built-in WinAnsi PDF Type1 fonts (helvetica, Helvetica, courier, Courier, times, Times, zapfdingbats, ZapfDingbats, symbol, Symbol) with zero embedded Devanagari/Unicode TTF font (no addFont / ToUnicode CMap for U+0900–U+097F). Devanagari strings (\"आरव श्रेष्ठ\") are corrupted/garbled via WinAnsi 8-bit charCode encoding inside the PDF.",
+      "durationMs": 7,
+      "evidenceRef": "pdfs/edge_nepali_unicode.pdf",
+      "reproductionSteps": [
+        "1. Pass Nepali Devanagari text (e.g., studentName=\"आरव श्रेष्ठ\") to buildReportCardPdf().",
+        "2. Inspect resolvePdfFontFamily() in src/lib/reportCardPdfGenerator.ts:36-45 — returns only \"helvetica\" | \"times\" | \"courier\".",
+        "3. Open generated edge_nepali_unicode.pdf: Devanagari glyphs do not render properly in built-in Type1 WinAnsi fonts."
+      ],
+      "recommendedFix": "Bundle and register a Unicode Devanagari-capable TTF font (e.g., NotoSansDevanagari) via jsPDF addFileToVFS/addFont when non-ASCII Devanagari characters are detected, or render via Unicode-capable PDF pipeline."
+    },
+    {
+      "id": "S13-PDF-03",
+      "category": "PDF_UI",
+      "title": "PDF generation with missing optional fields (no regNo, no traits, no templateSnapshot, rank=null)",
+      "requirement": "Verify buildReportCardPdf renders cleanly with empty optional fields and emits no \"undefined\" or \"NaN\" strings.",
+      "status": "PASS",
+      "details": "Minimal optional fields PDF generated cleanly (22356 bytes, valid %PDF header, zero undefined/NaN text objects).",
+      "durationMs": 7,
+      "evidenceRef": "pdfs/edge_missing_optional_fields.pdf"
+    },
+    {
+      "id": "S13-PDF-04",
+      "category": "PDF_UI",
+      "title": "NG vs PASSED report card PDF verification (GPA & Percentage \"-\" rule on NG)",
+      "requirement": "Verify Student 1 PASSED PDF and Student 2 NG PDF render cleanly with exact policy outputs.",
+      "status": "PASS",
+      "details": "Generated valid A4 PDFs for PASSED (24419 bytes) and NG (25447 bytes, NG Failed Subjects box verified).",
+      "durationMs": 82,
+      "evidenceRef": "pdfs/s13_stu2_ng.pdf"
+    },
+    {
+      "id": "S13-PDF-05",
+      "category": "PDF_UI",
+      "title": "Responsive desktop (1440x900) & mobile (390x844) layout audit across Student Result & Admin tabs",
+      "requirement": "Verify zero horizontal overflow, visible action buttons/navigation, and clean rendering on desktop and mobile viewports.",
+      "status": "PASS",
+      "details": "Desktop (1440x900) and Mobile (390x844) rendered with zero horizontal overflow (390px <= 390px) and visible navigation.",
+      "durationMs": 12333,
+      "evidenceRef": "screenshots/s13_mobile_student_result.png"
+    },
+    {
+      "id": "S13-PDF-06",
+      "category": "PDF_UI",
+      "title": "Unauthorized screens in Chromium (/admin and /result?studentId=SA0002 as Student)",
+      "requirement": "Verify Student visiting /admin and /result?studentId=SA0002 is denied/redirected without leaking Admin controls or peer marks.",
+      "status": "PASS",
+      "details": "Student visiting /admin redirected away (/) with zero Admin controls; /result?studentId=SA0002 rendered only own Aarav Shrestha marks with zero Binisha Karki peer data.",
+      "durationMs": 7463,
+      "evidenceRef": "screenshots/s13_student_tamper_result.png"
+    },
+    {
+      "id": "S13-BACKUP-01",
+      "category": "BACKUP_RECOVERY",
+      "title": "Create full emulator JSON backup across all Academic & Result collections",
+      "requirement": "Export all documents plus results_secure/{uid}/records subcollections with SHA-256 integrity hashes to backup_snapshot_emulator.json.",
+      "status": "PASS",
+      "details": "Exported 98 emulator docs across 12 collections/subcollections to backup_snapshot_emulator.json.",
+      "durationMs": 178,
+      "evidenceRef": "backup_snapshot_emulator.json"
+    },
+    {
+      "id": "S13-BACKUP-02",
+      "category": "BACKUP_RECOVERY",
+      "title": "Wipe clean emulator and restore backup snapshot with exact count reconciliation",
+      "requirement": "Clear Firestore emulator completely, restore from backup_snapshot_emulator.json, and assert zero missing or duplicated counts.",
+      "status": "PASS",
+      "details": "Wiped emulator cleanly and restored 100% of collections & subcollections with exact count parity.",
+      "durationMs": 1007
+    },
+    {
+      "id": "S13-BACKUP-03",
+      "category": "BACKUP_RECOVERY",
+      "title": "Post-restore critical field equality, historical results, and enrollment lineage check",
+      "requirement": "Verify restored 2082 historical resultSummary, templateSnapshot, and 2083->2084 sourceEnrollmentId links match identically.",
+      "status": "PASS",
+      "details": "Restored historical 2082 Rank #1, templateSnapshot, 2083->2084 enrollment lineage (sourceEnrollmentId=ENR-2083-000001), and API retrieval (2 results) matched 100%.",
+      "durationMs": 36
+    }
+  ],
+  "discoveredDefects": [
+    {
+      "id": "S13-STRESS-07",
+      "category": "STRESS",
+      "title": "Adversarial cross-request duplicate Roll No. conflict protection in target class/section/year",
+      "details": "DEFECT FOUND: Cross-request duplicate Roll No. allowed! SA0003 was assigned Class 10 Sec A Roll 10 in 2084 BS even though SA0010 already holds Class 10 Sec A Roll 10 in 2084 BS (2 active enrollments share Roll 10). server.ts checks intra-batch conflicts in batchRollMap (line 5887) but does not validate against existing target-year student_enrollments.",
+      "reproductionSteps": [
+        "1. Promote SA0010 into targetAcademicYear=\"2084\", targetClass=\"10\", targetSection=\"A\", targetRoll=\"10\".",
+        "2. Send a second POST /api/academic/execute-promotion for SA0003 with targetAcademicYear=\"2084\", targetClass=\"10\", targetSection=\"A\", targetRoll=\"10\".",
+        "3. Observe HTTP 200 and 2 enrollments in 2084 BS Class 10-A sharing rollNumber=\"10\"."
+      ],
+      "recommendedFix": "Inside the transaction or pre-transaction target-year check in /api/academic/execute-promotion, load active roll assignments in targetBsYear (excluding the same studentUid) and reject conflicting (targetClass, targetSection, targetRoll) values with HTTP 400 or student failure.",
+      "evidenceRef": null
+    },
+    {
+      "id": "S13-PDF-01",
+      "category": "PDF_UI",
+      "title": "PDF geometry check with very long student name (overflow / label collision audit)",
+      "details": "DEFECT FOUND IN PDF LAYOUT: 54-char studentName width is 95.5mm at 9.5pt Bold, exceeding the 58mm column gap between Student Name value (x=47mm) and \"Class / Section:\" label (x=107mm) in src/lib/reportCardPdfGenerator.ts:341 (written unconditionally without maxWidth/truncation/wrapping), colliding with Class/Section.",
+      "reproductionSteps": [
+        "1. Call buildReportCardPdf with studentName=\"Chandra Bahadur Bishwakarma Adhikari Shrestha Maharjan\".",
+        "2. src/lib/reportCardPdfGenerator.ts:341 calls pdf.text(studentName, contentX + 30, y + 5.8) with no maxWidth/splitTextToSize.",
+        "3. Measured text width (~98mm) extends past x=107mm where \"Class / Section:\" is drawn."
+      ],
+      "recommendedFix": "Apply pdf.splitTextToSize or shrink-to-fit / ellipsis truncation within ~57mm max width on Student Name in src/lib/reportCardPdfGenerator.ts:341.",
+      "evidenceRef": "pdfs/edge_long_name.pdf"
+    },
+    {
+      "id": "S13-PDF-02",
+      "category": "PDF_UI",
+      "title": "PDF Devanagari / Nepali Unicode script encoding audit",
+      "details": "DEFECT FOUND IN PDF NEPALI RENDERING: src/lib/reportCardPdfGenerator.ts only maps fonts to built-in WinAnsi PDF Type1 fonts (helvetica, Helvetica, courier, Courier, times, Times, zapfdingbats, ZapfDingbats, symbol, Symbol) with zero embedded Devanagari/Unicode TTF font (no addFont / ToUnicode CMap for U+0900–U+097F). Devanagari strings (\"आरव श्रेष्ठ\") are corrupted/garbled via WinAnsi 8-bit charCode encoding inside the PDF.",
+      "reproductionSteps": [
+        "1. Pass Nepali Devanagari text (e.g., studentName=\"आरव श्रेष्ठ\") to buildReportCardPdf().",
+        "2. Inspect resolvePdfFontFamily() in src/lib/reportCardPdfGenerator.ts:36-45 — returns only \"helvetica\" | \"times\" | \"courier\".",
+        "3. Open generated edge_nepali_unicode.pdf: Devanagari glyphs do not render properly in built-in Type1 WinAnsi fonts."
+      ],
+      "recommendedFix": "Bundle and register a Unicode Devanagari-capable TTF font (e.g., NotoSansDevanagari) via jsPDF addFileToVFS/addFont when non-ASCII Devanagari characters are detected, or render via Unicode-capable PDF pipeline.",
+      "evidenceRef": "pdfs/edge_nepali_unicode.pdf"
+    }
+  ],
+  "securityFindings": [
+    "API & Firestore Rules fail-closed across unauthorized Promotion, Result entry/review/approve/publish/unpublish, student_enrollment_locks (explicitly denied to all client SDKs), and cross-student reads.",
+    "Stage 11/12 CEL note confirmed: firestore.rules match /exams/{examId} allow update (L507) approaches the 1,000-CEL limit on unauthorized teacher fall-through (still fails closed with PERMISSION_DENIED), and match /resultSummary/{summaryId} allow create (L607) requires numeric percentage (blocking client-SDK NG writes while Admin SDK /api/results/publish handles percentage: null)."
+  ],
+  "historicalIntegrityFindings": [
+    "2082 BS historical enrollments (ENR-2082-000001) and 2083 BS source enrollments remained 100% immutable across 25-way/40-way concurrency bursts, server restarts, and result republishing.",
+    "2082 BS published resultSummary & frozen templateSnapshot (Rank #1, motto preserved) remained unchanged; new 2083 exams kept rank=null.",
+    "Zero duplicate (studentUid, bsYear) enrollment records across Firestore after all stress tests and backup recovery."
+  ],
+  "stage12PostAuditRegression": {
+    "evidenceDirectory": "tests/phase3_1_evidence_20261127T185237Z_stage12",
+    "reportPath": "/app/applet/tests/phase3_1_evidence_20261127T185237Z_stage12/stage12_result_acceptance_report.json",
+    "finalDecision": "ACCEPTED FOR RESULT MODULE LOCK",
+    "summary": {
+      "totalUniqueChecks": 45,
+      "passed": 45,
+      "failed": 0,
+      "blocked": 0,
+      "notTested": 0,
+      "firestoreInternalAssertionErrors": 0,
+      "productionNetworkHits": 0,
+      "externalCommsDispatched": 0
+    },
+    "checks": [
+      {
+        "id": "S12-ADMIN-01",
+        "title": "Initialize and manage examinations with idempotency and inactive-year lock",
+        "status": "PASS",
+        "durationMs": 578
+      },
+      {
+        "id": "S12-ADMIN-02",
+        "title": "Configure academic year, class, section, and subjects with 35% Nepal CDC pass marks",
+        "status": "PASS",
+        "durationMs": 304
+      },
+      {
+        "id": "S12-ADMIN-03",
+        "title": "Access Result Preparation in real browser UI (/admin?tab=prep)",
+        "status": "PASS",
+        "durationMs": 6390
+      },
+      {
+        "id": "S12-TCH-01",
+        "title": "Scoped access for Class Teacher and Subject Teacher to assigned classes and subjects only",
+        "status": "PASS",
+        "durationMs": 196
+      },
+      {
+        "id": "S12-TCH-02",
+        "title": "Correct student roster appears for assigned class, section, and academic year",
+        "status": "PASS",
+        "durationMs": 25
+      },
+      {
+        "id": "S12-TCH-05",
+        "title": "Invalid marks are rejected (negative, > fullMarks, non-numeric, simultaneous numeric + AB)",
+        "status": "PASS",
+        "durationMs": 154
+      },
+      {
+        "id": "S12-TCH-09",
+        "title": "Unassigned classes, subjects, and students remain inaccessible across API and Firestore Rules",
+        "status": "PASS",
+        "durationMs": 147
+      },
+      {
+        "id": "S12-TCH-03",
+        "title": "Marks can be entered, saved, and reloaded accurately by assigned Teachers",
+        "status": "PASS",
+        "durationMs": 370
+      },
+      {
+        "id": "S12-TCH-04",
+        "title": "Numeric zero (0), Absent (\"AB\"), and missing (null) marks remain distinct",
+        "status": "PASS",
+        "durationMs": 11
+      },
+      {
+        "id": "S12-ADMIN-06",
+        "title": "Admin sees incomplete and pending subjects and premature approval/publication is blocked",
+        "status": "PASS",
+        "durationMs": 96
+      },
+      {
+        "id": "S12-ADMIN-04",
+        "title": "Admin can enter/complete marks and manage correction requests where authorized",
+        "status": "PASS",
+        "durationMs": 66
+      },
+      {
+        "id": "S12-TCH-07",
+        "title": "Subject submission and multi-teacher notification workflow",
+        "status": "PASS",
+        "durationMs": 241
+      },
+      {
+        "id": "S12-TCH-08",
+        "title": "Teachers cannot review, approve, publish, or unpublish results",
+        "status": "PASS",
+        "durationMs": 42
+      },
+      {
+        "id": "S12-ADMIN-05",
+        "title": "Admin reviews all required teacher submissions",
+        "status": "PASS",
+        "durationMs": 148
+      },
+      {
+        "id": "S12-TCH-06",
+        "title": "Corrections follow the required authorization and audit process",
+        "status": "PASS",
+        "durationMs": 399
+      },
+      {
+        "id": "S12-ADMIN-07",
+        "title": "Approve only complete and valid results without auto-publishing",
+        "status": "PASS",
+        "durationMs": 33
+      },
+      {
+        "id": "S12-STU-02",
+        "title": "Draft and approved-but-unpublished results remain hidden from Students",
+        "status": "PASS",
+        "durationMs": 104
+      },
+      {
+        "id": "S12-ADMIN-08",
+        "title": "Explicit Admin result publication and audit record generation",
+        "status": "PASS",
+        "durationMs": 190
+      },
+      {
+        "id": "S12-ADMIN-09",
+        "title": "Unpublish with mandatory reason (>= 10 chars) and re-publication lifecycle",
+        "status": "PASS",
+        "durationMs": 812
+      },
+      {
+        "id": "S12-ADMIN-10",
+        "title": "Admin can view historical results and current report cards",
+        "status": "PASS",
+        "durationMs": 72
+      },
+      {
+        "id": "S12-ADMIN-11",
+        "title": "Manage applicable result templates while preserving historical template snapshots",
+        "status": "PASS",
+        "durationMs": 38
+      },
+      {
+        "id": "S12-STU-01",
+        "title": "Student can access only their own published results",
+        "status": "PASS",
+        "durationMs": 76
+      },
+      {
+        "id": "S12-STU-03",
+        "title": "Another student records cannot be accessed by changing URLs, IDs, or API parameters",
+        "status": "PASS",
+        "durationMs": 93
+      },
+      {
+        "id": "S12-STU-04",
+        "title": "GPA, percentage, grades, and PASSED status are displayed accurately for Passing Student 1",
+        "status": "PASS",
+        "durationMs": 6405
+      },
+      {
+        "id": "S12-STU-05",
+        "title": "NG result displays GPA and percentage as \"-\" and lists failed subjects",
+        "status": "PASS",
+        "durationMs": 6261
+      },
+      {
+        "id": "S12-STU-06",
+        "title": "PDF report-card download and A4 structure verification",
+        "status": "PASS",
+        "durationMs": 49
+      },
+      {
+        "id": "S12-STU-07",
+        "title": "Historical published report cards remain unchanged for Student",
+        "status": "PASS",
+        "durationMs": 23
+      },
+      {
+        "id": "S12-SEC-01",
+        "title": "Canonical Nepal CDC 35% grading invariants (independent TH/PR, NG propagation, no invented ranks)",
+        "status": "PASS",
+        "durationMs": 38
+      },
+      {
+        "id": "S12-PROMO-01",
+        "title": "Normal promotion across supported class transitions (Play Group -> Nursery, 8 -> 9, 10 -> Graduated)",
+        "status": "PASS",
+        "durationMs": 128
+      },
+      {
+        "id": "S12-PROMO-02",
+        "title": "Class 9 to Class 10 promotion (2083 BS -> 2084 BS)",
+        "status": "PASS",
+        "durationMs": 92
+      },
+      {
+        "id": "S12-PROMO-03",
+        "title": "Academic year transition using Bikram Sambat years and invalid year rejection",
+        "status": "PASS",
+        "durationMs": 93
+      },
+      {
+        "id": "S12-PROMO-04",
+        "title": "Permanent student ID and EMIS number remain unchanged across promotions",
+        "status": "PASS",
+        "durationMs": 17
+      },
+      {
+        "id": "S12-PROMO-05",
+        "title": "Historical enrollment records (2082 BS & 2083 BS source snapshot) remain unchanged",
+        "status": "PASS",
+        "durationMs": 13
+      },
+      {
+        "id": "S12-PROMO-06",
+        "title": "Historical published results and report snapshots remain unchanged after student promotion",
+        "status": "PASS",
+        "durationMs": 11
+      },
+      {
+        "id": "S12-PROMO-07",
+        "title": "No duplicate target enrollment and duplicate target Roll No. conflict rejection",
+        "status": "PASS",
+        "durationMs": 51
+      },
+      {
+        "id": "S12-PROMO-08",
+        "title": "Repeated promotion requests are safely idempotent without corrupting sourceClass or creating duplicate enrollments",
+        "status": "PASS",
+        "durationMs": 40
+      },
+      {
+        "id": "S12-PROMO-09",
+        "title": "Invalid, missing, deleted, or non-student records are rejected",
+        "status": "PASS",
+        "durationMs": 73
+      },
+      {
+        "id": "S12-PROMO-10",
+        "title": "Inactive or archived academic years are rejected during Academic Promotion",
+        "status": "PASS",
+        "durationMs": 23
+      },
+      {
+        "id": "S12-PROMO-11",
+        "title": "Concurrent promotion attempts do not create duplicate or inconsistent target enrollments",
+        "status": "PASS",
+        "durationMs": 3250
+      },
+      {
+        "id": "S12-PROMO-12",
+        "title": "Failure during promotion does not leave partial or contradictory enrollment data",
+        "status": "PASS",
+        "durationMs": 39
+      },
+      {
+        "id": "S12-PROMO-13",
+        "title": "Verify database state after reload and a fresh authenticated browser session",
+        "status": "PASS",
+        "durationMs": 18474
+      },
+      {
+        "id": "S12-SEC-02",
+        "title": "Stage 11 Firestore CEL fall-through warning investigation on match /exams/{examId} allow update (L507)",
+        "status": "PASS",
+        "durationMs": 298
+      },
+      {
+        "id": "S12-SEC-03",
+        "title": "Direct Firestore Rules authorization matrix across Admin, Assigned Teacher, Unassigned Teacher, and Student",
+        "status": "PASS",
+        "durationMs": 60
+      },
+      {
+        "id": "S12-SEC-04",
+        "title": "Obsolete UploadTab component retirement audit (Excel upload excluded by policy)",
+        "status": "PASS",
+        "durationMs": 0
+      },
+      {
+        "id": "S12-SEC-05",
+        "title": "Zero external email/SMS/WhatsApp dispatches, zero production Firebase hits, and zero assertion errors",
+        "status": "PASS",
+        "durationMs": 0
+      }
+    ]
+  }
+}

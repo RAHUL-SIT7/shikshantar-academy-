@@ -1,0 +1,232 @@
+{
+  "auditName": "FINAL PARENT RESULT PUBLICATION EMAIL AUDIT",
+  "project": "Shikshantar Academy — Result Management",
+  "auditDateUtc": "2026-11-28",
+  "verdict": "PARTIALLY IMPLEMENTED",
+  "safetyCompliance": {
+    "sourceCodeModified": false,
+    "firestoreRulesModified": false,
+    "packageJsonModified": false,
+    "productionFirebaseAccessed": false,
+    "realParentsEmailed": 0,
+    "externalEmailsSent": 0,
+    "secretsExposed": false,
+    "gitModified": false
+  },
+  "environmentConfiguration": {
+    "SMTP_HOST": false,
+    "SMTP_PORT": false,
+    "SMTP_USER": false,
+    "SMTP_PASSWORD": false,
+    "SMTP_PASS": false,
+    "SMTP_SECURE": false,
+    "SMTP_FROM": false,
+    "SMTP_FROM_RESULTS": false,
+    "RESEND_API_KEY": false,
+    "SENDGRID_API_KEY": false,
+    "MAILGUN_API_KEY": false,
+    "APP_URL": true,
+    "VERCEL": false,
+    "FIREBASE_SERVICE_ACCOUNT_KEY": false
+  },
+  "deliveryStates": {
+    "triggered": "CONFIRMED_IN_ISOLATED_EMULATOR",
+    "queued": "CONFIRMED_IN_ISOLATED_EMULATOR",
+    "acceptedByEmailProvider": "CONFIRMED_ONLY_ON_LOCAL_LOOPBACK_SMTP_SINK_NOT_REAL_EXTERNAL_PROVIDER",
+    "deliveredToInbox": "NOT_CONFIRMED",
+    "bouncedOrFailed": "SYNCHRONOUS_SMTP_550_LOGGED_ON_NOTIFICATION_BUT_NOT_RETRIED_BY_OUTBOX_ASYNC_BOUNCES_UNTRACKED"
+  },
+  "summaryCounts": {
+    "total": 16,
+    "PASS": 9,
+    "WARN": 3,
+    "FAIL": 4,
+    "NOT IMPLEMENTED": 0
+  },
+  "testMatrix": [
+    {
+      "id": "CONFIG-01",
+      "name": "Runtime Email Provider Configuration & Resend Compatibility",
+      "category": "CONFIG",
+      "status": "FAIL",
+      "detail": "No SMTP or Resend env vars are configured in current runtime, and configuring only RESEND_API_KEY (recommended in .env.example) leaves transportOptions=null so both processNotificationOutbox() and /api/results/send-publication-emails fail as UNCONFIGURED/503."
+    },
+    {
+      "id": "TEST-01",
+      "name": "Publish Result Triggers Outbox & Local SMTP Acceptance",
+      "category": "FUNCTIONAL",
+      "status": "WARN",
+      "detail": "Publish (HTTP 200) enqueues notification_outbox and triggers processNotificationOutbox(), achieving local SMTP acceptance for 2 valid parents. However, provider messageId/response is discarded, and Vercel serverless runs unawaited void processNotificationOutbox() with skipOutboxWorker=true."
+    },
+    {
+      "id": "TEST-02",
+      "name": "Correct Recipient (Strictly Guardian Email, Never Student Login)",
+      "category": "FUNCTIONAL",
+      "status": "PASS",
+      "detail": "Emails sent strictly to registered guardianEmail addresses; zero emails sent to student login emails even when guardianEmail is missing."
+    },
+    {
+      "id": "TEST-03",
+      "name": "Correct Email Content (Student, Class, Exam, Academic Year, Privacy)",
+      "category": "FUNCTIONAL",
+      "status": "FAIL",
+      "detail": "Student name, guardian name, exam name, class, login-protected /result link, and marks privacy verified, but Academic Year (2082) is missing from subject, text, and HTML in processNotificationOutbox() (server.ts:9594-9596), and HTML nests 'Dear Aarav Sharma, your result...' directly beneath 'Dear Ramesh Sharma,'."
+    },
+    {
+      "id": "TEST-04",
+      "name": "Missing Parent Email Handled Safely",
+      "category": "FUNCTIONAL",
+      "status": "PASS",
+      "detail": "Student with empty guardianEmail safely recorded emailStatus='NO_GUARDIAN_EMAIL' with zero crash and did not block other students in the class."
+    },
+    {
+      "id": "TEST-05",
+      "name": "Invalid Parent Email Handled Safely",
+      "category": "FUNCTIONAL",
+      "status": "WARN",
+      "detail": "Malformed syntax and placeholder domain caused 0 SMTP attempts and 0 crashes, but are silently collapsed into NO_GUARDIAN_EMAIL (emailError=null) instead of INVALID_GUARDIAN_EMAIL; @shikshantar.edu.np is also blocked by PLACEHOLDER_EMAIL_DOMAINS."
+    },
+    {
+      "id": "TEST-06",
+      "name": "Provider Failure Handled, Logged & Retried",
+      "category": "FUNCTIONAL",
+      "status": "FAIL",
+      "detail": "SMTP 550 rejection was logged on notifications (emailStatus='FAILED', emailError) and idempotency lock released, but notification_outbox was marked status='COMPLETED' with lastError=null and attempts=0, preventing automatic retry."
+    },
+    {
+      "id": "TEST-07",
+      "name": "Duplicate Publication Request Prevents Duplicate Emails",
+      "category": "FUNCTIONAL",
+      "status": "PASS",
+      "detail": "Repeat /api/results/publish blocked with HTTP 409; repeat /api/results/send-publication-emails skipped 2/2 via publication_email_dispatches lock; 0 duplicate emails sent."
+    },
+    {
+      "id": "TEST-08",
+      "name": "Republish After Unpublish Behavior",
+      "category": "FUNCTIONAL",
+      "status": "WARN",
+      "detail": "Re-approve (200) and republish (200) reset notification_outbox to PENDING->COMPLETED but sent 0 emails because publication_email_dispatches lacks preparationCycle and notifications.emailStatus remains SENT, permanently suppressing corrected-result notifications."
+    },
+    {
+      "id": "TEST-09",
+      "name": "Unpublish Result Triggers Zero Emails",
+      "category": "FUNCTIONAL",
+      "status": "PASS",
+      "detail": "POST /api/results/unpublish returned HTTP 200 and sent 0 emails with 0 outbox events created."
+    },
+    {
+      "id": "TEST-10",
+      "name": "Two Different Students Cross-Student Privacy Isolation",
+      "category": "FUNCTIONAL",
+      "status": "PASS",
+      "detail": "Parent A received strictly Student A details and Parent B received strictly Student B details; zero cross-student data leakage."
+    },
+    {
+      "id": "SEC-01",
+      "name": "Non-Admin Roles Blocked From Triggering Publication Emails",
+      "category": "SECURITY",
+      "status": "PASS",
+      "detail": "Student and Teacher tokens received HTTP 403 on both /api/results/publish and /api/results/send-publication-emails; 0 emails sent."
+    },
+    {
+      "id": "SEC-02",
+      "name": "Unpublished / Draft Exam Blocked From Triggering Emails",
+      "category": "SECURITY",
+      "status": "PASS",
+      "detail": "DRAFT exam rejected with HTTP 400 on both /api/results/publish and /api/results/send-publication-emails; 0 emails sent."
+    },
+    {
+      "id": "SEC-03",
+      "name": "Direct Endpoint Recipient Authority, HTML Escaping & Delivery Status",
+      "category": "SECURITY",
+      "status": "FAIL",
+      "detail": "POST /api/results/send-publication-emails trusted request-body guardianEmail over Firestore /users/{uid}, interpolated HTML unescaped, and reported SMTP acceptance as status='DELIVERED'."
+    },
+    {
+      "id": "SEC-04",
+      "name": "Zero Secrets in Firestore Documents or API Responses",
+      "category": "SECURITY",
+      "status": "PASS",
+      "detail": "Zero SMTP credentials appeared in notification_outbox, notifications, publication_email_dispatches, audit_logs, or API responses."
+    },
+    {
+      "id": "SEC-05",
+      "name": "Firestore Security Rules Protection",
+      "category": "SECURITY",
+      "status": "PASS",
+      "detail": "Student blocked (403) from reading notification_outbox, publication_email_dispatches, and another student's notifications; allowed (200) to read own notification."
+    }
+  ],
+  "defects": [
+    {
+      "id": "DEFECT-EMAIL-01",
+      "severity": "CRITICAL",
+      "file": "server.ts:9522-9614; server.ts:2118-2252; api/_handlers/results/send-publication-emails.ts:45-165",
+      "function": "processNotificationOutbox; POST /api/results/send-publication-emails",
+      "rootCause": "Result publication email senders require smtpConfig.transportOptions (SMTP_USER + SMTP_PASSWORD) and completely ignore RESEND_API_KEY, despite .env.example recommending Resend and security emails supporting Resend HTTPS API.",
+      "recommendedFix": "Add shared transactional email dispatcher supporting Resend HTTPS API when RESEND_API_KEY is configured with SMTP fallback, and configure production email secrets."
+    },
+    {
+      "id": "DEFECT-EMAIL-02",
+      "severity": "CRITICAL",
+      "file": "api/index.ts:7; server.ts:5126-5128; server.ts:9710-9712",
+      "function": "getExpressApp; POST /api/results/publish",
+      "rootCause": "Vercel serverless disables the 30s polling worker (skipOutboxWorker: true) while /api/results/publish triggers void processNotificationOutbox() without awaiting it, risking termination before emails dispatch and leaving outbox events stuck with no worker to drain them.",
+      "recommendedFix": "Await bounded outbox execution or use Vercel waitUntil() plus an authenticated scheduled cron endpoint to drain pending/retryable outbox events."
+    },
+    {
+      "id": "DEFECT-EMAIL-03",
+      "severity": "HIGH",
+      "file": "server.ts:9605-9657",
+      "function": "processNotificationOutbox",
+      "rootCause": "Per-student SMTP errors are swallowed inside the student loop and notification_outbox/{eventId} is unconditionally updated to status='COMPLETED', lastError=null, attempts=0, disabling retry/backoff for failed parent emails.",
+      "recommendedFix": "Track retryable per-student email failures and re-queue the outbox event to PENDING with exponential backoff up to maxAttempts while relying on publication_email_dispatches to skip already-sent recipients."
+    },
+    {
+      "id": "DEFECT-EMAIL-04",
+      "severity": "HIGH",
+      "file": "server.ts:2141-2252; api/_handlers/results/send-publication-emails.ts:68-160; server.ts:9596",
+      "function": "POST /api/results/send-publication-emails; processNotificationOutbox",
+      "rootCause": "Direct endpoint trusts request-body guardianEmail prior to checking Firestore /users/{studentUid}, interpolates HTML unescaped, and reports SMTP acceptance as status='DELIVERED'.",
+      "recommendedFix": "Resolve recipient strictly from authoritative Firestore /users/{studentUid} first, HTML-escape all interpolated fields across both templates, and report status='ACCEPTED_BY_PROVIDER' or 'SENT' rather than 'DELIVERED'."
+    },
+    {
+      "id": "DEFECT-EMAIL-05",
+      "severity": "MEDIUM",
+      "file": "server.ts:9533-9597",
+      "function": "processNotificationOutbox",
+      "rootCause": "Outbox email subject, text, and HTML omit the canonical Academic Year (e.g., 2082 BS), and HTML body embeds student-addressed message directly beneath parent greeting.",
+      "recommendedFix": "Include Academic Year in subject, text, and HTML and use parent-addressed copy in HTML matching plain-text."
+    },
+    {
+      "id": "DEFECT-EMAIL-06",
+      "severity": "MEDIUM",
+      "file": "server.ts:9590-9604; server.ts:2231-2252; api/_handlers/results/send-publication-emails.ts:144-160",
+      "function": "processNotificationOutbox; POST /api/results/send-publication-emails",
+      "rootCause": "Return value from transporter.sendMail() (messageId, accepted, rejected, response) is discarded and not logged on publication_email_dispatches or notifications.",
+      "recommendedFix": "Capture and persist provider name, providerMessageId, and truncated providerResponse on dispatch and notification records."
+    },
+    {
+      "id": "DEFECT-EMAIL-07",
+      "severity": "LOW",
+      "file": "api/_lib/auth.ts:900-942; server.ts:9543-9556; server.ts:5083",
+      "function": "resolveResultNotificationRecipientEmail; processNotificationOutbox",
+      "rootCause": "Malformed guardian emails are collapsed into NO_GUARDIAN_EMAIL with emailError=null; @shikshantar.edu.np is blocked as a placeholder domain; republishing after unpublish permanently suppresses re-notification due to cycle-agnostic dispatch key.",
+      "recommendedFix": "Distinguish INVALID_GUARDIAN_EMAIL from NO_GUARDIAN_EMAIL, narrow placeholder domain filtering, and formalize republish re-notification policy."
+    }
+  ],
+  "evidenceFiles": [
+    "tests/phase3_1_evidence_parent_email_audit/parent_email_audit.md",
+    "tests/phase3_1_evidence_parent_email_audit/parent_email_audit.json",
+    "tests/phase3_1_evidence_parent_email_audit/audit_execution_redacted.json",
+    "tests/phase3_1_parent_email_audit.ts"
+  ],
+  "unmodifiedSourceHashesSha256": {
+    "server.ts": "ef787afcf19557461e8d9291ea8403f472a929df012214a395b61e8bfd67ef36",
+    "firestore.rules": "f477503ac52142d6d2f947faddf84e338d00e73af8f4fa4afd80a05f044f4579",
+    "package.json": "b4eeb460015fe1c2d253627b44167e5496293e3f5ce2ca14491935f98abcdebf",
+    "api/index.ts": "c5cd5e55e44b638536c144215ff47816a56b649cb86752877f634b66f5bc6319",
+    "api/_lib/auth.ts": "16e483a6d16d7bdd3b7fc3b018cfa67c38405d6362bf0015f5915dbc66a45f25",
+    "api/_handlers/results/send-publication-emails.ts": "66aba08ff224fd65bb7f75659cb9745b4da07a0183b2fa7fe5072b95151b0924"
+  }
+}

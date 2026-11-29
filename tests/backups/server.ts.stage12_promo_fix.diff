@@ -1,0 +1,260 @@
+--- tests/backups/server.ts.pre_stage12_promo_fix.bak	2026-11-27 17:51:58.880024503 +0000
++++ server.ts	2026-11-27 17:54:25.928137647 +0000
+@@ -5829,9 +5829,13 @@
+           error: 'Valid Bikram Sambat (B.S.) source and target academic years are required (e.g., 2083 and 2084).'
+         });
+       }
+-      if (sourceBsYear === targetBsYear) {
++      if (targetBsYear <= sourceBsYear) {
+         return res.status(400).json({
+-          error: `Source year (${sourceBsYear} BS) and Target year (${targetBsYear} BS) cannot be the same.`
++          error:
++            targetBsYear === sourceBsYear
++              ? `Source year (${sourceBsYear} BS) and Target year (${targetBsYear} BS) cannot be the same.`
++              : `Backward academic year promotion from ${sourceBsYear} BS to ${targetBsYear} BS is prohibited.`,
++          code: 'INVALID_YEAR_TRANSITION',
+         });
+       }
+       if (!Array.isArray(candidates) || candidates.length === 0) {
+@@ -5847,9 +5851,27 @@
+       const canonicalTargetYear = String(targetBsYear);
+       const actorName = adminUser.userData?.fullName || adminUser.email || 'Administrator';
+ 
+-      // Ensure target academic year exists in academic_years collection (as INACTIVE if newly provisioned, never flipping current active year)
++      // Enforce Academic Year policy: source academic year must be ACTIVE and non-archived/non-future
++      const sourceYearPolicy = await resolveAcademicYearPolicy(db, canonicalSourceYear);
++      if (!sourceYearPolicy.canMutate) {
++        return res.status(403).json({
++          error:
++            sourceYearPolicy.blockReason ||
++            `Source academic year ${canonicalSourceYear} BS is ${sourceYearPolicy.status} and cannot be used for academic promotion.`,
++          code: 'ACADEMIC_YEAR_NOT_ACTIVE',
++          sourceYearStatus: sourceYearPolicy.status,
++        });
++      }
++
++      // Reject explicitly archived target academic year; allow INACTIVE/newly provisioned future target year
+       const targetYearRef = db.collection('academic_years').doc(canonicalTargetYear);
+       const targetYearSnap = await targetYearRef.get();
++      if (targetYearSnap.exists && String(targetYearSnap.data()?.status || '').toUpperCase() === 'ARCHIVED') {
++        return res.status(403).json({
++          error: `Target academic year ${canonicalTargetYear} BS is ARCHIVED and cannot receive promotions.`,
++          code: 'TARGET_YEAR_ARCHIVED',
++        });
++      }
+       if (!targetYearSnap.exists) {
+         await targetYearRef.set({
+           academicYearId: canonicalTargetYear,
+@@ -5902,23 +5924,13 @@
+ 
+       const validOutcomes = new Set(['PROMOTED', 'RETAINED', 'TRANSFERRED', 'GRADUATED', 'INACTIVE']);
+ 
+-      // Fetch existing target-year and source-year enrollments once for O(1) idempotency lookup
+-      const [existingTargetEnrSnap, existingSourceEnrSnap] = await Promise.all([
+-        db.collection('student_enrollments').where('bsYear', '==', targetBsYear).get(),
+-        db.collection('student_enrollments').where('bsYear', '==', sourceBsYear).get(),
++      // Baseline counts used ONLY if sequence counter documents do not yet exist (never for idempotency)
++      const [baselineTargetEnrSnap, baselineSourceEnrSnap] = await Promise.all([
++        db.collection('student_enrollments').where('bsYear', '==', targetBsYear).select().get(),
++        db.collection('student_enrollments').where('bsYear', '==', sourceBsYear).select().get(),
+       ]);
+-
+-      const existingTargetByUid = new Map<string, { id: string; data: any }>();
+-      existingTargetEnrSnap.forEach((docSnap) => {
+-        const d = docSnap.data() || {};
+-        if (d.studentUid) existingTargetByUid.set(String(d.studentUid), { id: docSnap.id, data: d });
+-      });
+-
+-      const existingSourceByUid = new Map<string, { id: string; data: any }>();
+-      existingSourceEnrSnap.forEach((docSnap) => {
+-        const d = docSnap.data() || {};
+-        if (d.studentUid) existingSourceByUid.set(String(d.studentUid), { id: docSnap.id, data: d });
+-      });
++      const initialTargetCount = baselineTargetEnrSnap.size;
++      const initialSourceCount = baselineSourceEnrSnap.size;
+ 
+       const seqRef = db.collection('document_sequences').doc(`SEQ_ENR_${targetBsYear}`);
+       const sourceSeqRef = db.collection('document_sequences').doc(`SEQ_ENR_${sourceBsYear}`);
+@@ -5939,8 +5951,7 @@
+ 
+         try {
+           const userRef = db.collection('users').doc(studentUid);
+-          const existingTarget = existingTargetByUid.get(studentUid);
+-          const existingSource = existingSourceByUid.get(studentUid);
++          const targetLockRef = db.collection('student_enrollment_locks').doc(`${targetBsYear}_${studentUid}`);
+ 
+           const txnOut = await db.runTransaction(async (tx) => {
+             const userSnap = await tx.get(userRef);
+@@ -5951,6 +5962,10 @@
+             if (userData.deleted === true || String(userData.status || '').toUpperCase() === 'DELETED') {
+               throw new Error(`Cannot promote deleted student account (${fallbackName}).`);
+             }
++            const normalizedRole = String(userData.role || '').trim().toLowerCase();
++            if (normalizedRole !== 'student') {
++              throw new Error(`Account ${studentUid} has role "${normalizedRole || 'unknown'}" and cannot be promoted as a student.`);
++            }
+ 
+             const studentName = String(userData.fullName || userData.name || fallbackName);
+             const permanentStudentId = String(userData.permanentStudentId || userData.studentId || candidate.studentId || studentUid);
+@@ -5986,25 +6001,70 @@
+               }
+             }
+ 
+-            // Read sequence docs before any writes inside transaction
+-            let enrollmentId = existingTarget?.id || '';
+-            let nextSeqNum = 0;
+-            if (!enrollmentId) {
+-              const seqSnap = await tx.get(seqRef);
+-              nextSeqNum = Number(seqSnap.exists ? seqSnap.data()?.lastIssuedSequence || 0 : existingTargetEnrSnap.size) + 1;
+-              enrollmentId = `ENR-${targetBsYear}-${String(nextSeqNum).padStart(6, '0')}`;
++            // Transaction-internal reads: deterministic lock document + enrollment queries BEFORE any writes
++            const targetQuery = db
++              .collection('student_enrollments')
++              .where('studentUid', '==', studentUid)
++              .where('bsYear', '==', targetBsYear)
++              .limit(1);
++            const sourceQuery = db
++              .collection('student_enrollments')
++              .where('studentUid', '==', studentUid)
++              .where('bsYear', '==', sourceBsYear)
++              .limit(1);
++
++            const [targetLockSnap, targetQuerySnap, sourceQuerySnap] = await Promise.all([
++              tx.get(targetLockRef),
++              tx.get(targetQuery),
++              tx.get(sourceQuery),
++            ]);
++
++            // Idempotent & concurrency-safe exit: if target enrollment or deterministic lock already exists, skip with ZERO mutations
++            if (targetLockSnap.exists || !targetQuerySnap.empty) {
++              const existingTargetDoc = !targetQuerySnap.empty ? targetQuerySnap.docs[0] : null;
++              const existingTargetData = existingTargetDoc?.data() || targetLockSnap.data() || {};
++              return {
++                alreadyExists: true,
++                studentName,
++                permanentStudentId,
++                enrollmentId: String(existingTargetDoc?.id || existingTargetData.enrollmentId || ''),
++                prevClass: String(existingTargetData.sourceClass || prevClass),
++                prevSection: String(existingTargetData.sourceSection || prevSection),
++                prevRoll: String(existingTargetData.sourceRoll || prevRoll),
++                targetClass: String(existingTargetData.class || targetClass),
++                targetSection: String(existingTargetData.section || targetSection),
++                targetRoll: String(existingTargetData.rollNumber || existingTargetData.roll || targetRoll),
++              };
+             }
+ 
+-            let sourceSnapshotId = existingSource?.id || '';
++            const existingSourceDoc = !sourceQuerySnap.empty ? sourceQuerySnap.docs[0] : null;
++
++            // Read sequence docs inside transaction before any writes
++            const seqSnap = await tx.get(seqRef);
++            const sSeqSnap = existingSourceDoc ? null : await tx.get(sourceSeqRef);
++
++            const nextSeqNum = Number(seqSnap.exists ? seqSnap.data()?.lastIssuedSequence || 0 : initialTargetCount) + 1;
++            const enrollmentId = `ENR-${targetBsYear}-${String(nextSeqNum).padStart(6, '0')}`;
++
++            let sourceSnapshotId = existingSourceDoc?.id || '';
+             let nextSourceSeq = 0;
+             if (!sourceSnapshotId) {
+-              const sSeqSnap = await tx.get(sourceSeqRef);
+-              nextSourceSeq = Number(sSeqSnap.exists ? sSeqSnap.data()?.lastIssuedSequence || 0 : existingSourceEnrSnap.size) + 1;
++              nextSourceSeq = Number(sSeqSnap?.exists ? sSeqSnap.data()?.lastIssuedSequence || 0 : initialSourceCount) + 1;
+               sourceSnapshotId = `ENR-${sourceBsYear}-${String(nextSourceSeq).padStart(6, '0')}`;
+             }
+ 
++            // 0. Create deterministic per-student-per-year concurrency lock
++            tx.create(targetLockRef, {
++              studentUid,
++              bsYear: targetBsYear,
++              academicYear: canonicalTargetYear,
++              enrollmentId,
++              createdAt: nowIso,
++              createdBy: adminUser.uid,
++            });
++
+             // 1. Preserve immutable source-year enrollment snapshot if missing (or mark outcome on existing source enrollment)
+-            if (!existingSource) {
++            if (!existingSourceDoc) {
+               tx.set(db.collection('student_enrollments').doc(sourceSnapshotId), {
+                 id: sourceSnapshotId,
+                 enrollmentId: sourceSnapshotId,
+@@ -6037,7 +6097,7 @@
+                 updatedAt: FieldValue.serverTimestamp(),
+               }, { merge: true });
+             } else {
+-              tx.set(db.collection('student_enrollments').doc(existingSource.id), {
++              tx.set(existingSourceDoc.ref, {
+                 status: enrStatus,
+                 promotionOutcome: outcome,
+                 updatedAt: nowIso,
+@@ -6045,7 +6105,7 @@
+               }, { merge: true });
+             }
+ 
+-            // 2. Write or update target-year enrollment record
++            // 2. Write new target-year enrollment record
+             const targetEnrRef = db.collection('student_enrollments').doc(enrollmentId);
+             tx.set(targetEnrRef, {
+               id: enrollmentId,
+@@ -6070,22 +6130,20 @@
+               sourceSection: prevSection,
+               sourceRoll: prevRoll,
+               enrolledAt: FieldValue.serverTimestamp(),
+-              createdAt: existingTarget?.data?.createdAt || nowIso,
+-              createdBy: existingTarget?.data?.createdBy || adminUser.uid,
++              createdAt: nowIso,
++              createdBy: adminUser.uid,
+               createdByName: actorName,
+               updatedAt: nowIso,
+               updatedBy: adminUser.uid,
+-            }, { merge: true });
++            });
+ 
+-            if (!existingTarget && nextSeqNum > 0) {
+-              tx.set(seqRef, {
+-                prefix: 'ENR',
+-                bsYear: targetBsYear,
+-                lastIssuedSequence: nextSeqNum,
+-                lastIssuedId: enrollmentId,
+-                updatedAt: FieldValue.serverTimestamp(),
+-              }, { merge: true });
+-            }
++            tx.set(seqRef, {
++              prefix: 'ENR',
++              bsYear: targetBsYear,
++              lastIssuedSequence: nextSeqNum,
++              lastIssuedId: enrollmentId,
++              updatedAt: FieldValue.serverTimestamp(),
++            }, { merge: true });
+ 
+             // 3. Update active user profile while preserving permanent STU-ID & EMIS
+             const userUpdates: Record<string, any> = {
+@@ -6120,6 +6178,7 @@
+             tx.update(userRef, userUpdates);
+ 
+             return {
++              alreadyExists: false,
+               studentName,
+               permanentStudentId,
+               enrollmentId,
+@@ -6132,8 +6191,18 @@
+             };
+           });
+ 
+-          // Track in-memory map for subsequent items in same batch
+-          existingTargetByUid.set(studentUid, { id: txnOut.enrollmentId, data: { createdAt: nowIso, createdBy: adminUser.uid } });
++          if (txnOut.alreadyExists) {
++            result.skippedCount++;
++            result.details.push({
++              studentUid,
++              studentName: txnOut.studentName,
++              outcome,
++              enrollmentId: txnOut.enrollmentId,
++              status: 'SKIPPED',
++              message: `${txnOut.studentName} already has a ${targetBsYear} BS enrollment (${txnOut.enrollmentId}); skipped without modifying existing records.`,
++            });
++            continue;
++          }
+ 
+           if (outcome === 'PROMOTED') result.promotedCount++;
+           else if (outcome === 'RETAINED') result.retainedCount++;

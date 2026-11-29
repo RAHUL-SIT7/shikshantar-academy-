@@ -78,7 +78,7 @@ export default function WhatsAppWidget() {
               className="fixed inset-0 bg-black/60 backdrop-blur-sm z-[105] lg:hidden"
             />
 
-            <div className="fixed inset-x-4 top-1/2 -translate-y-1/2 lg:inset-auto lg:top-auto lg:translate-y-0 lg:bottom-6 lg:left-[265px] z-[110] font-sans print:hidden flex justify-center">
+            <div className="fixed inset-x-4 top-1/2 -translate-y-1/2 lg:inset-auto lg:top-auto lg:translate-y-0 lg:bottom-20 lg:right-5 z-[110] font-sans print:hidden flex justify-center">
               <motion.div
                 initial={{ opacity: 0, y: 15, scale: 0.95 }}
                 animate={{ opacity: 1, y: 0, scale: 1 }}
@@ -168,8 +168,8 @@ export default function WhatsAppWidget() {
         )}
       </AnimatePresence>
 
-      {/* Floating Trigger Button: Strictly visible on desktop (hidden on mobile to prevent overlapping hero & controls) */}
-      <div className="hidden lg:block fixed bottom-6 left-[265px] z-50 font-sans print:hidden">
+      {/* Floating Trigger Button: Strictly visible on desktop bottom-right (non-overlapping with bottom-left Calculator and scroll-to-top) */}
+      <div className="hidden lg:block fixed bottom-4 right-5 z-30 font-sans print:hidden">
         <motion.button
           id="whatsapp_floating_widget"
           onClick={() => setIsOpen(!isOpen)}

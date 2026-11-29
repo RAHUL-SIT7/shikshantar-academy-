@@ -78,6 +78,9 @@ import { SharedExamSetupContext } from './SharedExamSetup';
 import { getNepalGPA, getGrade } from './ManualEntryTab';
 import { ClassResultMatrix } from './ClassResultMatrix';
 import { generateClassResultMatrix } from '../../lib/classResultMatrixEngine';
+import { computeMinPassMarks } from '../../lib/nepalGradingEngine';
+import { parseMarkCellInput, finalizeMarkCellValue, shouldAllowArrowCellJump } from '../../lib/markInputValidation';
+import { suggestStudentRemark, PERFORMANCE_REMARK_PRESETS } from '../../lib/studentRemarksEngine';
 import { getAvailableAcademicYears } from '../../lib/academicPromotionEngine';
 import {
   AcademicYearConfig,
@@ -112,6 +115,7 @@ interface ResultPreparationTabProps {
     workflowName: string;
     contextSummary?: string;
   } | null) => void;
+  deepLinkExamId?: string | null;
 }
 
 const DEFAULT_SECTIONS = ['A', 'B', 'C'];
@@ -126,12 +130,14 @@ export function ResultPreparationTab({
   assignedSubjects,
   teacherProfile,
   initialContext,
+  deepLinkExamId,
   onNavigateToManual,
   onOpenNewSetup,
   onExamOpened,
   onWorkflowGuardChange
 }: ResultPreparationTabProps) {
   const workspaceTopRef = useRef<HTMLDivElement>(null);
+  const autoOpenedDeepLinkRef = useRef<string | null>(null);
   const [showQuickSelector, setShowQuickSelector] = useState(false);
 
   const scrollWorkspaceToTop = () => {
@@ -239,6 +245,7 @@ export function ResultPreparationTab({
   const [isMonitoringOpen, setIsMonitoringOpen] = useState<boolean>(true);
   const [examMonitoringList, setExamMonitoringList] = useState<any[]>([]);
   const [loadingMonitoring, setLoadingMonitoring] = useState<boolean>(false);
+  const [studentRemarks, setStudentRemarks] = useState<Record<string, string>>({});
   const [monitoringYearFilter, setMonitoringYearFilter] = useState<string>(
     initialContext?.selectedAcademicYear || '2083'
   );
@@ -496,6 +503,58 @@ export function ResultPreparationTab({
     emptyCells: EmptyCellInfo[];
   }>({ isOpen: false, mode: 'DRAFT', subject: '', emptyCells: [] });
 
+  // Synchronous in-flight guard & backend-confirmed action outcomes
+  const inFlightActionRef = useRef<string | null>(null);
+  const [subjectSaveOutcome, setSubjectSaveOutcome] = useState<'idle' | 'saved' | 'error'>('idle');
+  const [subjectSubmitOutcome, setSubjectSubmitOutcome] = useState<'idle' | 'submitted' | 'error'>('idle');
+  const [approveExamOutcome, setApproveExamOutcome] = useState<'idle' | 'error'>('idle');
+  const [publishExamOutcome, setPublishExamOutcome] = useState<'idle' | 'error'>('idle');
+  const [modalFocusedCell, setModalFocusedCell] = useState<{ idx: number; type: 'TH' | 'PR' } | null>(null);
+  const modalCellRefs = useRef<Record<string, HTMLInputElement | null>>({});
+
+  const handleModalMarkKeyDown = (
+    e: React.KeyboardEvent<HTMLInputElement>,
+    idx: number,
+    type: 'TH' | 'PR',
+    hasPr: boolean
+  ) => {
+    const key = e.key;
+    if (!['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Enter'].includes(key)) return;
+    if (
+      (key === 'ArrowLeft' || key === 'ArrowRight') &&
+      !shouldAllowArrowCellJump(
+        key,
+        e.currentTarget.selectionStart,
+        e.currentTarget.selectionEnd,
+        e.currentTarget.value.length
+      )
+    ) {
+      return;
+    }
+
+    let nextIdx = idx;
+    let nextType: 'TH' | 'PR' = type;
+
+    if (key === 'ArrowUp') {
+      nextIdx = Math.max(0, idx - 1);
+    } else if (key === 'ArrowDown' || key === 'Enter') {
+      nextIdx = Math.min(students.length - 1, idx + 1);
+    } else if (key === 'ArrowRight' && hasPr && type === 'TH') {
+      nextType = 'PR';
+    } else if (key === 'ArrowLeft' && hasPr && type === 'PR') {
+      nextType = 'TH';
+    } else {
+      return;
+    }
+
+    const targetEl = modalCellRefs.current[`${nextIdx}_${nextType}`];
+    if (targetEl && !targetEl.disabled) {
+      e.preventDefault();
+      targetEl.focus();
+      targetEl.select();
+    }
+  };
+
   // Check roles and authorization
   const isAdmin = userRole === 'admin';
   const isPrimaryAdmin = isAdmin && adminTier === 'primary';
@@ -573,11 +632,13 @@ export function ResultPreparationTab({
     const configs: Record<string, SubjectConfigItem> = {};
     subjects.forEach(s => {
       const customMatch = customSubjectsList.find(c => c.name === s && c.status === 'ACTIVE');
+      const thFm = customMatch?.thFullMarks ?? 75;
+      const prFm = customMatch?.prFullMarks ?? 25;
       configs[s] = {
-        thFullMarks: customMatch?.thFullMarks ?? 75,
-        thPassMarks: customMatch?.thPassMarks ?? 30,
-        prFullMarks: customMatch?.prFullMarks ?? 25,
-        prPassMarks: customMatch?.prPassMarks ?? 10,
+        thFullMarks: thFm,
+        thPassMarks: customMatch?.thPassMarks ?? computeMinPassMarks(thFm),
+        prFullMarks: prFm,
+        prPassMarks: customMatch?.prPassMarks ?? computeMinPassMarks(prFm),
         hasTh: customMatch?.hasTh ?? true,
         hasPr: customMatch?.hasPr ?? true
       };
@@ -724,6 +785,26 @@ export function ResultPreparationTab({
 
       if (examSnap.exists()) {
         examData = examSnap.data();
+        if (examData?.published !== true && examData?.status !== 'PUBLISHED' && (isAdmin || isClassTeacher)) {
+          try {
+            const initToken = await auth.currentUser?.getIdToken();
+            if (initToken) {
+              fetch('/api/exams/notify-teachers-initialized', {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${initToken}`
+                },
+                body: JSON.stringify({
+                  examId,
+                  className: normalizeClass(targetClass),
+                  section: getCanonicalSection(targetSection),
+                  academicYear: targetYear
+                })
+              }).catch(() => {});
+            }
+          } catch (_) {}
+        }
       } else {
         const cleanCanonicalSec = getCanonicalSection(targetSection);
         examData = {
@@ -736,6 +817,7 @@ export function ResultPreparationTab({
           academicYear: targetYear,
           published: false,
           status: 'IN PROGRESS',
+          preparationCycle: 1,
           createdAt: new Date().toISOString(),
           createdByUid: auth.currentUser?.uid || 'system',
           createdByName: auth.currentUser?.displayName || (isAdmin ? 'Admin' : 'Teacher'),
@@ -801,11 +883,13 @@ export function ResultPreparationTab({
         examData.subjectConfigs.forEach((sc: any) => {
           const key = sc.subjectKey || sc.subjectName || sc.name;
           if (!key) return;
+          const thFm = sc.thFullMarks ?? 75;
+          const prFm = sc.prFullMarks ?? 25;
           customMap[key] = {
-            thFullMarks: sc.thFullMarks ?? 75,
-            thPassMarks: sc.thPassMarks ?? 30,
-            prFullMarks: sc.prFullMarks ?? 25,
-            prPassMarks: sc.prPassMarks ?? 10,
+            thFullMarks: thFm,
+            thPassMarks: sc.thPassMarks ?? computeMinPassMarks(thFm),
+            prFullMarks: prFm,
+            prPassMarks: sc.prPassMarks ?? computeMinPassMarks(prFm),
             hasTh: sc.hasTh ?? true,
             hasPr: sc.hasPr ?? true
           };
@@ -815,11 +899,13 @@ export function ResultPreparationTab({
         effectiveSubjects = getClassConfiguredSubjects(targetClass, customSubjectsList);
         effectiveSubjects.forEach(s => {
           const customMatch = customSubjectsList.find(c => c.name === s && c.status === 'ACTIVE');
+          const thFm = customMatch?.thFullMarks ?? 75;
+          const prFm = customMatch?.prFullMarks ?? 25;
           customMap[s] = {
-            thFullMarks: customMatch?.thFullMarks ?? 75,
-            thPassMarks: customMatch?.thPassMarks ?? 30,
-            prFullMarks: customMatch?.prFullMarks ?? 25,
-            prPassMarks: customMatch?.prPassMarks ?? 10,
+            thFullMarks: thFm,
+            thPassMarks: customMatch?.thPassMarks ?? computeMinPassMarks(thFm),
+            prFullMarks: prFm,
+            prPassMarks: customMatch?.prPassMarks ?? computeMinPassMarks(prFm),
             hasTh: customMatch?.hasTh ?? true,
             hasPr: customMatch?.hasPr ?? true
           };
@@ -859,6 +945,7 @@ export function ResultPreparationTab({
                 studentUid: u.studentUid,
                 studentId: u.permanentStudentId || u.studentId || u.studentUid,
                 permanentStudentId: u.permanentStudentId || u.studentId || u.studentUid,
+                registrationNo: u.registrationNo || '',
                 studentEmis: u.studentEmis || '',
                 studentName: u.studentName || 'Student',
                 rollNo: u.rollNo || '',
@@ -923,6 +1010,7 @@ export function ResultPreparationTab({
           studentUid: u.studentUid,
           studentId: u.permanentStudentId || u.studentId || u.studentUid,
           permanentStudentId: u.permanentStudentId || u.studentId || u.studentUid,
+          registrationNo: u.registrationNo || '',
           studentEmis: u.studentEmis || '',
           studentName: u.studentName || 'Student',
           rollNo: u.rollNo || '',
@@ -949,30 +1037,57 @@ export function ResultPreparationTab({
       });
 
       // 3. Load Existing Saved Marks from `results` collection for this exam
-      const resultsSnap = await getDocs(
-        query(collection(db, 'results'), where('examId', '==', examId))
-      );
-
       const savedMarksMap: Record<string, any> = {};
-      resultsSnap.forEach(d => {
-        const r = d.data();
-        const key = `${r.studentUid || r.studentId}_${r.subject}`;
-        savedMarksMap[key] = r;
-      });
-
-      // Load subject versions for concurrency
-      // Load record-level student-subject versions for concurrency
-      const recordVersionsSnap = await getDocs(
-        query(collection(db, 'student_subject_versions'), where('examId', '==', examId))
-      );
-      const recVerMap: Record<string, Record<string, number>> = {};
-      recordVersionsSnap.forEach(d => {
-        const vd = d.data();
-        if (vd.studentUid && vd.subjectKey && typeof vd.version === 'number') {
-          if (!recVerMap[vd.subjectKey]) recVerMap[vd.subjectKey] = {};
-          recVerMap[vd.subjectKey][vd.studentUid] = vd.version;
+      if (isAdmin) {
+        try {
+          const resultsSnap = await getDocs(
+            query(collection(db, 'results'), where('examId', '==', examId))
+          );
+          resultsSnap.forEach(d => {
+            const r = d.data();
+            const key = `${r.studentUid || r.studentId}_${r.subject}`;
+            savedMarksMap[key] = r;
+          });
+        } catch (resErr) {
+          console.warn('Could not query results directly:', resErr);
         }
-      });
+      } else if (rosterToken) {
+        try {
+          const dashRes = await fetch('/api/teacher/dashboard-results', {
+            headers: { Authorization: `Bearer ${rosterToken}` }
+          });
+          if (dashRes.ok) {
+            const dashJson = await dashRes.json();
+            if (dashJson.success && Array.isArray(dashJson.results)) {
+              dashJson.results.forEach((r: any) => {
+                if (r && r.examId === examId && r.subject) {
+                  const key = `${r.studentUid || r.studentId}_${r.subject}`;
+                  savedMarksMap[key] = r;
+                }
+              });
+            }
+          }
+        } catch (dashErr) {
+          console.warn('Could not load teacher exam marks from server:', dashErr);
+        }
+      }
+
+      // Load record-level student-subject versions for concurrency
+      const recVerMap: Record<string, Record<string, number>> = {};
+      try {
+        const recordVersionsSnap = await getDocs(
+          query(collection(db, 'student_subject_versions'), where('examId', '==', examId))
+        );
+        recordVersionsSnap.forEach(d => {
+          const vd = d.data();
+          if (vd.studentUid && vd.subjectKey && typeof vd.version === 'number') {
+            if (!recVerMap[vd.subjectKey]) recVerMap[vd.subjectKey] = {};
+            recVerMap[vd.subjectKey][vd.studentUid] = vd.version;
+          }
+        });
+      } catch (verErr) {
+        console.warn('Could not query student_subject_versions:', verErr);
+      }
       setSubjectVersions(recVerMap as any);
       setConflictInfo(null);
 
@@ -1023,6 +1138,40 @@ export function ResultPreparationTab({
       setLoadingContext(false);
     }
   };
+
+  useEffect(() => {
+    const cleanDeepId = String(deepLinkExamId || '').trim();
+    if (!cleanDeepId || autoOpenedDeepLinkRef.current === cleanDeepId) return;
+    autoOpenedDeepLinkRef.current = cleanDeepId;
+    (async () => {
+      try {
+        const snap = await getDoc(doc(db, 'exams', cleanDeepId));
+        if (snap.exists()) {
+          const ed = snap.data() || {};
+          await handleOpenPreparation({
+            examId: cleanDeepId,
+            academicYear: ed.academicYear || defaultAcademicYear,
+            className: normalizeClass(ed.class || ed.canonicalClassId || ''),
+            section: ed.section || ed.canonicalSectionId || 'A',
+            examName: ed.name || ed.examType || 'Examination',
+            allowExistingWithoutSharedSetup: true
+          });
+          return;
+        }
+      } catch (_) {}
+      const fromMon = examMonitoringList.find((x) => (x.examId || x.id) === cleanDeepId);
+      if (fromMon) {
+        await handleOpenPreparation({
+          examId: cleanDeepId,
+          academicYear: fromMon.academicYear || defaultAcademicYear,
+          className: normalizeClass(fromMon.class || ''),
+          section: fromMon.section || 'A',
+          examName: fromMon.examName || fromMon.name || fromMon.examType || 'Examination',
+          allowExistingWithoutSharedSetup: true
+        });
+      }
+    })();
+  }, [deepLinkExamId, examMonitoringList]);
 
   // Compute Overall Exam Status from authoritative server lifecycle
   const overallExamStatus: ExamPreparationStatus = useMemo(() => {
@@ -1076,38 +1225,35 @@ export function ResultPreparationTab({
     });
   }, [isPreparationActive, students, configuredSubjects, subjectConfigs, selectedAcademicYear, selectedClass, selectedSection, selectedExam, activeExamId, examDocData]);
 
-  // Handle Mark Changes in Entry Modal (Decimal marks accepted, negative numbers rejected)
+  // Handle Mark Changes in Entry Modal (Zero/AB/Decimal-safe, never traps Backspace on 0)
   const handleMarkChange = (idx: number, type: 'TH' | 'PR', rawVal: string, subj: string) => {
     if (examDocData?.published) return; // Locked if published
 
-    // Reject negative signs or letters directly
-    if (rawVal.includes('-') || /[a-zA-Z]/.test(rawVal)) {
-      setMarkValidationErrors(prev => ({
-        ...prev,
-        [`${idx}_${type}`]: 'Marks cannot be negative or contain letters.'
-      }));
-      return;
-    }
-
-    const val = rawVal.replace(/[^0-9.]/g, '');
-    const num = Number(val);
     const config = subjectConfigs[subj] || { thFullMarks: 75, prFullMarks: 25, hasTh: true, hasPr: true };
     const maxMarks = type === 'TH' ? Number(config.thFullMarks) || 75 : Number(config.prFullMarks) || 25;
+    const currentStudent = students[idx];
+    const wasAbsent = Boolean(
+      type === 'TH'
+        ? currentStudent?.subjectAbsentsTH?.[subj]
+        : currentStudent?.subjectAbsentsPR?.[subj]
+    );
+    const parsed = parseMarkCellInput(rawVal, maxMarks, wasAbsent);
 
-    if (val !== '' && !isNaN(num) && num > maxMarks) {
+    if (!parsed.accept) {
       setMarkValidationErrors(prev => ({
         ...prev,
-        [`${idx}_${type}`]: `Maximum allowed ${type === 'TH' ? 'Theory' : 'Practical'} mark is ${maxMarks}.`
+        [`${idx}_${type}`]: parsed.error || `Invalid ${type === 'TH' ? 'Theory' : 'Practical'} mark.`
       }));
       return;
     }
 
-    // Clear validation error on valid entry
     setMarkValidationErrors(prev => {
       const next = { ...prev };
       delete next[`${idx}_${type}`];
       return next;
     });
+    setSubjectSaveOutcome('idle');
+    setSubjectSubmitOutcome('idle');
 
     setStudents(prev => {
       const target = prev[idx];
@@ -1116,14 +1262,55 @@ export function ResultPreparationTab({
       if (type === 'TH') {
         updated[idx] = {
           ...target,
-          subjectMarksTH: { ...(target.subjectMarksTH || {}), [subj]: val },
-          subjectAbsentsTH: { ...(target.subjectAbsentsTH || {}), [subj]: false }
+          subjectMarksTH: { ...(target.subjectMarksTH || {}), [subj]: parsed.isAbsent ? '' : parsed.displayValue },
+          subjectAbsentsTH: { ...(target.subjectAbsentsTH || {}), [subj]: parsed.isAbsent }
         };
       } else {
         updated[idx] = {
           ...target,
-          subjectMarksPR: { ...(target.subjectMarksPR || {}), [subj]: val },
-          subjectAbsentsPR: { ...(target.subjectAbsentsPR || {}), [subj]: false }
+          subjectMarksPR: { ...(target.subjectMarksPR || {}), [subj]: parsed.isAbsent ? '' : parsed.displayValue },
+          subjectAbsentsPR: { ...(target.subjectAbsentsPR || {}), [subj]: parsed.isAbsent }
+        };
+      }
+      return updated;
+    });
+  };
+
+  // Finalize cell on blur (normalizes decimals & partial AB without ever coercing empty '' to 0)
+  const handleMarkBlur = (idx: number, type: 'TH' | 'PR', subj: string) => {
+    if (examDocData?.published) return;
+    const target = students[idx];
+    if (!target) return;
+    const isAbs = type === 'TH' ? Boolean(target.subjectAbsentsTH?.[subj]) : Boolean(target.subjectAbsentsPR?.[subj]);
+    if (isAbs) return;
+
+    const currentRaw = String((type === 'TH' ? target.subjectMarksTH?.[subj] : target.subjectMarksPR?.[subj]) ?? '');
+    const config = subjectConfigs[subj] || { thFullMarks: 75, prFullMarks: 25, hasTh: true, hasPr: true };
+    const maxMarks = type === 'TH' ? Number(config.thFullMarks) || 75 : Number(config.prFullMarks) || 25;
+
+    const finalized = finalizeMarkCellValue(currentRaw, maxMarks);
+
+    setMarkValidationErrors(prev => {
+      const next = { ...prev };
+      delete next[`${idx}_${type}`];
+      return next;
+    });
+
+    setStudents(prev => {
+      const t = prev[idx];
+      if (!t) return prev;
+      const updated = [...prev];
+      if (type === 'TH') {
+        updated[idx] = {
+          ...t,
+          subjectMarksTH: { ...(t.subjectMarksTH || {}), [subj]: finalized },
+          subjectAbsentsTH: { ...(t.subjectAbsentsTH || {}), [subj]: false }
+        };
+      } else {
+        updated[idx] = {
+          ...t,
+          subjectMarksPR: { ...(t.subjectMarksPR || {}), [subj]: finalized },
+          subjectAbsentsPR: { ...(t.subjectAbsentsPR || {}), [subj]: false }
         };
       }
       return updated;
@@ -1133,6 +1320,8 @@ export function ResultPreparationTab({
   // Handle Absent Toggles
   const handleAbsentToggle = (idx: number, type: 'TH' | 'PR', checked: boolean, subj: string) => {
     if (examDocData?.published) return; // Locked if published
+    setSubjectSaveOutcome('idle');
+    setSubjectSubmitOutcome('idle');
 
     setStudents(prev => {
       const target = prev[idx];
@@ -1300,6 +1489,7 @@ export function ResultPreparationTab({
     });
 
     setIsSavingSubject(true);
+    setSubjectSaveOutcome('idle');
     try {
       const customMatch = customSubjectsList.find(c => c.name === subjectToSave && c.status === 'ACTIVE');
       const idToken = await auth.currentUser?.getIdToken();
@@ -1411,10 +1601,12 @@ export function ResultPreparationTab({
       }));
 
       setStatus({ type: 'success', message: `Saved draft marks for ${subjectToSave} via trusted server.` });
+      setSubjectSaveOutcome('saved');
       setEditReasonInput('');
       return true;
     } catch (err: any) {
       console.error('Failed to save subject marks:', err);
+      setSubjectSaveOutcome('error');
       setStatus({ type: 'error', message: 'Failed to save marks: ' + err.message + '. Your entered marks remain preserved.' });
       return false;
     } finally {
@@ -1428,6 +1620,7 @@ export function ResultPreparationTab({
 
   // EXPLICIT SUBJECT SUBMISSION (Separate from Save Draft!)
   const handleSubmitSubjectMarks = async (subjectToSubmit: string, studentsOverride?: any[]) => {
+    if (inFlightActionRef.current) return;
     const activeStudents = studentsOverride || students;
     const emptyCells = collectSubjectEmptyCells(subjectToSubmit, activeStudents);
     if (emptyCells.length > 0) {
@@ -1435,10 +1628,15 @@ export function ResultPreparationTab({
       return;
     }
 
+    inFlightActionRef.current = `SUBMIT_${subjectToSubmit}`;
     setIsSubmittingSubject(true);
+    setSubjectSubmitOutcome('idle');
     try {
       const savedOk = await handleSaveDraftMarks(subjectToSubmit, false, activeStudents, true);
-      if (!savedOk) return;
+      if (!savedOk) {
+        setSubjectSubmitOutcome('error');
+        return;
+      }
 
       const idToken = await auth.currentUser?.getIdToken();
       if (!idToken) throw new Error('Authentication required.');
@@ -1484,18 +1682,22 @@ export function ResultPreparationTab({
           : prev?.correctionsRequested
       }));
 
+      setSubjectSubmitOutcome('submitted');
       setStatus({ type: 'success', message: `${subjectToSubmit} explicitly marked as ${json.subjectStatus}!` });
       setActiveEntrySubject(null);
     } catch (err: any) {
+      setSubjectSubmitOutcome('error');
       setStatus({ type: 'error', message: err.message });
     } finally {
+      inFlightActionRef.current = null;
       setIsSubmittingSubject(false);
     }
   };
 
   // Admin Review: Approve Subject via Trusted Server API
   const handleApproveSubject = async (subj: string) => {
-    if (!isAdmin) return;
+    if (!isAdmin || inFlightActionRef.current) return;
+    inFlightActionRef.current = `APPROVE_SUBJ_${subj}`;
     setIsApprovingSubject(subj);
     try {
       const idToken = await auth.currentUser?.getIdToken();
@@ -1528,6 +1730,7 @@ export function ResultPreparationTab({
     } catch (err: any) {
       setStatus({ type: 'error', message: err.message });
     } finally {
+      inFlightActionRef.current = null;
       setIsApprovingSubject(null);
     }
   };
@@ -1593,8 +1796,10 @@ export function ResultPreparationTab({
 
   // Admin-only Explicit Exam Approval (Separate from Publication!)
   const handleApproveExam = async () => {
-    if (!isAdmin) return;
+    if (!isAdmin || inFlightActionRef.current) return;
+    inFlightActionRef.current = 'APPROVE_EXAM';
     setIsApprovingExam(true);
+    setApproveExamOutcome('idle');
     try {
       const idToken = await auth.currentUser?.getIdToken();
       if (!idToken) throw new Error('Authentication required.');
@@ -1617,19 +1822,22 @@ export function ResultPreparationTab({
       void fetchProgressMonitoring(monitoringYearFilter);
       setStatus({ type: 'success', message: 'Examination APPROVED. You may now proceed with separate Official Publication.' });
     } catch (err: any) {
+      setApproveExamOutcome('error');
       setStatus({ type: 'error', message: err.message });
     } finally {
+      inFlightActionRef.current = null;
       setIsApprovingExam(false);
     }
   };
 
   // Admin-only Unpublish / Reopen with Mandatory Audit Reason (Policy #5)
   const handleUnpublishExam = async () => {
-    if (!isAdmin) return;
+    if (!isAdmin || inFlightActionRef.current) return;
     if (unpublishReason.trim().length < 10) {
       setStatus({ type: 'error', message: 'A detailed audit reason (minimum 10 characters) is required to unpublish.' });
       return;
     }
+    inFlightActionRef.current = 'UNPUBLISH_EXAM';
     setIsUnpublishing(true);
     try {
       const idToken = await auth.currentUser?.getIdToken();
@@ -1663,6 +1871,7 @@ export function ResultPreparationTab({
     } catch (err: any) {
       setStatus({ type: 'error', message: err.message });
     } finally {
+      inFlightActionRef.current = null;
       setIsUnpublishing(false);
     }
   };
@@ -1687,33 +1896,78 @@ export function ResultPreparationTab({
       report.errors.unshift('CRITICAL: Examination must be explicitly APPROVED by Admin before publication.');
     }
 
+    // Pre-populate suggested performance-based remarks (strictly grounded in verified marks; editable before publish)
+    if (matrixData?.students) {
+      setStudentRemarks((prev) => {
+        const next = { ...prev };
+        matrixData.students.forEach((row: any) => {
+          const uid = row.studentUid || row.studentId;
+          if (!uid) return;
+          if (next[uid] === undefined) {
+            const isComplete = Boolean(row.isComplete);
+            const overallStatus: 'PASSED' | 'NG' | 'INCOMPLETE' =
+              row.overallStatus === 'NG' || row.overallGrade === 'NG'
+                ? 'NG'
+                : !isComplete
+                  ? 'INCOMPLETE'
+                  : 'PASSED';
+            next[uid] = suggestStudentRemark({
+              isComplete,
+              evaluatedSubjectCount: configuredSubjects.length,
+              overallStatus,
+              aggregatePercentage:
+                overallStatus === 'PASSED' && typeof row.aggregatePercentage === 'number'
+                  ? row.aggregatePercentage
+                  : null,
+              aggregateGpa:
+                overallStatus === 'PASSED' && typeof row.overallGpa === 'number'
+                  ? row.overallGpa
+                  : null,
+            });
+          }
+        });
+        return next;
+      });
+    }
+
     setValidationReport(report);
     setIsPublishModalOpen(true);
   };
 
   // Execute Final Publish Operation (Server recalculates authoritative Nepal CDC grades & GPA — NO new ranks!)
+  // Notification delivery is handled exclusively by the server's idempotent notification_outbox pipeline.
   const handleExecutePublish = async () => {
-    if (!validationReport?.valid || !isAdmin) return;
+    if (!validationReport?.valid || !isAdmin || inFlightActionRef.current) return;
+    inFlightActionRef.current = 'PUBLISH_EXAM';
     setIsPublishing(true);
+    setPublishExamOutcome('idle');
     setStatus({ type: 'info', message: 'Publishing official results with server-authoritative Nepal CDC grading...' });
 
     try {
       const examId = activeExamId || buildCanonicalExamId(selectedExam, selectedClass, selectedSection, selectedAcademicYear);
-      const studentSummaries = students.map((std) => ({
-        studentUid: std.studentUid,
-        studentId: std.studentId,
-        permanentStudentId: std.permanentStudentId || std.studentId,
-        studentEmis: std.studentEmis || '',
-        studentName: std.studentName,
-        rollNo: std.rollNo || '',
-        rollNumberSnapshot: std.rollNo || '',
-        email: std.email || '',
-        guardianEmail: std.guardianEmail || '',
-        guardianName: std.guardianName || ''
-      }));
+      const studentSummaries = students.map((std) => {
+        const uid = std.studentUid || std.studentId;
+        const customRemark = (studentRemarks[uid] ?? '').trim();
+        return {
+          studentUid: std.studentUid,
+          studentId: std.studentId,
+          permanentStudentId: std.permanentStudentId || std.studentId,
+          registrationNo: (std as any).registrationNo || '',
+          studentEmis: std.studentEmis || '',
+          studentName: std.studentName,
+          rollNo: std.rollNo || '',
+          rollNumberSnapshot: std.rollNo || '',
+          email: std.email || '',
+          guardianEmail: std.guardianEmail || '',
+          guardianName: std.guardianName || '',
+          personalizedRemark: customRemark,
+          classTeacherRemark: customRemark
+        };
+      });
 
       const idToken = await auth.currentUser?.getIdToken();
       if (!idToken) {
+        setPublishExamOutcome('error');
         setStatus({ type: 'error', message: 'Authentication required. Please sign in again.' });
         return;
       }
@@ -1738,46 +1992,6 @@ export function ResultPreparationTab({
         throw new Error(data.error || 'Server error while publishing results.');
       }
 
-      // Dispatch Publication Emails to Guardian Email (with fallback to Student Registered Email) + Portal Link
-      let emailFeedback: { totalSent: number; failedCount: number; smtpConfigured?: boolean; error?: string } = { totalSent: 0, failedCount: 0, smtpConfigured: true };
-      try {
-        const emailRes = await fetch('/api/results/send-publication-emails', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Authorization': `Bearer ${idToken}`
-          },
-          body: JSON.stringify({
-            examId,
-            examType: selectedExam,
-            className: selectedClass,
-            academicYear: selectedAcademicYear,
-            students: studentSummaries.map(s => ({
-              email: s.email || '',
-              guardianEmail: s.guardianEmail || '',
-              guardianName: s.guardianName || '',
-              name: s.studentName,
-              studentId: s.permanentStudentId || s.studentId,
-              studentUid: s.studentUid
-            }))
-          })
-        });
-
-        if (emailRes.ok) {
-          emailFeedback = await emailRes.json();
-        } else if (emailRes.status === 503) {
-          const errBody = await emailRes.json().catch(() => ({}));
-          emailFeedback = {
-            totalSent: 0,
-            failedCount: 0,
-            smtpConfigured: false,
-            error: errBody.error || 'SMTP service is not configured.'
-          };
-        }
-      } catch (mailErr: any) {
-        console.warn('Non-blocking publication email error:', mailErr);
-      }
-
       setExamDocData((prev: any) => ({ ...prev, published: true, status: 'PUBLISHED' }));
       setExamMonitoringList((prev) =>
         prev.map((item) =>
@@ -1785,18 +1999,21 @@ export function ResultPreparationTab({
         )
       );
       void fetchProgressMonitoring(monitoringYearFilter);
-      setPublishFeedback({ totalStudents: students.length, emailFeedback });
+      setPublishFeedback({
+        totalStudents: students.length,
+        emailFeedback: { totalSent: 0, failedCount: 0, smtpConfigured: true }
+      });
       setStatus({
         type: 'success',
-        message: emailFeedback.smtpConfigured === false
-          ? `Class ${selectedClass} — ${selectedExam} published! Email notifications skipped (SMTP not configured).`
-          : `Class ${selectedClass} — ${selectedExam} published! ${emailFeedback.totalSent} guardian / student email notification(s) sent.`
+        message: `Class ${selectedClass} — ${selectedExam} published! In-portal alerts and idempotent guardian email notifications queued via server outbox.`
       });
       setIsPublishModalOpen(false);
     } catch (err: any) {
       console.error('Error executing publish:', err);
+      setPublishExamOutcome('error');
       setStatus({ type: 'error', message: 'Failed to publish results: ' + err.message });
     } finally {
+      inFlightActionRef.current = null;
       setIsPublishing(false);
     }
   };
@@ -1984,7 +2201,7 @@ export function ResultPreparationTab({
                 <button
                   type="button"
                   onClick={() => setShowQuickSelector((prev) => !prev)}
-                  className="px-3 py-1.5 rounded-lg bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5"
+                  className="erp-btn erp-btn-secondary px-3 py-1.5 rounded-lg text-xs font-semibold gap-1.5"
                 >
                   <SlidersHorizontal className="w-3.5 h-3.5" />
                   <span>{showQuickSelector ? 'Hide Selector' : 'Quick Select'}</span>
@@ -1993,10 +2210,11 @@ export function ResultPreparationTab({
                   type="button"
                   onClick={() => fetchProgressMonitoring(monitoringYearFilter)}
                   disabled={loadingMonitoring}
-                  className="px-3 py-1.5 rounded-lg bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5"
+                  aria-busy={loadingMonitoring}
+                  className="erp-btn erp-btn-secondary px-3 py-1.5 rounded-lg text-xs font-semibold gap-1.5"
                   title="Refresh Monitoring Data"
                 >
-                  <RefreshCw className={`w-3.5 h-3.5 ${loadingMonitoring ? 'animate-spin text-indigo-600' : ''}`} />
+                  <RefreshCw className={`w-3.5 h-3.5 ${loadingMonitoring ? 'animate-spin' : ''}`} />
                   <span>Refresh</span>
                 </button>
               </div>
@@ -2172,7 +2390,7 @@ export function ResultPreparationTab({
                                   allowExistingWithoutSharedSetup: true
                                 });
                               }}
-                              className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs flex items-center gap-1 transition-all shadow-sm"
+                              className="erp-btn erp-btn-primary px-3 py-1.5 rounded-lg font-bold text-xs gap-1 shadow-sm"
                             >
                               Open <ChevronRight className="w-3.5 h-3.5" />
                             </button>
@@ -2182,7 +2400,7 @@ export function ResultPreparationTab({
                               <button
                                 type="button"
                                 onClick={() => setDeleteDraftModalExam({ ...ex, examId: cardExamId, examName: displayExamName })}
-                                className="p-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 transition-colors"
+                                className="erp-btn erp-btn-danger p-1.5 rounded-lg"
                                 title="Delete unpublished draft examination (Primary Admin only)"
                               >
                                 <Trash2 className="w-3.5 h-3.5" />
@@ -2272,7 +2490,7 @@ export function ResultPreparationTab({
                 setIsPreparationActive(false);
                 scrollWorkspaceToTop();
               }}
-              className="px-3.5 py-1.5 rounded-lg bg-white hover:bg-slate-100 text-slate-800 text-xs font-semibold inline-flex items-center gap-1.5 border border-slate-200 shadow-xs transition-colors"
+              className="erp-btn erp-btn-secondary px-3.5 py-1.5 rounded-lg text-xs font-semibold gap-1.5 shadow-xs"
             >
               <ArrowLeft className="w-3.5 h-3.5" />
               Back to Examinations
@@ -2281,7 +2499,8 @@ export function ResultPreparationTab({
               type="button"
               onClick={() => handleOpenPreparation()}
               disabled={loadingContext}
-              className="px-3 py-1.5 rounded-lg bg-white hover:bg-slate-100 text-slate-600 text-xs font-semibold inline-flex items-center gap-1.5 border border-slate-200 transition-colors disabled:opacity-50"
+              aria-busy={loadingContext}
+              className="erp-btn erp-btn-secondary px-3 py-1.5 rounded-lg text-xs font-semibold gap-1.5"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loadingContext ? 'animate-spin' : ''}`} />
               Refresh Data
@@ -2336,12 +2555,22 @@ export function ResultPreparationTab({
                 {/* Admin-only Explicit Approve Exam (Separate from Publication!) */}
                 {isAdmin && overallExamStatus === 'READY_FOR_REVIEW' && (
                   <button
+                    type="button"
                     onClick={handleApproveExam}
                     disabled={isApprovingExam}
-                    className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-white font-black text-xs flex items-center gap-1.5 shadow-md transition-all disabled:opacity-50"
+                    aria-busy={isApprovingExam}
+                    className={`erp-btn px-4 py-2 rounded-xl font-black text-xs gap-1.5 shadow-md ${
+                      approveExamOutcome === 'error'
+                        ? 'erp-btn-danger'
+                        : 'erp-btn-primary'
+                    }`}
                   >
-                    <ShieldCheck className="w-4 h-4" />
-                    {isApprovingExam ? 'Approving...' : 'Approve Exam'}
+                    {isApprovingExam ? <RefreshCw className="w-4 h-4 animate-spin" /> : <ShieldCheck className="w-4 h-4" />}
+                    {isApprovingExam
+                      ? 'Approving...'
+                      : approveExamOutcome === 'error'
+                      ? 'Approval failed — Retry'
+                      : 'Approve Exam'}
                   </button>
                 )}
 
@@ -2349,19 +2578,33 @@ export function ResultPreparationTab({
                 {canPublish ? (
                   overallExamStatus === 'PUBLISHED' ? (
                     <button
+                      type="button"
                       onClick={() => setUnpublishModalOpen(true)}
-                      className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-black text-xs flex items-center gap-1.5 shadow-md transition-all"
+                      disabled={isUnpublishing}
+                      aria-busy={isUnpublishing}
+                      className="erp-btn erp-btn-danger px-4 py-2 rounded-xl font-black text-xs gap-1.5 shadow-md"
                     >
                       <Unlock className="w-4 h-4" />
                       Unpublish / Reopen
                     </button>
                   ) : overallExamStatus === 'APPROVED' ? (
                     <button
+                      type="button"
                       onClick={handleInitiatePublish}
-                      className="px-5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-white font-black text-xs flex items-center gap-1.5 shadow-md transition-all"
+                      disabled={isPublishing}
+                      aria-busy={isPublishing}
+                      className={`erp-btn px-5 py-2 rounded-xl font-black text-xs gap-1.5 shadow-md ${
+                        publishExamOutcome === 'error'
+                          ? 'erp-btn-danger'
+                          : 'erp-btn-success'
+                      }`}
                     >
-                      <Send className="w-4 h-4" />
-                      Publish Official Results
+                      {isPublishing ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
+                      {isPublishing
+                        ? 'Publishing...'
+                        : publishExamOutcome === 'error'
+                        ? 'Publication failed — Retry'
+                        : 'Publish Official Results'}
                     </button>
                   ) : null
                 ) : (
@@ -2376,7 +2619,7 @@ export function ResultPreparationTab({
 
           {/* Subject Preparation Cards / Grid */}
           <div className="bg-white p-6 rounded-2xl border border-gray-200 shadow-sm space-y-4">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h3 className="text-base font-black text-gray-900 flex items-center gap-2">
                   <BookOpen className="w-5 h-5 text-blue-600" />
@@ -2386,6 +2629,27 @@ export function ResultPreparationTab({
                   Authoritative subject status, STEP 1 assigned teachers, and mark entry checkpoints.
                 </p>
               </div>
+              {(() => {
+                const pendingItems = configuredSubjects.filter((sName) => {
+                  const wf = examDocData?.subjectStatus?.[sName]?.status;
+                  return wf !== 'SUBMITTED' && wf !== 'RESUBMITTED' && wf !== 'APPROVED';
+                });
+                const completedCount = configuredSubjects.length - pendingItems.length;
+                return (
+                  <div className={`px-3 py-1.5 rounded-xl border text-xs font-bold ${
+                    pendingItems.length === 0
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                      : 'bg-amber-50 border-amber-200 text-amber-900'
+                  }`}>
+                    {pendingItems.length === 0
+                      ? `All ${configuredSubjects.length}/${configuredSubjects.length} subjects submitted — Ready for Admin review`
+                      : `Submitted: ${completedCount}/${configuredSubjects.length} • Pending: ${pendingItems.map((sName) => {
+                          const tName = teacherResolutions[sName]?.teacherName;
+                          return tName ? `${sName} (${tName})` : sName;
+                        }).join(', ')}`}
+                  </div>
+                );
+              })()}
             </div>
 
             {/* Subject Table */}
@@ -2495,19 +2759,22 @@ export function ResultPreparationTab({
                                 examDocData?.subjectStatus?.[subj]?.status === 'RESUBMITTED' ||
                                 examDocData?.subjectStatus?.[subj]?.status === 'MARKS_COMPLETE') && (
                                 <button
+                                  type="button"
                                   onClick={() => handleApproveSubject(subj)}
                                   disabled={isApprovingSubject === subj}
-                                  className="px-2.5 py-1 text-[11px] font-bold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 rounded-lg border border-emerald-200 disabled:opacity-50"
+                                  aria-busy={isApprovingSubject === subj}
+                                  className="erp-btn erp-btn-success px-2.5 py-1 text-[11px] font-bold rounded-lg"
                                 >
                                   {isApprovingSubject === subj ? 'Approving...' : 'Approve Subject'}
                                 </button>
                               )}
                               <button
+                                type="button"
                                 onClick={() => {
                                   setCorrectionModalSubject(subj);
                                   setCorrectionNote(correction?.note || '');
                                 }}
-                                className="px-2.5 py-1 text-[11px] font-bold text-amber-700 hover:bg-amber-50 rounded-lg border border-amber-200"
+                                className="erp-btn erp-btn-secondary px-2.5 py-1 text-[11px] font-bold rounded-lg"
                               >
                                 Request Correction
                               </button>
@@ -2517,6 +2784,7 @@ export function ResultPreparationTab({
                           {/* Enter / Edit Marks Button */}
                           {canAccess ? (
                             <button
+                              type="button"
                               onClick={() => {
                                 if (onNavigateToManual) {
                                   onNavigateToManual({
@@ -2539,10 +2807,14 @@ export function ResultPreparationTab({
                                   });
                                   setInitialSavedMarks(initMap);
                                   setEditReasonInput('');
+                                  setMarkValidationErrors({});
+                                  setSubjectSaveOutcome('idle');
+                                  setSubjectSubmitOutcome('idle');
+                                  setModalFocusedCell(null);
                                   setActiveEntrySubject(subj);
                                 }
                               }}
-                              className="px-3 py-1.5 text-xs font-black text-white bg-blue-600 hover:bg-blue-700 rounded-lg shadow-sm transition-colors"
+                              className="erp-btn erp-btn-primary px-3 py-1.5 text-xs font-black rounded-lg shadow-sm"
                             >
                               Enter / Edit Marks
                             </button>
@@ -2565,10 +2837,10 @@ export function ResultPreparationTab({
       {/* 3. Mark Entry Drawer / Modal */}
       {activeEntrySubject && (
         <ModalPortal>
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-gray-900/60 backdrop-blur-sm">
+        <div className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-gray-900/60 backdrop-blur-sm">
           <div className="bg-white rounded-2xl shadow-2xl border border-gray-200 w-full max-w-5xl max-h-[90vh] flex flex-col overflow-hidden">
             {/* Modal Header */}
-            <div className="p-5 border-b border-gray-100 flex items-center justify-between bg-gray-50/50">
+            <div className="p-5 border-b border-gray-100 flex flex-wrap items-center justify-between gap-3 bg-gray-50/50">
               <div>
                 <h3 className="text-lg font-black text-gray-900 flex items-center gap-2">
                   <Edit3 className="w-5 h-5 text-blue-600" />
@@ -2578,18 +2850,46 @@ export function ResultPreparationTab({
                   Class {selectedClass} • {selectedExam} • {selectedAcademicYear} • Saving persists marks as <strong>DRAFT</strong> (unpublished).
                 </p>
               </div>
-              <button
-                onClick={() => {
-                  if (isSubjectEntryDirty(activeEntrySubject)) {
-                    setShowSubjectDiscardModal(true);
-                  } else {
-                    setActiveEntrySubject(null);
-                  }
-                }}
-                className="p-2 text-gray-400 hover:text-gray-600 rounded-xl hover:bg-gray-100 transition-colors cursor-pointer"
-              >
-                <X className="w-5 h-5" />
-              </button>
+              <div className="flex items-center gap-2.5">
+                {/* Real-time Save Status Badge */}
+                {isSavingSubject ? (
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-blue-50 text-blue-700 border border-blue-200 text-[11px] font-bold">
+                    <RefreshCw className="w-3 h-3 animate-spin" />
+                    Saving...
+                  </span>
+                ) : subjectSaveOutcome === 'error' ? (
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-rose-50 text-rose-700 border border-rose-200 text-[11px] font-bold">
+                    <AlertCircle className="w-3 h-3" />
+                    Save failed — Retry
+                  </span>
+                ) : isSubjectEntryDirty(activeEntrySubject) ? (
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-amber-50 text-amber-800 border border-amber-200 text-[11px] font-bold">
+                    <Clock className="w-3 h-3 text-amber-600" />
+                    Unsaved Changes
+                  </span>
+                ) : subjectSaveOutcome === 'saved' ? (
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200 text-[11px] font-bold">
+                    <CheckCircle2 className="w-3 h-3" />
+                    Saved
+                  </span>
+                ) : null}
+
+                <button
+                  disabled={isSavingSubject || isSubmittingSubject}
+                  onClick={() => {
+                    if (isSavingSubject || isSubmittingSubject) return;
+                    if (isSubjectEntryDirty(activeEntrySubject)) {
+                      setShowSubjectDiscardModal(true);
+                    } else {
+                      setActiveEntrySubject(null);
+                    }
+                  }}
+                  aria-label="Close subject mark entry modal"
+                  className="p-2 text-gray-400 hover:text-gray-600 rounded-xl hover:bg-gray-100 transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
             </div>
 
             {/* Modal Table Body */}
@@ -2658,10 +2958,30 @@ export function ResultPreparationTab({
               {(() => {
                 const config = subjectConfigs[activeEntrySubject] || { thFullMarks: 75, prFullMarks: 25, hasTh: true, hasPr: true };
                 const isLocked = Boolean(examDocData?.published || examDocData?.status === 'PUBLISHED') || !canTeacherAccessSubject(userRole, teacherProfile, selectedClass, activeEntrySubject, selectedSection, selectedAcademicYear);
+                const activeModalErrors = Object.values(markValidationErrors).filter(Boolean);
 
                 return (
                   <>
-                    <table className="w-full text-left text-xs">
+                    {/* Fixed-Height Non-Jumping Validation & Keyboard Navigation Strip */}
+                    <div className="min-h-[38px] px-3.5 py-2 rounded-xl bg-slate-50 border border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      {activeModalErrors.length > 0 ? (
+                        <div className="flex items-center gap-2 text-rose-700 font-bold" role="status" aria-live="polite">
+                          <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                          <span>{activeModalErrors[0]}</span>
+                        </div>
+                      ) : (
+                        <div className="flex items-center gap-2 text-slate-600 font-medium">
+                          <span>Use <strong>Arrow keys</strong> or <strong>Enter</strong> to navigate cells. Type <strong>AB</strong> for absent; <strong>Backspace/Delete</strong> clears <strong>0</strong> normally.</span>
+                        </div>
+                      )}
+                      <div className="flex items-center gap-2 text-[11px] font-bold text-slate-500">
+                        <span className="px-2 py-0.5 rounded bg-white border border-slate-200 text-slate-700">Valid: 0–Max</span>
+                        <span className="px-2 py-0.5 rounded bg-red-50 border border-red-200 text-red-700">AB: Absent</span>
+                        <span className="px-2 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800">Empty: Missing</span>
+                      </div>
+                    </div>
+
+                    <table className="w-full text-left text-xs tabular-nums">
                       <thead>
                         <tr className="bg-gray-50 text-gray-600 font-black uppercase tracking-wider border-b border-gray-200">
                           <th className="py-2.5 px-3">Roll</th>
@@ -2677,61 +2997,120 @@ export function ResultPreparationTab({
                         {students.map((std, idx) => {
                           const isAbsTH = Boolean(std.subjectAbsentsTH?.[activeEntrySubject]);
                           const isAbsPR = Boolean(std.subjectAbsentsPR?.[activeEntrySubject]);
+                          const thVal = String(std.subjectMarksTH?.[activeEntrySubject] ?? '');
+                          const prVal = String(std.subjectMarksPR?.[activeEntrySubject] ?? '');
+                          const isThEmpty = !isAbsTH && thVal.trim() === '';
+                          const isPrEmpty = !isAbsPR && prVal.trim() === '';
                           const thErr = markValidationErrors[`${idx}_TH`];
                           const prErr = markValidationErrors[`${idx}_PR`];
+                          const isRowFocused = modalFocusedCell?.idx === idx;
 
                           return (
-                            <tr key={std.studentUid} className="hover:bg-blue-50/30 transition-colors">
+                            <tr
+                              key={std.studentUid}
+                              className={`transition-colors ${
+                                isRowFocused ? 'bg-blue-50/70' : 'hover:bg-blue-50/30'
+                              }`}
+                            >
                               <td className="py-2 px-3 font-mono font-bold text-gray-800">{std.rollNo || '—'}</td>
                               <td className="py-2 px-3 font-bold text-gray-900">{std.studentName}</td>
                               <td className="py-2 px-3 font-mono text-[11px] text-gray-500">{std.permanentStudentId || std.studentId}</td>
 
                               {/* Theory Input */}
-                              <td className="py-2 px-3 text-center">
+                              <td className={`py-2 px-3 text-center transition-colors ${
+                                modalFocusedCell?.idx === idx && modalFocusedCell?.type === 'TH' ? 'bg-blue-100/50' : ''
+                              }`}>
                                 <div className="flex flex-col items-center">
-                                  <input
-                                    type="text"
-                                    inputMode="decimal"
-                                    disabled={isLocked || isAbsTH}
-                                    value={isAbsTH ? 'AB' : (std.subjectMarksTH?.[activeEntrySubject] ?? '')}
-                                    onChange={e => handleMarkChange(idx, 'TH', e.target.value, activeEntrySubject)}
-                                    placeholder={isAbsTH ? 'AB' : `0–${config.thFullMarks}`}
-                                    className={`w-20 px-2 py-1 text-center font-bold font-mono text-sm border rounded-lg outline-none transition-all ${
-                                      isAbsTH ? 'bg-red-50 text-red-600 border-red-200 font-black' : isLocked ? 'bg-gray-100 text-gray-500 cursor-not-allowed' : 'bg-white focus:ring-2 focus:ring-blue-500'
-                                    }`}
-                                  />
-                                  {thErr && <span className="text-[10px] text-red-600 font-bold mt-0.5">{thErr}</span>}
+                                  {config.hasTh ? (
+                                    <input
+                                      ref={el => { modalCellRefs.current[`${idx}_TH`] = el; }}
+                                      type="text"
+                                      inputMode="decimal"
+                                      disabled={isLocked}
+                                      aria-label={`${std.studentName} ${activeEntrySubject} Theory Marks`}
+                                      aria-invalid={Boolean(thErr)}
+                                      title={thErr || `Enter Theory mark (0 to ${config.thFullMarks}) or AB`}
+                                      value={isAbsTH ? 'AB' : thVal}
+                                      onFocus={() => setModalFocusedCell({ idx, type: 'TH' })}
+                                      onChange={e => handleMarkChange(idx, 'TH', e.target.value, activeEntrySubject)}
+                                      onBlur={() => {
+                                        handleMarkBlur(idx, 'TH', activeEntrySubject);
+                                        setModalFocusedCell(prev => (prev?.idx === idx && prev?.type === 'TH' ? null : prev));
+                                      }}
+                                      onKeyDown={e => handleModalMarkKeyDown(e, idx, 'TH', Boolean(config.hasPr))}
+                                      placeholder={isAbsTH ? 'AB' : 'Missing'}
+                                      className={`w-20 px-2 py-1 text-center font-bold font-mono text-sm border rounded-lg outline-none transition-all ${
+                                        thErr
+                                          ? 'bg-rose-50 text-rose-800 border-rose-500 ring-2 ring-rose-500/20'
+                                          : isAbsTH
+                                          ? 'bg-red-50 text-red-600 border-red-200 font-black'
+                                          : isLocked
+                                          ? 'bg-gray-100 text-gray-500 cursor-not-allowed'
+                                          : isThEmpty
+                                          ? 'bg-amber-50/40 border-amber-300 text-gray-800 placeholder:text-amber-500/80 placeholder:text-[11px] placeholder:font-sans focus:bg-white focus:border-blue-600 focus:ring-2 focus:ring-blue-500/20'
+                                          : 'bg-white border-gray-300 text-gray-900 focus:border-blue-600 focus:ring-2 focus:ring-blue-500/20'
+                                      }`}
+                                    />
+                                  ) : (
+                                    <span className="inline-flex items-center justify-center w-20 py-1 rounded-lg bg-slate-100 text-slate-400 text-[11px] font-bold border border-slate-200 select-none">
+                                      N/A
+                                    </span>
+                                  )}
                                 </div>
                               </td>
 
                               {/* Absent TH Toggle */}
                               <td className="py-2 px-3 text-center">
-                                <input
-                                  type="checkbox"
-                                  disabled={isLocked}
-                                  checked={isAbsTH}
-                                  onChange={e => handleAbsentToggle(idx, 'TH', e.target.checked, activeEntrySubject)}
-                                  className="w-4 h-4 text-red-600 rounded focus:ring-red-500 disabled:opacity-50"
-                                />
+                                {config.hasTh ? (
+                                  <input
+                                    type="checkbox"
+                                    disabled={isLocked}
+                                    checked={isAbsTH}
+                                    aria-label={`Mark ${std.studentName} Theory Absent`}
+                                    onChange={e => handleAbsentToggle(idx, 'TH', e.target.checked, activeEntrySubject)}
+                                    className="w-4 h-4 text-red-600 rounded focus:ring-red-500 disabled:opacity-50 cursor-pointer"
+                                  />
+                                ) : (
+                                  <span className="text-gray-400 text-[11px] font-semibold">N/A</span>
+                                )}
                               </td>
 
                               {/* Practical Input (Optional) */}
                               {config.hasPr ? (
                                 <>
-                                  <td className="py-2 px-3 text-center">
+                                  <td className={`py-2 px-3 text-center transition-colors ${
+                                    modalFocusedCell?.idx === idx && modalFocusedCell?.type === 'PR' ? 'bg-blue-100/50' : ''
+                                  }`}>
                                     <div className="flex flex-col items-center">
                                       <input
+                                        ref={el => { modalCellRefs.current[`${idx}_PR`] = el; }}
                                         type="text"
                                         inputMode="decimal"
-                                        disabled={isLocked || isAbsPR}
-                                        value={isAbsPR ? 'AB' : (std.subjectMarksPR?.[activeEntrySubject] ?? '')}
+                                        disabled={isLocked}
+                                        aria-label={`${std.studentName} ${activeEntrySubject} Practical Marks`}
+                                        aria-invalid={Boolean(prErr)}
+                                        title={prErr || `Enter Practical mark (0 to ${config.prFullMarks}) or AB`}
+                                        value={isAbsPR ? 'AB' : prVal}
+                                        onFocus={() => setModalFocusedCell({ idx, type: 'PR' })}
                                         onChange={e => handleMarkChange(idx, 'PR', e.target.value, activeEntrySubject)}
-                                        placeholder={isAbsPR ? 'AB' : `0–${config.prFullMarks}`}
+                                        onBlur={() => {
+                                          handleMarkBlur(idx, 'PR', activeEntrySubject);
+                                          setModalFocusedCell(prev => (prev?.idx === idx && prev?.type === 'PR' ? null : prev));
+                                        }}
+                                        onKeyDown={e => handleModalMarkKeyDown(e, idx, 'PR', Boolean(config.hasPr))}
+                                        placeholder={isAbsPR ? 'AB' : 'Missing'}
                                         className={`w-20 px-2 py-1 text-center font-bold font-mono text-sm border rounded-lg outline-none transition-all ${
-                                          isAbsPR ? 'bg-red-50 text-red-600 border-red-200 font-black' : isLocked ? 'bg-gray-100 text-gray-500 cursor-not-allowed' : 'bg-white focus:ring-2 focus:ring-blue-500'
+                                          prErr
+                                            ? 'bg-rose-50 text-rose-800 border-rose-500 ring-2 ring-rose-500/20'
+                                            : isAbsPR
+                                            ? 'bg-red-50 text-red-600 border-red-200 font-black'
+                                            : isLocked
+                                            ? 'bg-gray-100 text-gray-500 cursor-not-allowed'
+                                            : isPrEmpty
+                                            ? 'bg-amber-50/40 border-amber-300 text-gray-800 placeholder:text-amber-500/80 placeholder:text-[11px] placeholder:font-sans focus:bg-white focus:border-blue-600 focus:ring-2 focus:ring-blue-500/20'
+                                            : 'bg-white border-gray-300 text-gray-900 focus:border-blue-600 focus:ring-2 focus:ring-blue-500/20'
                                         }`}
                                       />
-                                      {prErr && <span className="text-[10px] text-red-600 font-bold mt-0.5">{prErr}</span>}
                                     </div>
                                   </td>
 
@@ -2741,8 +3120,9 @@ export function ResultPreparationTab({
                                       type="checkbox"
                                       disabled={isLocked}
                                       checked={isAbsPR}
+                                      aria-label={`Mark ${std.studentName} Practical Absent`}
                                       onChange={e => handleAbsentToggle(idx, 'PR', e.target.checked, activeEntrySubject)}
-                                      className="w-4 h-4 text-red-600 rounded focus:ring-red-500 disabled:opacity-50"
+                                      className="w-4 h-4 text-red-600 rounded focus:ring-red-500 disabled:opacity-50 cursor-pointer"
                                     />
                                   </td>
                                 </>
@@ -2780,38 +3160,71 @@ export function ResultPreparationTab({
             </div>
 
             {/* Modal Footer */}
-            <div className="p-4 border-t border-gray-100 flex items-center justify-between bg-gray-50/50">
+            <div className="p-4 border-t border-gray-100 flex flex-wrap items-center justify-between gap-3 bg-gray-50/50">
               <span className="text-xs text-gray-500 font-medium">
                 Note: Saving stores marks in draft. Students and portals will not see these until official publication.
               </span>
               <div className="flex items-center gap-3">
                 <button
+                  type="button"
+                  disabled={isSavingSubject || isSubmittingSubject}
                   onClick={() => {
+                    if (isSavingSubject || isSubmittingSubject) return;
                     if (isSubjectEntryDirty(activeEntrySubject)) {
                       setShowSubjectDiscardModal(true);
                     } else {
                       setActiveEntrySubject(null);
                     }
                   }}
-                  className="px-4 py-2 border border-gray-200 rounded-xl font-bold text-xs text-gray-600 hover:bg-gray-100 transition-colors cursor-pointer"
+                  className="erp-btn erp-btn-secondary px-4 py-2 rounded-xl font-bold text-xs cursor-pointer"
                 >
                   Cancel
                 </button>
                 <button
+                  type="button"
                   onClick={() => handleSaveDraftMarks(activeEntrySubject)}
                   disabled={isSavingSubject || isSubmittingSubject || Boolean(examDocData?.published)}
-                  className="px-4 py-2 bg-slate-800 hover:bg-slate-900 text-white font-bold text-xs rounded-xl flex items-center gap-1.5 shadow-sm transition-all disabled:opacity-50 cursor-pointer"
+                  aria-busy={isSavingSubject}
+                  className={`erp-btn px-4 py-2 font-bold text-xs rounded-xl gap-1.5 shadow-sm cursor-pointer ${
+                    subjectSaveOutcome === 'error'
+                      ? 'erp-btn-danger'
+                      : subjectSaveOutcome === 'saved' && !isSubjectEntryDirty(activeEntrySubject)
+                      ? 'erp-btn-success'
+                      : 'erp-btn-secondary'
+                  }`}
                 >
-                  {isSavingSubject ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
-                  Save Draft
+                  {isSavingSubject ? (
+                    <RefreshCw className="w-4 h-4 animate-spin" />
+                  ) : subjectSaveOutcome === 'saved' && !isSubjectEntryDirty(activeEntrySubject) ? (
+                    <CheckCircle2 className="w-4 h-4" />
+                  ) : (
+                    <Save className="w-4 h-4" />
+                  )}
+                  {isSavingSubject
+                    ? 'Saving...'
+                    : subjectSaveOutcome === 'error'
+                    ? 'Save failed — Retry'
+                    : subjectSaveOutcome === 'saved' && !isSubjectEntryDirty(activeEntrySubject)
+                    ? 'Saved'
+                    : 'Save Draft'}
                 </button>
                 <button
+                  type="button"
                   onClick={() => handleSubmitSubjectMarks(activeEntrySubject)}
                   disabled={isSavingSubject || isSubmittingSubject || Boolean(examDocData?.published)}
-                  className="px-5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-black text-xs rounded-xl flex items-center gap-1.5 shadow-sm transition-all disabled:opacity-50 cursor-pointer"
+                  aria-busy={isSubmittingSubject}
+                  className={`erp-btn px-5 py-2 font-black text-xs rounded-xl gap-1.5 shadow-sm cursor-pointer ${
+                    subjectSubmitOutcome === 'error'
+                      ? 'erp-btn-danger'
+                      : 'erp-btn-primary'
+                  }`}
                 >
                   {isSubmittingSubject ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
-                  {examDocData?.subjectStatus?.[activeEntrySubject]?.status === 'CORRECTION_REQUESTED'
+                  {isSubmittingSubject
+                    ? 'Submitting...'
+                    : subjectSubmitOutcome === 'error'
+                    ? 'Submission failed — Retry'
+                    : examDocData?.subjectStatus?.[activeEntrySubject]?.status === 'CORRECTION_REQUESTED'
                     ? 'Resubmit Subject Marks'
                     : 'Submit Subject Marks'}
                 </button>
@@ -2876,7 +3289,7 @@ export function ResultPreparationTab({
       {/* 4. Complete Class Review Modal */}
       {isReviewModalOpen && (
         <ModalPortal>
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-gray-900/60 backdrop-blur-sm">
+        <div className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-gray-900/60 backdrop-blur-sm">
           <div className="bg-white rounded-2xl shadow-2xl border border-gray-200 w-full max-w-6xl max-h-[92vh] flex flex-col overflow-hidden">
             <div className="p-5 border-b border-gray-100 flex items-center justify-between bg-gray-50/50">
               <div>
@@ -2916,7 +3329,7 @@ export function ResultPreparationTab({
       {/* 5. Correction Request Modal */}
       {correctionModalSubject && (
         <ModalPortal>
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-gray-900/60 backdrop-blur-sm">
+        <div className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-gray-900/60 backdrop-blur-sm">
           <div className="bg-white rounded-2xl shadow-xl border border-gray-200 w-full max-w-md p-6 space-y-4">
             <h3 className="text-base font-black text-gray-900 flex items-center gap-2">
               <MessageSquare className="w-5 h-5 text-amber-600" />
@@ -2958,7 +3371,7 @@ export function ResultPreparationTab({
       {/* 6. Pre-Publication Validation & Publish Modal */}
       {isPublishModalOpen && validationReport && (
         <ModalPortal>
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-gray-900/60 backdrop-blur-sm">
+        <div className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-gray-900/60 backdrop-blur-sm">
           <div className="bg-white rounded-2xl shadow-2xl border border-gray-200 w-full max-w-lg p-6 space-y-5">
             <div className="flex items-center justify-between pb-3 border-b border-gray-100">
               <h3 className="text-base font-black text-gray-900 flex items-center gap-2">
@@ -2998,14 +3411,68 @@ export function ResultPreparationTab({
               </div>
             )}
 
+            {/* Personalized Remarks Review & Customization before Publication */}
+            {validationReport.valid && students.length > 0 && (
+              <div className="bg-slate-50 border border-slate-200 p-4 rounded-xl space-y-2.5 text-xs">
+                <div className="flex items-center justify-between">
+                  <div className="font-bold text-slate-800">
+                    Personalized Student Remarks (Bold in Report Card &amp; PDF)
+                  </div>
+                  <span className="text-[10px] text-slate-500 font-semibold">
+                    Editable before publish — preserved in snapshot
+                  </span>
+                </div>
+                <div className="max-h-48 overflow-y-auto space-y-2 pr-1">
+                  {students.map((std) => {
+                    const uid = std.studentUid || std.studentId;
+                    const remarkVal = studentRemarks[uid] ?? '';
+                    return (
+                      <div key={uid} className="bg-white border border-slate-200 rounded-lg p-2 space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-bold text-slate-800 truncate">
+                            {std.rollNo ? `#${std.rollNo} ` : ''}{std.studentName}
+                          </span>
+                          <select
+                            value=""
+                            onChange={(e) => {
+                              if (e.target.value) {
+                                setStudentRemarks((prev) => ({ ...prev, [uid]: e.target.value }));
+                              }
+                            }}
+                            className="text-[10px] border border-slate-200 rounded px-1.5 py-0.5 text-slate-600 bg-slate-50"
+                          >
+                            <option value="">Insert preset...</option>
+                            {PERFORMANCE_REMARK_PRESETS.map((p) => (
+                              <option key={p.tier} value={p.text}>
+                                {p.label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <input
+                          type="text"
+                          value={remarkVal}
+                          onChange={(e) =>
+                            setStudentRemarks((prev) => ({ ...prev, [uid]: e.target.value }))
+                          }
+                          placeholder="Leave empty or enter verified performance remark..."
+                          className="w-full px-2.5 py-1 border border-slate-200 rounded text-xs font-bold text-slate-900 focus:ring-1 focus:ring-blue-500 outline-none"
+                        />
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
             {/* Post-Publish Details */}
             {validationReport.valid && (
               <div className="bg-gray-50 border border-gray-200 p-4 rounded-xl space-y-2 text-xs text-gray-600">
                 <div className="font-bold text-gray-800">What happens on official publication:</div>
                 <ul className="list-disc list-inside space-y-1 text-[11px]">
                   <li>Server authoritatively recalculates Nepal CDC 35% subject grades, Strict NG, and unweighted GPA (no new ranks generated).</li>
-                  <li>Immutable template snapshot and published records are saved and locked for student portal viewing.</li>
-                  <li>Secure email notification + portal link is sent to each student&apos;s registered guardian email.</li>
+                  <li>Immutable template snapshot, customized bold remarks, and published records are saved and locked for student portal viewing.</li>
+                  <li>In-portal notifications and single idempotent guardian email alerts are queued via the server outbox (no marks exposed in email).</li>
                 </ul>
               </div>
             )}
@@ -3013,19 +3480,31 @@ export function ResultPreparationTab({
             {/* Action Buttons */}
             <div className="flex items-center justify-end gap-3 pt-2">
               <button
-                onClick={() => setIsPublishModalOpen(false)}
-                className="px-4 py-2 border rounded-xl text-xs font-bold text-gray-600 hover:bg-gray-100"
+                type="button"
+                disabled={isPublishing}
+                onClick={() => !isPublishing && setIsPublishModalOpen(false)}
+                className="erp-btn erp-btn-secondary px-4 py-2 rounded-xl text-xs font-bold"
               >
                 {validationReport.valid ? 'Cancel' : 'Dismiss'}
               </button>
               {validationReport.valid && (
                 <button
+                  type="button"
                   onClick={handleExecutePublish}
                   disabled={isPublishing}
-                  className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs rounded-xl flex items-center gap-2 shadow-sm transition-all disabled:opacity-50"
+                  aria-busy={isPublishing}
+                  className={`erp-btn px-5 py-2.5 font-black text-xs rounded-xl gap-2 shadow-sm ${
+                    publishExamOutcome === 'error'
+                      ? 'erp-btn-danger'
+                      : 'erp-btn-success'
+                  }`}
                 >
                   {isPublishing ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
-                  Confirm & Publish Results
+                  {isPublishing
+                    ? 'Publishing...'
+                    : publishExamOutcome === 'error'
+                    ? 'Publication failed — Retry'
+                    : 'Confirm & Publish Results'}
                 </button>
               )}
             </div>
@@ -3036,7 +3515,7 @@ export function ResultPreparationTab({
       {/* Add New Academic Year Modal */}
       {isAddYearModalOpen && (
         <ModalPortal>
-        <div className="fixed inset-0 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4 z-50">
+        <div className="fixed inset-0 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4 z-[70]">
           <div className="bg-white p-6 rounded-2xl border border-gray-200 shadow-xl max-w-md w-full space-y-4">
             <div className="flex items-center justify-between pb-3 border-b border-gray-100">
               <h3 className="text-base font-black text-gray-900 flex items-center gap-2">
@@ -3144,7 +3623,7 @@ export function ResultPreparationTab({
       {/* Admin-Only Unpublish / Reopen Modal (Policy #5) */}
       {unpublishModalOpen && (
         <ModalPortal>
-        <div className="fixed inset-0 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4 z-50">
+        <div className="fixed inset-0 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4 z-[70]">
           <div className="bg-white p-6 rounded-2xl border border-gray-200 shadow-xl max-w-md w-full space-y-4">
             <h3 className="text-base font-black text-gray-900">Unpublish &amp; Reopen Examination</h3>
             <p className="text-xs text-gray-600">
@@ -3152,25 +3631,29 @@ export function ResultPreparationTab({
             </p>
             <textarea
               rows={3}
+              disabled={isUnpublishing}
               value={unpublishReason}
               onChange={(e) => setUnpublishReason(e.target.value)}
               placeholder="Enter mandatory audit reason (min 10 characters)..."
-              className="w-full p-3 border border-gray-300 rounded-xl text-xs outline-none focus:ring-2 focus:ring-rose-500"
+              className="w-full p-3 border border-gray-300 rounded-xl text-xs outline-none focus:ring-2 focus:ring-rose-500 disabled:bg-gray-100"
             />
             <div className="flex justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setUnpublishModalOpen(false)}
-                className="px-4 py-2 rounded-xl border border-gray-300 text-xs font-bold text-gray-700"
+                disabled={isUnpublishing}
+                onClick={() => !isUnpublishing && setUnpublishModalOpen(false)}
+                className="erp-btn erp-btn-secondary px-4 py-2 rounded-xl text-xs font-bold"
               >
                 Cancel
               </button>
               <button
                 type="button"
                 disabled={isUnpublishing || unpublishReason.trim().length < 10}
+                aria-busy={isUnpublishing}
                 onClick={handleUnpublishExam}
-                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold disabled:bg-gray-300"
+                className="erp-btn erp-btn-danger px-4 py-2 rounded-xl text-xs font-bold gap-1.5"
               >
+                {isUnpublishing ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Unlock className="w-3.5 h-3.5" />}
                 {isUnpublishing ? 'Unpublishing...' : 'Confirm Unpublish'}
               </button>
             </div>
@@ -3181,7 +3664,7 @@ export function ResultPreparationTab({
       {/* Primary Admin Delete Draft Examination Modal */}
       {deleteDraftModalExam && (
         <ModalPortal>
-        <div className="fixed inset-0 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4 z-50">
+        <div className="fixed inset-0 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4 z-[70]">
           <div className="bg-white p-6 rounded-2xl border border-gray-200 shadow-xl max-w-md w-full space-y-4">
             <div className="flex items-center gap-2.5 text-rose-700">
               <div className="p-2 rounded-xl bg-rose-100">
@@ -3199,15 +3682,16 @@ export function ResultPreparationTab({
                 type="button"
                 disabled={isDeletingDraft}
                 onClick={() => setDeleteDraftModalExam(null)}
-                className="px-4 py-2 rounded-xl border border-gray-300 text-xs font-bold text-gray-700 hover:bg-gray-50"
+                className="erp-btn erp-btn-secondary px-4 py-2 rounded-xl text-xs font-bold"
               >
                 Cancel
               </button>
               <button
                 type="button"
                 disabled={isDeletingDraft}
+                aria-busy={isDeletingDraft}
                 onClick={handleConfirmDeleteDraft}
-                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold disabled:bg-gray-300 flex items-center gap-1.5"
+                className="erp-btn erp-btn-danger px-4 py-2 rounded-xl text-xs font-bold gap-1.5"
               >
                 {isDeletingDraft ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Trash2 className="w-3.5 h-3.5" />}
                 {isDeletingDraft ? 'Deleting...' : 'Delete Draft'}

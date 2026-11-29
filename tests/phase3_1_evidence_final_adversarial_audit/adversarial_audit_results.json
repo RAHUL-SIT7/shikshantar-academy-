@@ -1,0 +1,370 @@
+{
+  "executedAt": "2026-11-28T13:37:23.607Z",
+  "environment": {
+    "projectId": "demo-shikshantar-test",
+    "authEmulatorHost": "127.0.0.1:9098",
+    "firestoreEmulatorHost": "127.0.0.1:8085",
+    "productionDataTouched": false,
+    "realExternalEmailsSent": false
+  },
+  "counts": {
+    "total": 25,
+    "pass": 18,
+    "warn": 3,
+    "fail": 4
+  },
+  "stressMetrics": {
+    "scale_10": {
+      "students": 10,
+      "classes": 2,
+      "uniqueGuardians": 5,
+      "httpStatus": 200,
+      "publishedStudents": 10,
+      "outboxProcessedInline": true,
+      "drainCalls": 0,
+      "emailsDispatched": 5,
+      "duplicateCount": 0,
+      "missingCount": 0,
+      "durationMs": 724,
+      "rssMemoryMb": 336
+    },
+    "scale_50": {
+      "students": 50,
+      "classes": 5,
+      "uniqueGuardians": 25,
+      "httpStatus": 200,
+      "publishedStudents": 50,
+      "outboxProcessedInline": true,
+      "drainCalls": 0,
+      "emailsDispatched": 25,
+      "duplicateCount": 0,
+      "missingCount": 0,
+      "durationMs": 2257,
+      "rssMemoryMb": 352
+    },
+    "scale_100": {
+      "students": 100,
+      "classes": 10,
+      "uniqueGuardians": 50,
+      "httpStatus": 200,
+      "publishedStudents": 100,
+      "outboxProcessedInline": true,
+      "drainCalls": 0,
+      "emailsDispatched": 50,
+      "duplicateCount": 0,
+      "missingCount": 0,
+      "durationMs": 4438,
+      "rssMemoryMb": 385
+    },
+    "scale_300": {
+      "students": 300,
+      "classes": 10,
+      "uniqueGuardians": 150,
+      "httpStatus": 200,
+      "publishedStudents": 300,
+      "outboxProcessedInline": true,
+      "drainCalls": 0,
+      "emailsDispatched": 150,
+      "duplicateCount": 0,
+      "missingCount": 0,
+      "durationMs": 10664,
+      "rssMemoryMb": 505
+    }
+  },
+  "findings": [
+    {
+      "id": "P5-GRADING",
+      "phase": "Phase 5",
+      "title": "Nepal CDC 35% boundary, component independence, NG/AB/0/missing, invalid marks & 200-case property test",
+      "status": "PASS",
+      "details": "All 16 grade boundaries, 35% TH/PR independence (26.25/75, 8.75/25), strict NG Option A, AB vs 0 vs missing, negative/over-full rejection, and 200 randomized property checks passed.",
+      "evidence": {
+        "pm75": 26.25,
+        "pm25": 8.75,
+        "pm100": 35,
+        "exact35Grade": "D",
+        "aggPassGpa": 3.8,
+        "aggMultiNgFailed": 3,
+        "propFailures": 0
+      }
+    },
+    {
+      "id": "P2-SHARE-WORKFLOW",
+      "phase": "Phase 2",
+      "title": "Share Mode draft save, subject submit, premature publish block & RBAC block",
+      "status": "FAIL",
+      "details": "init=200, saveDraft=403, submit=403, emailsOnDraft=0, earlyPubRejected=1, teacherPub=403, teacherUnpub=403",
+      "evidence": {
+        "shareExamId": "FIRST_TERMINAL_3_A_2082",
+        "saveErr": "Forbidden: You are not authorized to save marks for this class, section, academic year, and subject.",
+        "submitErr": "Forbidden: You are not authorized to submit marks for this class and subject.",
+        "earlyPubReject": {
+          "examId": "FIRST_TERMINAL_3_A_2082",
+          "examName": "First Terminal Examination",
+          "className": "3",
+          "section": "A",
+          "code": "NOT_APPROVED",
+          "statusCode": 400,
+          "reason": "Exam must be explicitly APPROVED before publication (current status: DRAFT, mode: CONNECTED)."
+        }
+      }
+    },
+    {
+      "id": "P2-STANDALONE-PARTIAL-CYCLE",
+      "phase": "Phase 2",
+      "title": "Standalone individual publish, duplicate 409, unfinished 400, unpublish & Cycle-2 republish",
+      "status": "PASS",
+      "details": "pub1=200, dup=409, incomplete=400, unpub=200, cycle2=200, emails=2, stalePublishedStudentUidsAfterUnpub=[\"st_single_a\"]",
+      "evidence": {
+        "stalePublishedStudentUids": [
+          "st_single_a"
+        ]
+      }
+    },
+    {
+      "id": "DEF-P2-STALE-PARTIAL-UIDS",
+      "phase": "Phase 2",
+      "title": "Unpublish on partialPublished exam does not clear exams.publishedStudentUids array",
+      "status": "WARN",
+      "severity": "LOW",
+      "details": "After /api/results/unpublish on STAND_6A_2082, published=false and partialPublished=false, but publishedStudentUids still contained [\"st_single_a\"]. Cycle-2 republish still worked because resultSummary.published & preparationCycle were checked.",
+      "evidence": {
+        "publishedStudentUids": [
+          "st_single_a"
+        ]
+      }
+    },
+    {
+      "id": "P2-STUDENT-ACCESS-AND-HISTORY",
+      "phase": "Phase 2",
+      "title": "Student own access (200), cross-student isolation (403) & publication audit history",
+      "status": "PASS",
+      "details": "ownRes=200, crossRes=403, ownNotice=200, crossNotice=403, auditLogs=3"
+    },
+    {
+      "id": "P3-TEN-CHILDREN",
+      "phase": "Phase 3",
+      "title": "1 guardian with 10 children across Classes 1-10 (Sec A & B) staggered publication",
+      "status": "PASS",
+      "details": "emailsAfter=[3:0, 6:0, 9:0, 10:1], all10Present=true"
+    },
+    {
+      "id": "P3-EXEMPTION-AND-WITHDRAWAL",
+      "phase": "Phase 3",
+      "title": "Official examExemptions[cycleKey] + WITHDRAWN status unblocks WAITING_FOR_SIBLINGS",
+      "status": "PASS",
+      "details": "before=0, afterUnblock=1, onlyActiveIncluded=true"
+    },
+    {
+      "id": "DEF-P3-SWEEP-RETRY-STRANDED",
+      "phase": "Phase 3",
+      "title": "Waiting-digest unblock encountering transient 503 recovers on subsequent cron sweeps",
+      "status": "FAIL",
+      "severity": "HIGH",
+      "details": "CONFIRMED DEFECT: Waiting digest unblocked during transient Resend 503 transitioned to status=\"FAILED\" with retryable=undefined (missing retryable:true). After provider recovery and 2 cron sweeps, recoveredEmails=0 (permanently stranded in FAILED!).",
+      "evidence": {
+        "digestStatusAfter503": "FAILED",
+        "digestRetryableField": null,
+        "digestFinalStatus": "FAILED",
+        "recoveredEmails": 0
+      }
+    },
+    {
+      "id": "P3-CONCURRENT-WORKERS",
+      "phase": "Phase 3",
+      "title": "5 simultaneous outbox workers + 3 repeated cron executions produce exactly 1 email",
+      "status": "PASS",
+      "details": "workerStatuses=[200,200,200,200,200], emailsDispatched=1"
+    },
+    {
+      "id": "P3-CONCURRENT-MULTI-CLASS-SIBLINGS",
+      "phase": "Phase 3",
+      "title": "Concurrent multi-class publish for same 2-child guardian produces 1 consolidated email with both children",
+      "status": "PASS",
+      "details": "statuses=[200,200], emailsCount=1, hasBoth=true"
+    },
+    {
+      "id": "P4-AUTH-AND-RBAC",
+      "phase": "Phase 4",
+      "title": "Authentication bypass, alg:none JWT, missing role, suspended admin & unauthorized promotion blocked",
+      "status": "PASS",
+      "details": "noAuth=401, mockTok=401, algNone=401, noRole=403, suspendedAdmin=403, stuPromote=403, teacherPromote=403"
+    },
+    {
+      "id": "DEF-P4-TEACHER-NOTICE-IDOR",
+      "phase": "Phase 4",
+      "title": "Unassigned Teacher (Class 9-B) blocked from reading Class 3-A student notices & results",
+      "status": "FAIL",
+      "severity": "MEDIUM",
+      "details": "CONFIRMED SECURITY FINDING: Unassigned Class 9-B teacher received HTTP 200 on GET /api/student/publication-notices?studentId=adv_stu_1 (returned 1 notice(s) including guardian greeting \"आदरणीय अभिभावकज्यू (श्री सुरक्षा अभिभावक),\"); /api/student/published-results returned HTTP 200.",
+      "evidence": {
+        "noticesStatus": 200,
+        "noticesCount": 1,
+        "publishedResultsStatus": 200
+      }
+    },
+    {
+      "id": "P4-BODY-EMAIL-OVERRIDE",
+      "phase": "Phase 4",
+      "title": "Request-body guardianEmail override rejected (uses Firestore guardian record only)",
+      "status": "PASS",
+      "details": "status=200, skipped=1, sentToAttacker=false"
+    },
+    {
+      "id": "DEF-P4-PATH-TRAVERSAL-500",
+      "phase": "Phase 4",
+      "title": "Path traversal (../../) & NoSQL object ({$gt}) inputs cleanly rejected with 4xx (not 500)",
+      "status": "WARN",
+      "severity": "LOW",
+      "details": "publishBatch=500, unpublish=500, publishStudent=500, nosqlObj=500",
+      "evidence": {
+        "ptPublish": 500,
+        "ptUnpub": 500,
+        "ptSingle": 500,
+        "nosqlObj": 500
+      }
+    },
+    {
+      "id": "P4-CRON-SECRET",
+      "phase": "Phase 4",
+      "title": "CRON_SECRET enforcement (missing, wrong-length, wrong same-length -> 401; valid -> 200)",
+      "status": "PASS",
+      "details": "missing=401, short=401, wrongSameLen=401, valid=200"
+    },
+    {
+      "id": "P4-FIRESTORE-RULES-SERVER-ONLY",
+      "phase": "Phase 4",
+      "title": "Direct Firestore client reads on server-only collections & client resultSummary tampering blocked (403)",
+      "status": "PASS",
+      "details": "reads={\"guardian_email_digests\":403,\"publication_batches\":403,\"notification_outbox\":403,\"publication_email_dispatches\":403,\"audit_logs\":403}, resultSummaryWrite=403"
+    },
+    {
+      "id": "DEF-P4-CORS-SUBDOMAIN-WILDCARD",
+      "phase": "Phase 4",
+      "title": "CORS rejects untrusted external origins (evil.com and arbitrary *.vercel.app / *.run.app)",
+      "status": "WARN",
+      "severity": "LOW",
+      "details": "evil.com ACAO=none; evil-attacker.vercel.app ACAO=https://evil-attacker.vercel.app",
+      "evidence": {
+        "evilComAcao": null,
+        "evilVercelAcao": "https://evil-attacker.vercel.app"
+      }
+    },
+    {
+      "id": "P4-RATE-LIMIT",
+      "phase": "Phase 4",
+      "title": "Rate limiter enforces HTTP 429 on /api/results/unpublish burst (>20 req/min)",
+      "status": "PASS",
+      "details": "23-request burst yielded 7 HTTP 429 responses (first 429 at req #17)."
+    },
+    {
+      "id": "P6-API-FUZZING",
+      "phase": "Phase 6",
+      "title": "API fuzzing (malformed JSON, missing/wrong types, empty strings, >50 batch cap, 200KB ID) cleanly rejected with 400",
+      "status": "PASS",
+      "details": "badJson=400, missing=400, wrongTypes=400, empty=400, over51=400, huge=400"
+    },
+    {
+      "id": "P7-STRESS-10",
+      "phase": "Phase 7",
+      "title": "Stress test: 10 students across 2 classes (5 guardians)",
+      "status": "PASS",
+      "details": "published=10/10, digests=5/5, duplicates=0, missing=0, duration=724ms, rss=336MB",
+      "evidence": {
+        "students": 10,
+        "classes": 2,
+        "uniqueGuardians": 5,
+        "httpStatus": 200,
+        "publishedStudents": 10,
+        "outboxProcessedInline": true,
+        "drainCalls": 0,
+        "emailsDispatched": 5,
+        "duplicateCount": 0,
+        "missingCount": 0,
+        "durationMs": 724,
+        "rssMemoryMb": 336
+      }
+    },
+    {
+      "id": "P7-STRESS-50",
+      "phase": "Phase 7",
+      "title": "Stress test: 50 students across 5 classes (25 guardians)",
+      "status": "PASS",
+      "details": "published=50/50, digests=25/25, duplicates=0, missing=0, duration=2257ms, rss=352MB",
+      "evidence": {
+        "students": 50,
+        "classes": 5,
+        "uniqueGuardians": 25,
+        "httpStatus": 200,
+        "publishedStudents": 50,
+        "outboxProcessedInline": true,
+        "drainCalls": 0,
+        "emailsDispatched": 25,
+        "duplicateCount": 0,
+        "missingCount": 0,
+        "durationMs": 2257,
+        "rssMemoryMb": 352
+      }
+    },
+    {
+      "id": "P7-STRESS-100",
+      "phase": "Phase 7",
+      "title": "Stress test: 100 students across 10 classes (50 guardians)",
+      "status": "PASS",
+      "details": "published=100/100, digests=50/50, duplicates=0, missing=0, duration=4438ms, rss=385MB",
+      "evidence": {
+        "students": 100,
+        "classes": 10,
+        "uniqueGuardians": 50,
+        "httpStatus": 200,
+        "publishedStudents": 100,
+        "outboxProcessedInline": true,
+        "drainCalls": 0,
+        "emailsDispatched": 50,
+        "duplicateCount": 0,
+        "missingCount": 0,
+        "durationMs": 4438,
+        "rssMemoryMb": 385
+      }
+    },
+    {
+      "id": "P7-STRESS-300",
+      "phase": "Phase 7",
+      "title": "Stress test: 300 students across 10 classes (150 guardians)",
+      "status": "PASS",
+      "details": "published=300/300, digests=150/150, duplicates=0, missing=0, duration=10664ms, rss=505MB",
+      "evidence": {
+        "students": 300,
+        "classes": 10,
+        "uniqueGuardians": 150,
+        "httpStatus": 200,
+        "publishedStudents": 300,
+        "outboxProcessedInline": true,
+        "drainCalls": 0,
+        "emailsDispatched": 150,
+        "duplicateCount": 0,
+        "missingCount": 0,
+        "durationMs": 10664,
+        "rssMemoryMb": 505
+      }
+    },
+    {
+      "id": "P9-EMAIL-CONTENT-PRIVACY",
+      "phase": "Phase 9",
+      "title": "Official sender, logo, school address, Nepali greeting, bilingual subject, escaping, zero marks/PII & SMTP/Resend parity",
+      "status": "PASS",
+      "details": "smtpFrom=results@shikshantaracademy.edu.np, resendFrom=\"Shikshantar Academy Results\" <results@shikshantaracademy.edu.np>, subjectOk=true, xssEscaped=true, noPiiInUrl=true"
+    },
+    {
+      "id": "FATAL",
+      "phase": "Runtime",
+      "title": "Unhandled exception in adversarial runner",
+      "status": "FAIL",
+      "severity": "HIGH",
+      "details": "page.waitForFunction: Timeout 20000ms exceeded.",
+      "evidence": {
+        "stack": "page.waitForFunction: Timeout 20000ms exceeded.\n    at loginUi (/app/applet/tests/phase3_1_evidence_final_adversarial_audit/adversarial_audit_runner.ts:1312:20)\n    at async main (/app/applet/tests/phase3_1_evidence_final_adversarial_audit/adversarial_audit_runner.ts:1373:7)"
+      }
+    }
+  ]
+}

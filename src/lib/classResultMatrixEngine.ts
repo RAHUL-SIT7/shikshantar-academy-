@@ -17,6 +17,7 @@
 import {
   calculateSubjectResult,
   calculateAggregateResult,
+  computeMinPassMarks,
   SubjectConfig,
   SubjectInputMarks,
   SubjectGradeOutput,
@@ -307,10 +308,10 @@ export function generateClassResultMatrix(params: {
     const prFull = hasPr ? (typeof rawCfg.prFullMarks === 'number' && rawCfg.prFullMarks >= 0 ? rawCfg.prFullMarks : 25) : 0;
 
     const thPass = hasTh
-      ? (typeof rawCfg.thPassMarks === 'number' && rawCfg.thPassMarks >= 0 ? rawCfg.thPassMarks : Math.ceil(thFull * 0.35))
+      ? (typeof rawCfg.thPassMarks === 'number' && rawCfg.thPassMarks >= 0 ? rawCfg.thPassMarks : computeMinPassMarks(thFull))
       : 0;
     const prPass = hasPr
-      ? (typeof rawCfg.prPassMarks === 'number' && rawCfg.prPassMarks >= 0 ? rawCfg.prPassMarks : Math.ceil(prFull * 0.35))
+      ? (typeof rawCfg.prPassMarks === 'number' && rawCfg.prPassMarks >= 0 ? rawCfg.prPassMarks : computeMinPassMarks(prFull))
       : 0;
 
     resolvedConfigs[s] = {

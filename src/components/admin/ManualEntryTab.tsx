@@ -26,7 +26,20 @@ import {
   getNepalGPA,
   getGrade,
   calculateSubjectResult,
+  computeMinPassMarks,
 } from '../../lib/nepalGradingEngine';
+import {
+  parseMarkCellInput,
+  finalizeMarkCellValue,
+  shouldAllowArrowCellJump,
+} from '../../lib/markInputValidation';
+import {
+  aggregateFlatResultDocsByStudent,
+  lookupAggregatedSubjectRecord,
+  generateTestExamInstanceId,
+  buildStandaloneExamId,
+  getDirtySubjectsForSave,
+} from '../../lib/standaloneMarksHelper';
 import { getAvailableAcademicYears } from '../../lib/academicPromotionEngine';
 import {
   AcademicYearConfig,
@@ -107,11 +120,30 @@ export function ManualEntryTab({
 
   const [examCategory, setExamCategory] = useState<'Test' | 'Terminal'>('Terminal');
   const [examType, setExamType] = useState(initialContext?.selectedExam || '');
+  const [testExamInstanceId, setTestExamInstanceId] = useState<string>(() => generateTestExamInstanceId());
+  const [existingTestExams, setExistingTestExams] = useState<Array<{ examId: string; name: string; examInstanceId: string; status: string }>>([]);
   const [selectedClass, setSelectedClass] = useState(initialContext?.selectedClass || '');
   const [selectedAcademicYear, setSelectedAcademicYear] = useState(
     initialContext?.selectedAcademicYear || '2083'
   );
   const [selectedSection, setSelectedSection] = useState(initialContext?.selectedSection || 'A');
+
+  const resolveCurrentExamId = (override?: {
+    category?: 'Test' | 'Terminal';
+    examType?: string;
+    className?: string;
+    section?: string;
+    academicYear?: string;
+    instanceId?: string;
+  }) =>
+    buildStandaloneExamId({
+      examCategory: override?.category ?? examCategory,
+      examType: override?.examType ?? examType,
+      selectedClass: override?.className ?? selectedClass,
+      selectedSection: override?.section ?? (selectedSection || 'A'),
+      academicYear: override?.academicYear ?? selectedAcademicYear,
+      testExamInstanceId: override?.instanceId ?? testExamInstanceId,
+    });
 
   useEffect(() => {
     if (defaultAcademicYear && (!selectedAcademicYear || selectedAcademicYear === '2083–2084 B.S.')) {
@@ -142,7 +174,7 @@ export function ManualEntryTab({
   // Server exam lifecycle state
   const [examStatus, setExamStatus] = useState<'DRAFT' | 'READY_FOR_REVIEW' | 'APPROVED' | 'PUBLISHED'>('DRAFT');
   const [examWorkflowMode, setExamWorkflowMode] = useState<'STANDALONE' | 'CONNECTED' | null>(null);
-  const [subjectStatuses, setSubjectStatuses] = useState<Record<string, string>>({});
+  const [subjectStatuses, setSubjectStatuses] = useState<Record<string, any>>({});
   const [actionLoading, setActionLoading] = useState<string | null>(null);
   const [publishSuccessMessage, setPublishSuccessMessage] = useState<string | null>(null);
 
@@ -179,6 +211,22 @@ export function ManualEntryTab({
   const [isSavingBeforeExit, setIsSavingBeforeExit] = useState(false);
 
   const initialSavedMarksRef = useRef<Record<string, { th: string; pr: string; absTh: boolean; absPr: boolean }>>({});
+  const subjectVersionsRef = useRef<Record<string, Record<string, number>>>({});
+  useEffect(() => {
+    subjectVersionsRef.current = subjectVersions;
+  }, [subjectVersions]);
+  const editRevisionRef = useRef<number>(0);
+  const isSavingRef = useRef<boolean>(false);
+  const deferredAutosaveDueRef = useRef<boolean>(false);
+  const deferredExplicitSaveRef = useRef<boolean>(false);
+  const inFlightActionRef = useRef<string | null>(null);
+  const autosaveTimerRef = useRef<number | null>(null);
+  const [cellInputErrors, setCellInputErrors] = useState<Record<string, string>>({});
+  const [focusedCell, setFocusedCell] = useState<{ rIdx: number; subj: string; type: 'TH' | 'PR' } | null>(null);
+  const [lastActionOutcome, setLastActionOutcome] = useState<{
+    action: 'SUBMIT' | 'APPROVE' | 'PUBLISH';
+    state: 'success' | 'error';
+  } | null>(null);
   const dataRef = useRef(data);
   useEffect(() => {
     dataRef.current = data;
@@ -187,7 +235,7 @@ export function ManualEntryTab({
 
   useEffect(() => {
     const handleBeforeUnload = (e: BeforeUnloadEvent) => {
-      if (autoSaveStatus === 'unsaved' || autoSaveStatus === 'saving') {
+      if (autoSaveStatus === 'unsaved' || autoSaveStatus === 'saving' || deferredAutosaveDueRef.current) {
         e.preventDefault();
         e.returnValue = 'You have unsaved changes. Are you sure you want to leave?';
       }
@@ -267,10 +315,10 @@ export function ManualEntryTab({
             customMap[sName] = {
               hasTh,
               thFullMarks: hasTh ? thFm : 0,
-              thPassMarks: hasTh ? Number(cs.thPassMarks ?? Math.ceil(thFm * 0.35)) : 0,
+              thPassMarks: hasTh ? Number(cs.thPassMarks ?? computeMinPassMarks(thFm)) : 0,
               hasPr,
               prFullMarks: hasPr ? prFm : 0,
-              prPassMarks: hasPr ? Number(cs.prPassMarks ?? Math.ceil(prFm * 0.35)) : 0,
+              prPassMarks: hasPr ? Number(cs.prPassMarks ?? computeMinPassMarks(prFm)) : 0,
             };
           }
         });
@@ -297,6 +345,51 @@ export function ManualEntryTab({
     };
   }, [selectedClass, allSubjects, userRole, assignedSubjects, teacherProfile]);
 
+  // Load existing Standalone Test instances for the selected class/section/year so teachers can resume or start a new unique Test
+  useEffect(() => {
+    let cancelled = false;
+    const loadTestInstances = async () => {
+      if (examCategory !== 'Test' || !selectedClass || !selectedAcademicYear) {
+        setExistingTestExams([]);
+        return;
+      }
+      try {
+        const snap = await getDocs(
+          query(collection(db, 'exams'), where('class', '==', String(selectedClass).replace(/^Class\s+/i, '').trim()))
+        );
+        if (cancelled) return;
+        const normYr = parseAndValidateAcademicYear(selectedAcademicYear) || selectedAcademicYear;
+        const normSec = (selectedSection || 'A').trim().toUpperCase();
+        const tests: Array<{ examId: string; name: string; examInstanceId: string; status: string }> = [];
+        snap.forEach((d) => {
+          const ed = d.data() || {};
+          if (String(ed.category || '').toUpperCase() !== 'TEST') return;
+          if (ed.workflowMode && ed.workflowMode !== 'STANDALONE') return;
+          const eYr = parseAndValidateAcademicYear(ed.academicYear || ed.canonicalAcademicYearId || '') || String(ed.academicYear || '');
+          const eSec = String(ed.section || ed.canonicalSectionId || 'A').trim().toUpperCase();
+          if (eYr !== normYr || eSec !== normSec) return;
+          const id = ed.examId || d.id;
+          const derivedInst =
+            ed.examInstanceId ||
+            (id.split('_').length >= 6 ? id.split('_').slice(5).join('_') : id);
+          tests.push({
+            examId: id,
+            name: ed.name || ed.examType || id,
+            examInstanceId: derivedInst,
+            status: ed.published ? 'PUBLISHED' : ed.status || 'DRAFT',
+          });
+        });
+        setExistingTestExams(tests);
+      } catch {
+        setExistingTestExams([]);
+      }
+    };
+    loadTestInstances();
+    return () => {
+      cancelled = true;
+    };
+  }, [examCategory, selectedClass, selectedSection, selectedAcademicYear, examStatus]);
+
   // Load exam metadata, roster, existing marks, and version tracking
   const loadRosterAndMarks = async () => {
     if (!selectedClass || !examType || !selectedAcademicYear) return;
@@ -315,7 +408,7 @@ export function ManualEntryTab({
     setAutoSaveError(null);
     try {
       const canonicalYear = selectedAcademicYear;
-      const examId = buildCanonicalExamId(examType, selectedClass, selectedSection || 'A', canonicalYear);
+      const examId = resolveCurrentExamId({ academicYear: canonicalYear });
 
       // 1. Check existing exam doc in Firestore
       let examDocData: any = null;
@@ -325,7 +418,11 @@ export function ManualEntryTab({
           examDocData = examSnap.data();
           setExamStatus(examDocData.published ? 'PUBLISHED' : examDocData.status || 'DRAFT');
           setExamWorkflowMode(examDocData.workflowMode || null);
-          setSubjectStatuses(examDocData.subjectStatus || {});
+          setSubjectStatuses(
+            examDocData.subjectStatus && typeof examDocData.subjectStatus === 'object'
+              ? examDocData.subjectStatus
+              : {}
+          );
         } else {
           setExamStatus('DRAFT');
           setExamWorkflowMode(null);
@@ -417,23 +514,23 @@ export function ManualEntryTab({
         (r) => String(r.class) === String(selectedClass) && isYearMatching(r.academicYear)
       );
 
-      // Also fetch directly from results collection for this examId so reload always reflects persisted Firestore records
-      const directResultsMap: Record<string, any> = {};
+      // Fetch directly from `results` collection for this examId and aggregate flat per-subject docs by student UID (DEF-01)
+      const directRawDocs: Array<Record<string, any>> = [];
       try {
         const directSnap = await getDocs(query(collection(db, 'results'), where('examId', '==', examId)));
         directSnap.forEach((d) => {
-          const rd = d.data();
-          const key = rd.studentUid || rd.studentId;
-          if (key) directResultsMap[key] = rd;
+          directRawDocs.push(d.data());
         });
       } catch (_) {}
 
+      const aggregatedDirectMap = aggregateFlatResultDocsByStudent(directRawDocs);
+
       const subjectsToLoad = activeSubjects.length > 0 ? activeSubjects : CLASS_SUBJECTS[selectedClass] || [];
 
-      // Build subject configs using Nepal CDC 35% defaults + exam/custom_subject configs
+      // Build subject configs using exact Nepal CDC 35% defaults + exam/custom_subject/saved flat-record configs
       const loadedConfigs: Record<string, SubjectConfig> = {};
-      const examRec =
-        Object.values(directResultsMap)[0] || classResults.find((r) => r.examType === examType);
+      const aggregatedSamples = Object.values(aggregatedDirectMap);
+      const fallbackLegacyRec = classResults.find((r) => r.examType === examType && (!r.examId || r.examId === examId));
 
       subjectsToLoad.forEach((subj: string) => {
         const examSubjConf = Array.isArray(examDocData?.subjects)
@@ -443,6 +540,10 @@ export function ManualEntryTab({
             )
           : null;
 
+        const savedFlatSubj = aggregatedSamples
+          .map((sample) => lookupAggregatedSubjectRecord(sample, subj))
+          .find(Boolean);
+
         if (examSubjConf) {
           const thFm = Number(examSubjConf.thFullMarks ?? 75);
           const prFm = Number(examSubjConf.prFullMarks ?? 0);
@@ -451,15 +552,24 @@ export function ManualEntryTab({
           loadedConfigs[subj] = {
             hasTh,
             thFullMarks: hasTh ? thFm : 0,
-            thPassMarks: hasTh ? Number(examSubjConf.thPassMarks ?? Math.ceil(thFm * 0.35)) : 0,
+            thPassMarks: hasTh ? Number(examSubjConf.thPassMarks ?? computeMinPassMarks(thFm)) : 0,
             hasPr,
             prFullMarks: hasPr ? prFm : 0,
-            prPassMarks: hasPr ? Number(examSubjConf.prPassMarks ?? Math.ceil(prFm * 0.35)) : 0,
+            prPassMarks: hasPr ? Number(examSubjConf.prPassMarks ?? computeMinPassMarks(prFm)) : 0,
           };
         } else if (customSubjectConfigs[subj]) {
           loadedConfigs[subj] = customSubjectConfigs[subj];
-        } else if (examRec?.subjects?.[subj]) {
-          const sData = examRec.subjects[subj];
+        } else if (savedFlatSubj) {
+          loadedConfigs[subj] = {
+            hasTh: savedFlatSubj.hasTh,
+            thFullMarks: savedFlatSubj.thFull,
+            thPassMarks: savedFlatSubj.thPass,
+            hasPr: savedFlatSubj.hasPr,
+            prFullMarks: savedFlatSubj.prFull,
+            prPassMarks: savedFlatSubj.prPass,
+          };
+        } else if (fallbackLegacyRec?.subjects?.[subj]) {
+          const sData: any = fallbackLegacyRec.subjects[subj];
           const thFm = Number(sData.thFull ?? sData.thFullMarks ?? 75);
           const prFm = Number(sData.prFull ?? sData.prFullMarks ?? 25);
           const hasTh = sData.hasTh !== undefined ? Boolean(sData.hasTh) : thFm > 0;
@@ -467,30 +577,38 @@ export function ManualEntryTab({
           loadedConfigs[subj] = {
             hasTh,
             thFullMarks: hasTh ? thFm : 0,
-            thPassMarks: hasTh ? Number(sData.thPass ?? sData.thPassMarks ?? Math.ceil(thFm * 0.35)) : 0,
+            thPassMarks: hasTh ? Number(sData.thPass ?? sData.thPassMarks ?? computeMinPassMarks(thFm)) : 0,
             hasPr,
             prFullMarks: hasPr ? prFm : 0,
-            prPassMarks: hasPr ? Number(sData.prPass ?? sData.prPassMarks ?? Math.ceil(prFm * 0.35)) : 0,
+            prPassMarks: hasPr ? Number(sData.prPass ?? sData.prPassMarks ?? computeMinPassMarks(prFm)) : 0,
           };
         } else {
-          // Standard Nepal CDC 35% default (75/27 TH + 25/9 PR)
+          // Exact Nepal CDC 35% default (75/26.25 TH + 25/8.75 PR)
           loadedConfigs[subj] = {
             hasTh: true,
             thFullMarks: 75,
-            thPassMarks: 27,
+            thPassMarks: computeMinPassMarks(75),
             hasPr: true,
             prFullMarks: 25,
-            prPassMarks: 9,
+            prPassMarks: computeMinPassMarks(25),
           };
         }
       });
       setSubjectConfigs(loadedConfigs);
 
       const mapped = classStudents.map((s) => {
-        const existingRec =
-          directResultsMap[s.studentUid] ||
-          directResultsMap[s.studentId] ||
-          classResults.find((r) => (r.studentUid === s.studentUid || r.studentId === s.studentId) && r.examType === examType);
+        const aggregatedRec =
+          aggregatedDirectMap[s.studentUid] ||
+          aggregatedDirectMap[s.studentId];
+        const legacyRec =
+          !aggregatedRec && examCategory === 'Terminal'
+            ? classResults.find(
+                (r) =>
+                  (r.studentUid === s.studentUid || r.studentId === s.studentId) &&
+                  r.examType === examType &&
+                  (!r.examId || r.examId === examId)
+              )
+            : undefined;
 
         const subjectMarksTH: Record<string, string> = {};
         const subjectMarksPR: Record<string, string> = {};
@@ -498,11 +616,12 @@ export function ManualEntryTab({
         const subjectAbsentsPR: Record<string, boolean> = {};
 
         subjectsToLoad.forEach((subj: string) => {
-          const sData = existingRec?.subjects?.[subj];
+          const flatRec = lookupAggregatedSubjectRecord(aggregatedRec, subj);
+          const sData = flatRec || legacyRec?.subjects?.[subj];
           const thM = sData?.thMarks;
           const prM = sData?.prMarks;
 
-          if (thM !== undefined && thM !== null && thM !== '') {
+          if (thM !== undefined && thM !== null && String(thM) !== '') {
             if (thM === 'AB') {
               subjectAbsentsTH[subj] = true;
               subjectMarksTH[subj] = '';
@@ -515,7 +634,7 @@ export function ManualEntryTab({
             subjectAbsentsTH[subj] = false;
           }
 
-          if (prM !== undefined && prM !== null && prM !== '') {
+          if (prM !== undefined && prM !== null && String(prM) !== '') {
             if (prM === 'AB') {
               subjectAbsentsPR[subj] = true;
               subjectMarksPR[subj] = '';
@@ -583,7 +702,11 @@ export function ManualEntryTab({
           }
         });
       });
+      subjectVersionsRef.current = recVerMap;
       setSubjectVersions(recVerMap);
+      setCellInputErrors({});
+      deferredAutosaveDueRef.current = false;
+      deferredExplicitSaveRef.current = false;
       setAutoSaveStatus('idle');
     } catch (err) {
       console.error('Error loading standalone marks sheet:', err);
@@ -594,11 +717,15 @@ export function ManualEntryTab({
 
   useEffect(() => {
     loadRosterAndMarks();
-  }, [selectedClass, selectedSection, examType, selectedAcademicYear, activeSubjects, isFutureOrInactiveYear]);
+  }, [selectedClass, selectedSection, examType, examCategory, testExamInstanceId, selectedAcademicYear, activeSubjects, isFutureOrInactiveYear]);
 
   const isLockedPublished = examStatus === 'PUBLISHED';
   const isCrossModeBlocked = examWorkflowMode === 'CONNECTED';
   const isSheetReadOnly = isLockedPublished || isCrossModeBlocked || isNonMutatableYear;
+  const isSheetReadOnlyRef = useRef(isSheetReadOnly);
+  useEffect(() => {
+    isSheetReadOnlyRef.current = isSheetReadOnly;
+  }, [isSheetReadOnly]);
 
   const hasModificationsToExistingMarks = (studentsToCheck: any[]) =>
     studentsToCheck.some((std: any) => {
@@ -618,39 +745,84 @@ export function ManualEntryTab({
 
   const handleMarkChange = (idx: number, rawVal: string, type: 'TH' | 'PR', subj: string) => {
     if (isSheetReadOnly) return;
-    if (rawVal.includes('-') || /[a-zA-Z]/.test(rawVal)) return;
-
-    let val = rawVal.replace(/[^0-9.]/g, '');
-    val = val.replace(/^0+(?=\d)/, '');
 
     const cnf = subjectConfigs[subj] || {
       thFullMarks: 75,
-      thPassMarks: 27,
+      thPassMarks: computeMinPassMarks(75),
       prFullMarks: 25,
-      prPassMarks: 9,
+      prPassMarks: computeMinPassMarks(25),
       hasTh: true,
       hasPr: true,
     };
     const maxMarks = type === 'TH' ? cnf.thFullMarks : cnf.prFullMarks;
-    const num = Number(val);
-    if (val !== '' && (isNaN(num) || num > maxMarks || num < 0)) return;
+    const cellKey = `${idx}_${subj}_${type}`;
+    const wasAbsent =
+      type === 'TH'
+        ? Boolean(students[idx]?.subjectAbsentsTH?.[subj])
+        : Boolean(students[idx]?.subjectAbsentsPR?.[subj]);
+
+    const parsed = parseMarkCellInput(rawVal, maxMarks, wasAbsent);
+    if (!parsed.accept) {
+      if (parsed.error) {
+        setCellInputErrors((prev) => ({ ...prev, [cellKey]: parsed.error! }));
+      }
+      return;
+    }
+
+    setCellInputErrors((prev) => {
+      if (!prev[cellKey]) return prev;
+      const next = { ...prev };
+      delete next[cellKey];
+      return next;
+    });
 
     const newS = [...students];
     if (type === 'TH') {
       newS[idx] = {
         ...newS[idx],
-        subjectMarksTH: { ...newS[idx].subjectMarksTH, [subj]: val },
-        subjectAbsentsTH: { ...newS[idx].subjectAbsentsTH, [subj]: false },
+        subjectMarksTH: { ...newS[idx].subjectMarksTH, [subj]: parsed.displayValue },
+        subjectAbsentsTH: { ...newS[idx].subjectAbsentsTH, [subj]: parsed.isAbsent },
       };
     } else {
       newS[idx] = {
         ...newS[idx],
-        subjectMarksPR: { ...newS[idx].subjectMarksPR, [subj]: val },
-        subjectAbsentsPR: { ...newS[idx].subjectAbsentsPR, [subj]: false },
+        subjectMarksPR: { ...newS[idx].subjectMarksPR, [subj]: parsed.displayValue },
+        subjectAbsentsPR: { ...newS[idx].subjectAbsentsPR, [subj]: parsed.isAbsent },
       };
     }
+    editRevisionRef.current += 1;
     setStudents(newS);
     setAutoSaveStatus('unsaved');
+    setLastActionOutcome(null);
+  };
+
+  const handleMarkBlur = (idx: number, type: 'TH' | 'PR', subj: string) => {
+    setFocusedCell((prev) => (prev && prev.rIdx === idx && prev.subj === subj && prev.type === type ? null : prev));
+    if (isSheetReadOnly) return;
+    const target = students[idx];
+    if (!target) return;
+    const isAbs =
+      type === 'TH'
+        ? Boolean(target.subjectAbsentsTH?.[subj])
+        : Boolean(target.subjectAbsentsPR?.[subj]);
+    if (isAbs) return;
+
+    const currentRaw =
+      type === 'TH' ? String(target.subjectMarksTH?.[subj] ?? '') : String(target.subjectMarksPR?.[subj] ?? '');
+    const cnf = subjectConfigs[subj] || { thFullMarks: 75, prFullMarks: 25 };
+    const maxMarks = type === 'TH' ? cnf.thFullMarks : cnf.prFullMarks;
+    const finalized = finalizeMarkCellValue(currentRaw, maxMarks);
+    if (finalized !== currentRaw) {
+      const newS = [...students];
+      if (type === 'TH') {
+        newS[idx] = { ...newS[idx], subjectMarksTH: { ...newS[idx].subjectMarksTH, [subj]: finalized } };
+      } else {
+        newS[idx] = { ...newS[idx], subjectMarksPR: { ...newS[idx].subjectMarksPR, [subj]: finalized } };
+      }
+      editRevisionRef.current += 1;
+      setStudents(newS);
+      setAutoSaveStatus('unsaved');
+    }
   };
 
   const handleAbsentChange = (idx: number, type: 'TH' | 'PR', checked: boolean, subj: string) => {
@@ -669,11 +841,12 @@ export function ManualEntryTab({
         subjectMarksPR: checked ? { ...newS[idx].subjectMarksPR, [subj]: '' } : newS[idx].subjectMarksPR,
       };
     }
+    editRevisionRef.current += 1;
     setStudents(newS);
     setAutoSaveStatus('unsaved');
   };
 
-  // Keyboard navigation across mark inputs (ArrowUp / ArrowDown / ArrowLeft / ArrowRight / Enter)
+  // Keyboard navigation across mark inputs without blocking intra-cell cursor positioning
   const orderedCols = useMemo(() => {
     const cols: Array<{ subj: string; type: 'TH' | 'PR' }> = [];
     selectedSubjects.forEach((subj) => {
@@ -693,12 +866,15 @@ export function ManualEntryTab({
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
       nextRow = Math.max(0, rowIdx - 1);
-    } else if (e.key === 'ArrowRight') {
+    } else if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+      const input = e.currentTarget;
+      if (!shouldAllowArrowCellJump(e.key, input.selectionStart, input.selectionEnd, input.value.length)) {
+        return; // Let native cursor move inside multi-digit values like 26.25
+      }
       e.preventDefault();
-      nextCol = Math.min(orderedCols.length - 1, colIdx + 1);
-    } else if (e.key === 'ArrowLeft') {
-      e.preventDefault();
-      nextCol = Math.max(0, colIdx - 1);
+      nextCol = e.key === 'ArrowRight'
+        ? Math.min(orderedCols.length - 1, colIdx + 1)
+        : Math.max(0, colIdx - 1);
     } else {
       return;
     }
@@ -775,19 +951,31 @@ export function ManualEntryTab({
         subjectAbsentsPR: nextAbsPR,
       };
     });
+    editRevisionRef.current += 1;
     setStudents(updated);
     return updated;
   };
 
-  // Trusted Server Save Draft
+  // Trusted Server Save Draft (used by both explicit Save Draft and 3-second debounced Autosave — NEVER submits/publishes)
   const saveMarksInternal = async (
     currentStudents: any[],
     forceOverwrite = false,
-    overrideReason?: string
+    overrideReason?: string,
+    options?: { isAutosave?: boolean; capturedRevision?: number }
   ): Promise<boolean> => {
+    if (isSavingRef.current) {
+      if (options?.isAutosave) {
+        deferredAutosaveDueRef.current = true;
+      } else if (!forceOverwrite) {
+        deferredExplicitSaveRef.current = true;
+      }
+      return false;
+    }
     if (!selectedAcademicYear || !selectedClass || !examType) {
-      setAutoSaveStatus('error');
-      setAutoSaveError('Select Academic Year, Examination, and Class first.');
+      if (!options?.isAutosave) {
+        setAutoSaveStatus('error');
+        setAutoSaveError('Select Academic Year, Examination, and Class first.');
+      }
       return false;
     }
 
@@ -800,7 +988,7 @@ export function ManualEntryTab({
     }
 
     const canonicalYear = selectedAcademicYear;
-    const examId = buildCanonicalExamId(examType, selectedClass, selectedSection || 'A', canonicalYear);
+    const examId = resolveCurrentExamId({ academicYear: canonicalYear });
     const idToken = await auth.currentUser?.getIdToken();
     if (!idToken) {
       setAutoSaveStatus('error');
@@ -808,169 +996,293 @@ export function ManualEntryTab({
       return false;
     }
 
+    // For autosave, save ONLY subjects that actually have modified cells; for explicit save, include all subjects with entered or cleared marks
+    const subjectsToProcess = options?.isAutosave
+      ? getDirtySubjectsForSave(currentStudents, initialSavedMarksRef.current, selectedSubjects)
+      : selectedSubjects;
+
+    if (subjectsToProcess.length === 0) {
+      if (!options?.isAutosave || (options?.capturedRevision !== undefined && editRevisionRef.current === options.capturedRevision)) {
+        setAutoSaveStatus('saved');
+      }
+      return true;
+    }
+
+    isSavingRef.current = true;
     setAutoSaveStatus('saving');
     setAutoSaveError(null);
     let allSucceeded = true;
 
-    for (const subj of selectedSubjects) {
-      const normKey = subj.replace(/\s+/g, '');
-      const lowerKey = subj.replace(/[^a-zA-Z0-9_.-]/g, '').toLowerCase();
-      const cnf = subjectConfigs[subj] || {
-        hasTh: true,
-        thFullMarks: 75,
-        thPassMarks: 27,
-        hasPr: true,
-        prFullMarks: 25,
-        prPassMarks: 9,
-      };
-
-      const studentsToSave = currentStudents.filter((std) => {
-        const thVal = String(std.subjectMarksTH?.[subj] ?? '').trim();
-        const prVal = String(std.subjectMarksPR?.[subj] ?? '').trim();
-        const absTh = Boolean(std.subjectAbsentsTH?.[subj]);
-        const absPr = Boolean(std.subjectAbsentsPR?.[subj]);
-        return thVal !== '' || prVal !== '' || absTh || absPr;
-      });
-
-      if (studentsToSave.length === 0) continue;
-
-      try {
-        const operationId = crypto.randomUUID();
-        const subjVers = subjectVersions[subj] || subjectVersions[normKey] || subjectVersions[lowerKey] || {};
-        const studentsWithVersion = studentsToSave.map((std) => {
-          const sUid = std.studentUid || std.uid || std.studentId;
-          const expectedVersion =
-            conflictModalData && conflictModalData.subject === subj
-              ? conflictModalData.conflicts.find((c: any) => c.studentUid === sUid)?.serverVersion ?? 1
-              : subjVers[sUid] ?? 0;
-          return {
-            ...std,
-            expectedVersion,
-          };
-        });
-
-        const reasonToSend = forceOverwrite
-          ? (overrideReason ?? forceOverwriteReason).trim()
-          : (correctionReasonRef.current || '').trim().length >= 5
-          ? correctionReasonRef.current.trim()
-          : userRole === 'admin'
-          ? 'Standalone administrative mark entry'
-          : 'Standalone class teacher mark entry';
-
-        const res = await fetch('/api/results/save-marks', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${idToken}`,
-          },
-          body: JSON.stringify({
-            operationId,
-            examId,
-            examType,
-            workflowMode: 'STANDALONE',
-            selectedClass,
-            selectedSection: selectedSection || 'A',
-            selectedAcademicYear: canonicalYear,
-            subjectToSave: subj,
-            subjectKey: normKey,
-            subjectConfig: cnf,
-            totalEligibleCount: currentStudents.length,
-            correctionReason: reasonToSend,
-            students: studentsWithVersion,
-            forceOverwrite,
-            forceOverwriteConfirmed: forceOverwrite ? true : false,
-          }),
-        });
-
-        const resData = await res.json().catch(() => ({}));
-
-        if (res.status === 409 && resData.code === 'WORKFLOW_MODE_CONFLICT') {
-          setAutoSaveStatus('error');
-          setAutoSaveError(resData.error);
-          setExamWorkflowMode('CONNECTED');
-          return false;
-        }
-
-        if (res.status === 409 && !forceOverwrite) {
-          setConflictModalData({
-            subject: subj,
-            conflicts: resData.conflicts || [],
-          });
-          setForceOverwriteChecked(false);
-          setForceOverwriteReason('');
-          setAutoSaveStatus('error');
-          setAutoSaveError(`Version conflict detected for ${subj}. Review or confirm Force Overwrite with reason.`);
-          return false;
-        }
-
-        if (!res.ok || !resData.success) {
-          setAutoSaveStatus('error');
-          setAutoSaveError(resData.error || `Failed to save marks for ${subj}.`);
-          return false;
-        }
-
-        // Sync authoritative versions from server response
-        const newVerMap = {
-          ...(subjectVersions[subj] || subjectVersions[normKey] || subjectVersions[lowerKey] || {}),
-          ...(resData.updatedVersions || {}),
+    try {
+      for (const subj of subjectsToProcess) {
+        const normKey = subj.replace(/\s+/g, '');
+        const lowerKey = subj.replace(/[^a-zA-Z0-9_.-]/g, '').toLowerCase();
+        const cnf = subjectConfigs[subj] || {
+          hasTh: true,
+          thFullMarks: 75,
+          thPassMarks: computeMinPassMarks(75),
+          hasPr: true,
+          prFullMarks: 25,
+          prPassMarks: computeMinPassMarks(25),
         };
-        studentsToSave.forEach((std) => {
-          const sUid = std.studentUid || std.uid || std.studentId;
-          initialSavedMarksRef.current[`${sUid}_${subj}`] = {
-            th: std.subjectMarksTH?.[subj] ?? '',
-            pr: std.subjectMarksPR?.[subj] ?? '',
-            absTh: Boolean(std.subjectAbsentsTH?.[subj]),
-            absPr: Boolean(std.subjectAbsentsPR?.[subj]),
+
+        // Include students who have entered marks OR previously saved marks (so clearing to missing persists cleanly)
+        const studentsToSave = currentStudents
+          .map((std) => {
+            const cleanedTh = std.subjectAbsentsTH?.[subj]
+              ? ''
+              : finalizeMarkCellValue(String(std.subjectMarksTH?.[subj] ?? ''), cnf.thFullMarks);
+            const cleanedPr = std.subjectAbsentsPR?.[subj]
+              ? ''
+              : finalizeMarkCellValue(String(std.subjectMarksPR?.[subj] ?? ''), cnf.prFullMarks);
+            return {
+              ...std,
+              subjectMarksTH: { ...(std.subjectMarksTH || {}), [subj]: cleanedTh },
+              subjectMarksPR: { ...(std.subjectMarksPR || {}), [subj]: cleanedPr },
+            };
+          })
+          .filter((std) => {
+            const sUid = std.studentUid || std.uid || std.studentId;
+            const prev = initialSavedMarksRef.current[`${sUid}_${subj}`];
+            const hadPrev = Boolean(prev && (prev.th !== '' || prev.pr !== '' || prev.absTh || prev.absPr));
+            const thVal = String(std.subjectMarksTH?.[subj] ?? '').trim();
+            const prVal = String(std.subjectMarksPR?.[subj] ?? '').trim();
+            const absTh = Boolean(std.subjectAbsentsTH?.[subj]);
+            const absPr = Boolean(std.subjectAbsentsPR?.[subj]);
+            return thVal !== '' || prVal !== '' || absTh || absPr || hadPrev;
+          });
+
+        if (studentsToSave.length === 0) continue;
+
+        try {
+          const operationId = crypto.randomUUID();
+          const currentVerMap = subjectVersionsRef.current;
+          const subjVers = currentVerMap[subj] || currentVerMap[normKey] || currentVerMap[lowerKey] || {};
+          const studentsWithVersion = studentsToSave.map((std) => {
+            const sUid = std.studentUid || std.uid || std.studentId;
+            const expectedVersion =
+              conflictModalData && conflictModalData.subject === subj
+                ? conflictModalData.conflicts.find((c: any) => c.studentUid === sUid)?.serverVersion ?? 1
+                : subjVers[sUid] ?? 0;
+            return {
+              ...std,
+              expectedVersion,
+            };
+          });
+
+          const reasonToSend = forceOverwrite
+            ? (overrideReason ?? forceOverwriteReason).trim()
+            : (correctionReasonRef.current || '').trim().length >= 5
+            ? correctionReasonRef.current.trim()
+            : options?.isAutosave
+            ? 'Standalone draft autosave'
+            : userRole === 'admin'
+            ? 'Standalone administrative mark entry'
+            : 'Standalone class teacher mark entry';
+
+          const res = await fetch('/api/results/save-marks', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${idToken}`,
+            },
+            body: JSON.stringify({
+              operationId,
+              examId,
+              examType,
+              category: examCategory === 'Test' ? 'TEST' : 'TERMINAL',
+              examInstanceId: examCategory === 'Test' ? testExamInstanceId : undefined,
+              workflowMode: 'STANDALONE',
+              selectedClass,
+              selectedSection: selectedSection || 'A',
+              selectedAcademicYear: canonicalYear,
+              subjectToSave: subj,
+              subjectKey: normKey,
+              subjectConfig: cnf,
+              totalEligibleCount: currentStudents.length,
+              correctionReason: reasonToSend,
+              students: studentsWithVersion,
+              forceOverwrite,
+              forceOverwriteConfirmed: forceOverwrite ? true : false,
+            }),
+          });
+
+          const resData = await res.json().catch(() => ({}));
+
+          if (res.status === 409 && resData.code === 'WORKFLOW_MODE_CONFLICT') {
+            allSucceeded = false;
+            setAutoSaveStatus('error');
+            setAutoSaveError(resData.error);
+            setExamWorkflowMode('CONNECTED');
+            return false;
+          }
+
+          if (res.status === 409 && !forceOverwrite) {
+            allSucceeded = false;
+            setConflictModalData({
+              subject: subj,
+              conflicts: resData.conflicts || [],
+            });
+            setForceOverwriteChecked(false);
+            setForceOverwriteReason('');
+            setAutoSaveStatus('error');
+            setAutoSaveError(`Version conflict detected for ${subj}. Review or confirm Force Overwrite with reason.`);
+            return false;
+          }
+
+          if (!res.ok || !resData.success) {
+            allSucceeded = false;
+            setAutoSaveStatus('error');
+            setAutoSaveError(resData.error || `Failed to save marks for ${subj}.`);
+            return false;
+          }
+
+          // Sync authoritative versions from server response immediately in ref & state
+          const newVerMap = {
+            ...(subjectVersionsRef.current[subj] || subjectVersionsRef.current[normKey] || subjectVersionsRef.current[lowerKey] || {}),
+            ...(resData.updatedVersions || {}),
           };
-        });
-        setSubjectVersions((prev) => ({
-          ...prev,
-          [subj]: newVerMap,
-          [normKey]: newVerMap,
-          [lowerKey]: newVerMap,
-        }));
-        if (resData.subjectWorkflowStatus) {
-          setSubjectStatuses((prev) => ({ ...prev, [subj]: resData.subjectWorkflowStatus }));
+          subjectVersionsRef.current = {
+            ...subjectVersionsRef.current,
+            [subj]: newVerMap,
+            [normKey]: newVerMap,
+            [lowerKey]: newVerMap,
+          };
+          studentsToSave.forEach((std) => {
+            const sUid = std.studentUid || std.uid || std.studentId;
+            initialSavedMarksRef.current[`${sUid}_${subj}`] = {
+              th: std.subjectMarksTH?.[subj] ?? '',
+              pr: std.subjectMarksPR?.[subj] ?? '',
+              absTh: Boolean(std.subjectAbsentsTH?.[subj]),
+              absPr: Boolean(std.subjectAbsentsPR?.[subj]),
+            };
+          });
+          setSubjectVersions(subjectVersionsRef.current);
+          if (resData.subjectWorkflowStatus) {
+            setSubjectStatuses((prev) => ({ ...prev, [subj]: resData.subjectWorkflowStatus }));
+          }
+          setExamWorkflowMode('STANDALONE');
+        } catch (e: any) {
+          allSucceeded = false;
+          setAutoSaveStatus('error');
+          setAutoSaveError(e.message || 'Network error while saving marks.');
+          return false;
         }
-        setExamWorkflowMode('STANDALONE');
-      } catch (e: any) {
-        allSucceeded = false;
-        setAutoSaveStatus('error');
-        setAutoSaveError(e.message || 'Network error while saving marks.');
-        return false;
+      }
+
+      if (allSucceeded) {
+        setConflictModalData(null);
+        setForceOverwriteChecked(false);
+        setForceOverwriteReason('');
+        setAutoSaveError(null);
+        // Never overwrite 'unsaved' if newer edits occurred while this save was in flight
+        if (options?.capturedRevision !== undefined && editRevisionRef.current !== options.capturedRevision) {
+          setAutoSaveStatus('unsaved');
+        } else {
+          setAutoSaveStatus('saved');
+        }
+        if (!options?.isAutosave) {
+          setStatus?.({ type: 'success', message: `Draft marks saved securely for Class ${selectedClass} (${examType}).` });
+        }
+      }
+      return allSucceeded;
+    } finally {
+      isSavingRef.current = false;
+      if (allSucceeded) {
+        if (deferredExplicitSaveRef.current) {
+          deferredExplicitSaveRef.current = false;
+          deferredAutosaveDueRef.current = false;
+          void saveMarksLatestRef.current(studentsLatestRef.current, false, undefined, {
+            isAutosave: false,
+            capturedRevision: editRevisionRef.current,
+          });
+        } else if (deferredAutosaveDueRef.current && !isSheetReadOnlyRef.current) {
+          deferredAutosaveDueRef.current = false;
+          void saveMarksLatestRef.current(studentsLatestRef.current, false, undefined, {
+            isAutosave: true,
+            capturedRevision: editRevisionRef.current,
+          });
+        }
+      } else {
+        // Stop pending deferred saves on failure/conflict so no infinite retry loop occurs
+        deferredExplicitSaveRef.current = false;
+        deferredAutosaveDueRef.current = false;
       }
     }
-
-    if (allSucceeded) {
-      setConflictModalData(null);
-      setForceOverwriteChecked(false);
-      setForceOverwriteReason('');
-      setAutoSaveError(null);
-      setAutoSaveStatus('saved');
-      setStatus?.({ type: 'success', message: `Draft marks saved securely for Class ${selectedClass} (${examType}).` });
-    }
-    return allSucceeded;
   };
 
+  // DEF-03: Safe 3-second debounced Standalone autosave (draft ONLY; never submits/approves/publishes)
+  useEffect(() => {
+    if (autosaveTimerRef.current !== null) {
+      window.clearTimeout(autosaveTimerRef.current);
+      autosaveTimerRef.current = null;
+    }
+    deferredAutosaveDueRef.current = false;
+    if (
+      autoSaveStatus !== 'unsaved' ||
+      isSheetReadOnly ||
+      !selectedClass ||
+      !examType ||
+      students.length === 0 ||
+      conflictModalData
+    ) {
+      return;
+    }
+
+    autosaveTimerRef.current = window.setTimeout(() => {
+      autosaveTimerRef.current = null;
+      if (isSavingRef.current) {
+        // An earlier save is still running when this 3s debounce expired: trigger follow-up immediately after completion
+        deferredAutosaveDueRef.current = true;
+        return;
+      }
+      void saveMarksLatestRef.current(studentsLatestRef.current, false, undefined, {
+        isAutosave: true,
+        capturedRevision: editRevisionRef.current,
+      });
+    }, 3000);
+
+    return () => {
+      if (autosaveTimerRef.current !== null) {
+        window.clearTimeout(autosaveTimerRef.current);
+        autosaveTimerRef.current = null;
+      }
+    };
+  }, [autoSaveStatus, students, isSheetReadOnly, selectedClass, examType, conflictModalData]);
+
   const handleSaveDraftClick = async () => {
+    if (autosaveTimerRef.current !== null) {
+      window.clearTimeout(autosaveTimerRef.current);
+      autosaveTimerRef.current = null;
+    }
+    deferredAutosaveDueRef.current = false;
     const emptyCells = collectEmptyCells(students);
     if (emptyCells.length > 0) {
       setEmptyModalState({ isOpen: true, mode: 'DRAFT', emptyCells });
       return;
     }
-    await saveMarksInternal(students);
+    await saveMarksInternal(students, false, undefined, {
+      isAutosave: false,
+      capturedRevision: editRevisionRef.current,
+    });
   };
 
   // Explicit Submit for Review (saves first, then calls POST /api/results/submit-subject)
   const submitAllSubjectsInternal = async (studentList: any[]) => {
+    if (inFlightActionRef.current || isSavingRef.current) return;
+    inFlightActionRef.current = 'SUBMIT';
     setActionLoading('SUBMIT');
+    setLastActionOutcome(null);
     try {
       const savedOk = await saveMarksInternal(studentList);
-      if (!savedOk) return;
+      if (!savedOk) {
+        setLastActionOutcome({ action: 'SUBMIT', state: 'error' });
+        return;
+      }
 
       const idToken = await auth.currentUser?.getIdToken();
       if (!idToken) throw new Error('Authentication required.');
-      const examId = buildCanonicalExamId(examType, selectedClass, selectedSection || 'A', selectedAcademicYear);
+      const examId = resolveCurrentExamId();
 
       const eligibleUids = studentList.map((s) => s.studentUid || s.uid || s.studentId).filter(Boolean);
       let latestExamStatus = examStatus;
@@ -1001,19 +1313,23 @@ export function ManualEntryTab({
         }
       }
       setExamStatus(latestExamStatus);
+      setLastActionOutcome({ action: 'SUBMIT', state: 'success' });
       setStatus?.({
         type: 'success',
         message: 'All subjects explicitly submitted for Administrator Review.',
       });
     } catch (err: any) {
+      setLastActionOutcome({ action: 'SUBMIT', state: 'error' });
       setAutoSaveError(err.message);
       setStatus?.({ type: 'error', message: err.message });
     } finally {
+      inFlightActionRef.current = null;
       setActionLoading(null);
     }
   };
 
   const handleSubmitForReviewClick = async () => {
+    if (inFlightActionRef.current || isSavingRef.current) return;
     const emptyCells = collectEmptyCells(students);
     if (emptyCells.length > 0) {
       setEmptyModalState({ isOpen: true, mode: 'SUBMIT', emptyCells });
@@ -1024,13 +1340,15 @@ export function ManualEntryTab({
 
   // Admin-only Approve Exam
   const handleApproveExam = async () => {
-    if (userRole !== 'admin') return;
+    if (userRole !== 'admin' || inFlightActionRef.current) return;
+    inFlightActionRef.current = 'APPROVE';
     setActionLoading('APPROVE');
+    setLastActionOutcome(null);
     setAutoSaveError(null);
     try {
       const idToken = await auth.currentUser?.getIdToken();
       if (!idToken) throw new Error('Authentication required.');
-      const examId = buildCanonicalExamId(examType, selectedClass, selectedSection || 'A', selectedAcademicYear);
+      const examId = resolveCurrentExamId();
       const res = await fetch('/api/results/approve-exam', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${idToken}` },
@@ -1041,14 +1359,17 @@ export function ManualEntryTab({
         throw new Error(json.error || 'Failed to approve examination.');
       }
       setExamStatus('APPROVED');
+      setLastActionOutcome({ action: 'APPROVE', state: 'success' });
       setStatus?.({
         type: 'success',
         message: 'Examination APPROVED. Ready for separate Publication.',
       });
     } catch (err: any) {
+      setLastActionOutcome({ action: 'APPROVE', state: 'error' });
       setAutoSaveError(err.message);
       setStatus?.({ type: 'error', message: err.message });
     } finally {
+      inFlightActionRef.current = null;
       setActionLoading(null);
     }
   };
@@ -1059,12 +1380,15 @@ export function ManualEntryTab({
       setStatus?.({ type: 'error', message: 'Publication is restricted to Administrators only.' });
       return;
     }
+    if (inFlightActionRef.current) return;
+    inFlightActionRef.current = 'PUBLISH';
     setActionLoading('PUBLISH');
+    setLastActionOutcome(null);
     setAutoSaveError(null);
     try {
       const idToken = await auth.currentUser?.getIdToken();
       if (!idToken) throw new Error('Authentication required.');
-      const examId = buildCanonicalExamId(examType, selectedClass, selectedSection || 'A', selectedAcademicYear);
+      const examId = resolveCurrentExamId();
       const summaryRecords = students.map((std) => ({
         studentUid: std.studentUid || std.uid || std.studentId,
         studentId: std.permanentStudentId || std.studentId,
@@ -1090,6 +1414,7 @@ export function ManualEntryTab({
         throw new Error(json.error || 'Server error while publishing results.');
       }
       setExamStatus('PUBLISHED');
+      setLastActionOutcome({ action: 'PUBLISH', state: 'success' });
       setPublishSuccessMessage(
         `Results published for Class ${selectedClass} (${selectedSection}) — ${json.publishedCount || students.length} students.`
       );
@@ -1098,26 +1423,29 @@ export function ManualEntryTab({
         message: `Class ${selectedClass} - ${examType} published successfully!`,
       });
     } catch (err: any) {
+      setLastActionOutcome({ action: 'PUBLISH', state: 'error' });
       setAutoSaveError(err.message);
       setStatus?.({ type: 'error', message: err.message });
     } finally {
+      inFlightActionRef.current = null;
       setActionLoading(null);
     }
   };
 
   // Admin-only Unpublish / Reopen with mandatory audit reason
   const handleUnpublishExam = async () => {
-    if (userRole !== 'admin') return;
+    if (userRole !== 'admin' || inFlightActionRef.current) return;
     if (unpublishReason.trim().length < 10) {
       setAutoSaveError('Please enter an audit reason of at least 10 characters to unpublish.');
       return;
     }
+    inFlightActionRef.current = 'UNPUBLISH';
     setActionLoading('UNPUBLISH');
     setAutoSaveError(null);
     try {
       const idToken = await auth.currentUser?.getIdToken();
       if (!idToken) throw new Error('Authentication required.');
-      const examId = buildCanonicalExamId(examType, selectedClass, selectedSection || 'A', selectedAcademicYear);
+      const examId = resolveCurrentExamId();
       const res = await fetch('/api/results/unpublish', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${idToken}` },
@@ -1131,6 +1459,7 @@ export function ManualEntryTab({
       setUnpublishModalOpen(false);
       setUnpublishReason('');
       setPublishSuccessMessage(null);
+      setLastActionOutcome(null);
       setStatus?.({
         type: 'success',
         message: 'Examination unpublished and reopened for corrections. Audit log recorded.',
@@ -1139,6 +1468,7 @@ export function ManualEntryTab({
       setAutoSaveError(err.message);
       setStatus?.({ type: 'error', message: err.message });
     } finally {
+      inFlightActionRef.current = null;
       setActionLoading(null);
     }
   };
@@ -1163,7 +1493,7 @@ export function ManualEntryTab({
   // Report live active/dirty state up to Admin navigation guard
   useEffect(() => {
     if (!onWorkflowGuardChange) return;
-    const hasUnsaved = autoSaveStatus === 'unsaved';
+    const hasUnsaved = autoSaveStatus === 'unsaved' || autoSaveStatus === 'saving' || deferredAutosaveDueRef.current;
     const isActiveSheet = Boolean(selectedClass && examType) || hasUnsaved;
     onWorkflowGuardChange({
       isActive: true,
@@ -1190,7 +1520,7 @@ export function ManualEntryTab({
   }, [onWorkflowGuardChange]);
 
   const runWithUnsavedGuard = (targetDestination: string, action: () => void, alwaysConfirmWhenSheetOpen = false) => {
-    const hasUnsaved = autoSaveStatus === 'unsaved';
+    const hasUnsaved = autoSaveStatus === 'unsaved' || autoSaveStatus === 'saving' || deferredAutosaveDueRef.current;
     const hasOpenTask = Boolean(selectedClass && examType && students.length > 0);
     if (hasUnsaved || (alwaysConfirmWhenSheetOpen && hasOpenTask)) {
       setPendingLocalExit({ targetDestination, execute: action });
@@ -1250,6 +1580,11 @@ export function ManualEntryTab({
           {autoSaveStatus === 'unsaved' && (
             <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-semibold bg-amber-50 text-amber-800 border border-amber-200">
               <Clock className="w-3.5 h-3.5" /> Unsaved Changes
+            </span>
+          )}
+          {autoSaveStatus === 'error' && (
+            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-semibold bg-rose-50 text-rose-800 border border-rose-200">
+              <AlertCircle className="w-3.5 h-3.5" /> Save Failed
             </span>
           )}
 
@@ -1376,7 +1711,7 @@ export function ManualEntryTab({
           <button
             type="button"
             onClick={handleSaveDraftClick}
-            className="px-3 py-1 rounded-lg bg-rose-600 text-white text-xs font-bold hover:bg-rose-700 shrink-0"
+            className="erp-btn erp-btn-danger px-3 py-1.5 rounded-lg text-xs font-bold shrink-0"
           >
             Retry
           </button>
@@ -1432,6 +1767,7 @@ export function ManualEntryTab({
                   runWithUnsavedGuard('Test Examination', () => {
                     setExamCategory('Test');
                     setExamType('');
+                    setTestExamInstanceId(generateTestExamInstanceId());
                     setAutoSaveStatus('idle');
                   });
                 }}
@@ -1475,7 +1811,9 @@ export function ManualEntryTab({
         </div>
 
         <div>
-          <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Examination</label>
+          <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">
+            {examCategory === 'Test' ? 'Test Examination (Unique Instance)' : 'Examination'}
+          </label>
           {examCategory === 'Terminal' ? (
             <select
               value={examType}
@@ -1496,13 +1834,59 @@ export function ManualEntryTab({
               ))}
             </select>
           ) : (
-            <input
-              type="text"
-              value={examType}
-              onChange={(e) => setExamType(e.target.value)}
-              placeholder="e.g. Unit Test 1"
-              className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white text-xs font-semibold h-[38px]"
-            />
+            <div className="space-y-1.5">
+              <div className="flex gap-1.5">
+                <input
+                  type="text"
+                  value={examType}
+                  onChange={(e) => setExamType(e.target.value)}
+                  placeholder="e.g. Unit Test 1"
+                  className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white text-xs font-semibold h-[38px]"
+                />
+                <button
+                  type="button"
+                  title="Start a brand-new independent Test instance even with the same name"
+                  onClick={() => {
+                    runWithUnsavedGuard('a new independent Test instance', () => {
+                      setTestExamInstanceId(generateTestExamInstanceId());
+                      setAutoSaveStatus('idle');
+                    });
+                  }}
+                  className="px-2.5 h-[38px] rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-[11px] font-bold whitespace-nowrap shrink-0"
+                >
+                  + New
+                </button>
+              </div>
+              {existingTestExams.length > 0 && (
+                <select
+                  value={
+                    existingTestExams.some((t) => t.examInstanceId === testExamInstanceId)
+                      ? testExamInstanceId
+                      : ''
+                  }
+                  onChange={(e) => {
+                    const chosen = existingTestExams.find((t) => t.examInstanceId === e.target.value);
+                    if (!chosen) return;
+                    runWithUnsavedGuard(chosen.name, () => {
+                      setExamType(chosen.name);
+                      setTestExamInstanceId(chosen.examInstanceId);
+                      setAutoSaveStatus('idle');
+                    });
+                  }}
+                  className="w-full px-2 py-1 border border-slate-200 rounded-md bg-slate-50 text-[11px] text-slate-700"
+                >
+                  <option value="">Resume existing Test ({existingTestExams.length})...</option>
+                  {existingTestExams.map((t) => (
+                    <option key={t.examId} value={t.examInstanceId}>
+                      {t.name} [{t.examInstanceId.slice(-6)}] ({t.status})
+                    </option>
+                  ))}
+                </select>
+              )}
+              <div className="text-[10px] font-mono text-slate-400">
+                Instance ID: {testExamInstanceId}
+              </div>
+            </div>
           )}
         </div>
 
@@ -1650,14 +2034,24 @@ export function ManualEntryTab({
 
           {/* Desktop Spreadsheet Table */}
           <div className="hidden md:block bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-xs">
-            <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-xs text-slate-600">
+            <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 min-h-[42px]">
               <span>
                 <strong>{students.length}</strong> Eligible Students &bull;{' '}
                 <strong>{selectedSubjects.length}</strong> Subjects (Nepal CDC 35% Independent Component Pass)
               </span>
-              <span className="text-[11px] text-slate-500">
-                Use Arrow keys or Enter to navigate &bull; Empty = Missing (not 0)
-              </span>
+              {Object.keys(cellInputErrors).length > 0 ? (
+                <span
+                  role="alert"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-rose-50 border border-rose-200 text-rose-700 text-[11px] font-bold"
+                >
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                  {Object.values(cellInputErrors)[0]}
+                </span>
+              ) : (
+                <span className="text-[11px] text-slate-500">
+                  Use Arrow keys or Enter to navigate &bull; Empty = Missing (not 0)
+                </span>
+              )}
             </div>
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs">
@@ -1671,23 +2065,35 @@ export function ManualEntryTab({
                       const cnf = subjectConfigs[subj] || {
                         hasTh: true,
                         thFullMarks: 75,
-                        thPassMarks: 27,
+                        thPassMarks: computeMinPassMarks(75),
                         hasPr: true,
                         prFullMarks: 25,
-                        prPassMarks: 9,
+                        prPassMarks: computeMinPassMarks(25),
                       };
-                      const subjStatus = subjectStatuses[subj];
+                      const rawSubjStatus = subjectStatuses[subj];
+                      const subjStatusStr =
+                        typeof rawSubjStatus === 'string'
+                          ? rawSubjStatus
+                          : rawSubjStatus && typeof rawSubjStatus === 'object' && typeof rawSubjStatus.status === 'string'
+                          ? rawSubjStatus.status
+                          : '';
+                      const isColFocused = focusedCell?.subj === subj;
                       return (
-                        <th key={subj} className="p-2.5 text-center border-l border-slate-200 min-w-[140px]">
+                        <th
+                          key={subj}
+                          className={`p-2.5 text-center border-l border-slate-200 min-w-[140px] transition-colors ${
+                            isColFocused ? 'bg-emerald-50/70' : ''
+                          }`}
+                        >
                           <div className="font-bold text-slate-900">{subj}</div>
                           <div className="text-[10px] font-medium text-slate-500 mt-0.5">
-                            {cnf.hasTh ? `TH ${cnf.thFullMarks}/${cnf.thPassMarks}` : ''}
-                            {cnf.hasTh && cnf.hasPr ? ' • ' : ''}
-                            {cnf.hasPr ? `PR ${cnf.prFullMarks}/${cnf.prPassMarks}` : ''}
+                            {cnf.hasTh ? `TH ${cnf.thFullMarks}/${cnf.thPassMarks}` : 'TH N/A'}
+                            {' • '}
+                            {cnf.hasPr ? `PR ${cnf.prFullMarks}/${cnf.prPassMarks}` : 'PR N/A'}
                           </div>
-                          {subjStatus && (
+                          {subjStatusStr && (
                             <span className="inline-block mt-1 px-1.5 py-0.5 rounded bg-slate-200 text-slate-700 text-[9px] font-bold">
-                              {subjStatus.replace(/_/g, ' ')}
+                              {subjStatusStr.replace(/_/g, ' ')}
                             </span>
                           )}
                         </th>
@@ -1698,25 +2104,40 @@ export function ManualEntryTab({
                 <tbody className="divide-y divide-slate-100">
                   {students.map((std, rIdx) => {
                     let runningColIdx = 0;
+                    const isRowFocused = focusedCell?.rIdx === rIdx;
                     return (
-                      <tr key={std.studentUid || std.studentId || rIdx} className="hover:bg-slate-50/70">
-                        <td className="p-2.5 font-mono font-semibold text-slate-600 sticky left-0 bg-white">
+                      <tr
+                        key={std.studentUid || std.studentId || rIdx}
+                        className={`transition-colors ${
+                          isRowFocused ? 'bg-emerald-50/35' : 'hover:bg-slate-50/70'
+                        }`}
+                      >
+                        <td
+                          className={`p-2.5 font-mono font-semibold text-slate-600 sticky left-0 transition-colors ${
+                            isRowFocused ? 'bg-emerald-50/60' : 'bg-white'
+                          }`}
+                        >
                           {std.rollNo || std.schoolId || '-'}
                         </td>
-                        <td className="p-2.5 font-semibold text-slate-900 sticky left-20 bg-white border-r border-slate-200">
+                        <td
+                          className={`p-2.5 font-semibold text-slate-900 sticky left-20 border-r border-slate-200 transition-colors ${
+                            isRowFocused ? 'bg-emerald-50/60' : 'bg-white'
+                          }`}
+                        >
                           {std.studentName}
                         </td>
                         {selectedSubjects.map((subj) => {
                           const cnf = subjectConfigs[subj] || {
                             hasTh: true,
                             thFullMarks: 75,
-                            thPassMarks: 27,
+                            thPassMarks: computeMinPassMarks(75),
                             hasPr: true,
                             prFullMarks: 25,
-                            prPassMarks: 9,
+                            prPassMarks: computeMinPassMarks(25),
                           };
                           const thCol = cnf.hasTh ? runningColIdx++ : -1;
                           const prCol = cnf.hasPr ? runningColIdx++ : -1;
+                          const isCellFocused = focusedCell?.rIdx === rIdx && focusedCell?.subj === subj;
 
                           const rawTh = std.subjectAbsentsTH?.[subj] ? 'AB' : std.subjectMarksTH?.[subj] ?? '';
                           const rawPr = cnf.hasPr
@@ -1743,10 +2164,18 @@ export function ManualEntryTab({
                             }
                           );
 
+                          const thHasVal = rawTh !== '' && rawTh !== 'AB';
+                          const prHasVal = rawPr !== '' && rawPr !== null && rawPr !== 'AB';
+
                           return (
-                            <td key={subj} className="p-2 border-l border-slate-100 text-center">
+                            <td
+                              key={subj}
+                              className={`p-2 border-l border-slate-100 text-center transition-colors ${
+                                isCellFocused ? 'bg-emerald-50/50 ring-1 ring-inset ring-emerald-400/50' : ''
+                              }`}
+                            >
                               <div className="flex items-start justify-center gap-1.5">
-                                {cnf.hasTh && (
+                                {cnf.hasTh ? (
                                   <div className="flex flex-col items-center">
                                     <input
                                       ref={(el) => {
@@ -1754,14 +2183,26 @@ export function ManualEntryTab({
                                       }}
                                       type="text"
                                       inputMode="decimal"
+                                      aria-label={`${std.studentName} ${subj} Theory Marks`}
+                                      title={cellInputErrors[`${rIdx}_${subj}_TH`] || `Max Theory Marks: ${cnf.thFullMarks}`}
                                       value={std.subjectAbsentsTH?.[subj] ? 'AB' : std.subjectMarksTH?.[subj] ?? ''}
+                                      onFocus={() => setFocusedCell({ rIdx, subj, type: 'TH' })}
                                       onChange={(e) => handleMarkChange(rIdx, e.target.value, 'TH', subj)}
+                                      onBlur={() => handleMarkBlur(rIdx, 'TH', subj)}
                                       onKeyDown={(e) => handleCellKeyDown(e, rIdx, thCol)}
-                                      disabled={isSheetReadOnly || std.subjectAbsentsTH?.[subj]}
+                                      disabled={isSheetReadOnly}
                                       placeholder="TH"
-                                      className="w-12 text-center py-1 border border-slate-300 rounded font-bold text-slate-900 focus:ring-2 focus:ring-emerald-500 outline-none disabled:bg-slate-100 disabled:text-rose-700"
+                                      className={`w-12 text-center py-1 border rounded font-bold tabular-nums focus:ring-2 focus:ring-emerald-500 outline-none disabled:bg-slate-100 ${
+                                        std.subjectAbsentsTH?.[subj]
+                                          ? 'bg-rose-50 border-rose-300 text-rose-700'
+                                          : cellInputErrors[`${rIdx}_${subj}_TH`]
+                                          ? 'border-rose-500 text-rose-700 bg-rose-50/40 focus:ring-rose-500'
+                                          : thHasVal
+                                          ? 'border-emerald-300 bg-emerald-50/15 text-slate-900'
+                                          : 'border-slate-300 border-dashed bg-white text-slate-900'
+                                      }`}
                                     />
-                                    <label className="text-[10px] mt-0.5 text-slate-500 flex items-center gap-0.5 cursor-pointer">
+                                    <label className="text-[10px] mt-0.5 text-slate-500 flex items-center gap-0.5 cursor-pointer select-none">
                                       <input
                                         type="checkbox"
                                         checked={Boolean(std.subjectAbsentsTH?.[subj])}
@@ -1772,8 +2213,15 @@ export function ManualEntryTab({
                                       AB
                                     </label>
                                   </div>
+                                ) : (
+                                  <div
+                                    className="w-12 py-1 rounded border border-slate-200 bg-slate-100 text-slate-400 text-[10px] font-semibold select-none"
+                                    title="Theory component not applicable"
+                                  >
+                                    N/A
+                                  </div>
                                 )}
-                                {cnf.hasPr && (
+                                {cnf.hasPr ? (
                                   <div className="flex flex-col items-center">
                                     <input
                                       ref={(el) => {
@@ -1781,14 +2229,26 @@ export function ManualEntryTab({
                                       }}
                                       type="text"
                                       inputMode="decimal"
+                                      aria-label={`${std.studentName} ${subj} Practical Marks`}
+                                      title={cellInputErrors[`${rIdx}_${subj}_PR`] || `Max Practical Marks: ${cnf.prFullMarks}`}
                                       value={std.subjectAbsentsPR?.[subj] ? 'AB' : std.subjectMarksPR?.[subj] ?? ''}
+                                      onFocus={() => setFocusedCell({ rIdx, subj, type: 'PR' })}
                                       onChange={(e) => handleMarkChange(rIdx, e.target.value, 'PR', subj)}
+                                      onBlur={() => handleMarkBlur(rIdx, 'PR', subj)}
                                       onKeyDown={(e) => handleCellKeyDown(e, rIdx, prCol)}
-                                      disabled={isSheetReadOnly || std.subjectAbsentsPR?.[subj]}
+                                      disabled={isSheetReadOnly}
                                       placeholder="PR"
-                                      className="w-12 text-center py-1 border border-slate-300 rounded font-bold text-slate-900 focus:ring-2 focus:ring-emerald-500 outline-none disabled:bg-slate-100 disabled:text-rose-700"
+                                      className={`w-12 text-center py-1 border rounded font-bold tabular-nums focus:ring-2 focus:ring-emerald-500 outline-none disabled:bg-slate-100 ${
+                                        std.subjectAbsentsPR?.[subj]
+                                          ? 'bg-rose-50 border-rose-300 text-rose-700'
+                                          : cellInputErrors[`${rIdx}_${subj}_PR`]
+                                          ? 'border-rose-500 text-rose-700 bg-rose-50/40 focus:ring-rose-500'
+                                          : prHasVal
+                                          ? 'border-emerald-300 bg-emerald-50/15 text-slate-900'
+                                          : 'border-slate-300 border-dashed bg-white text-slate-900'
+                                      }`}
                                     />
-                                    <label className="text-[10px] mt-0.5 text-slate-500 flex items-center gap-0.5 cursor-pointer">
+                                    <label className="text-[10px] mt-0.5 text-slate-500 flex items-center gap-0.5 cursor-pointer select-none">
                                       <input
                                         type="checkbox"
                                         checked={Boolean(std.subjectAbsentsPR?.[subj])}
@@ -1799,9 +2259,16 @@ export function ManualEntryTab({
                                       AB
                                     </label>
                                   </div>
+                                ) : (
+                                  <div
+                                    className="w-12 py-1 rounded border border-slate-200 bg-slate-100 text-slate-400 text-[10px] font-semibold select-none"
+                                    title="Practical component not applicable"
+                                  >
+                                    N/A
+                                  </div>
                                 )}
                               </div>
-                              <div className="mt-1 text-[10px] font-bold">
+                              <div className="mt-1 text-[10px] font-bold h-4 flex items-center justify-center">
                                 {preview.isIncomplete ? (
                                   <span className="text-slate-400">Missing</span>
                                 ) : preview.isNg ? (
@@ -1838,10 +2305,10 @@ export function ManualEntryTab({
                     const cnf = subjectConfigs[subj] || {
                       hasTh: true,
                       thFullMarks: 75,
-                      thPassMarks: 27,
+                      thPassMarks: computeMinPassMarks(75),
                       hasPr: true,
                       prFullMarks: 25,
-                      prPassMarks: 9,
+                      prPassMarks: computeMinPassMarks(25),
                     };
                     return (
                       <div key={subj} className="p-2.5 rounded-lg bg-slate-50 border border-slate-200">
@@ -1854,7 +2321,8 @@ export function ManualEntryTab({
                                 inputMode="decimal"
                                 value={std.subjectAbsentsTH?.[subj] ? 'AB' : std.subjectMarksTH?.[subj] ?? ''}
                                 onChange={(e) => handleMarkChange(rIdx, e.target.value, 'TH', subj)}
-                                disabled={isSheetReadOnly || std.subjectAbsentsTH?.[subj]}
+                                onBlur={() => handleMarkBlur(rIdx, 'TH', subj)}
+                                disabled={isSheetReadOnly}
                                 placeholder={`TH (${cnf.thFullMarks})`}
                                 className="w-full px-2 py-1.5 border border-slate-300 rounded text-xs font-bold text-center bg-white disabled:bg-slate-100"
                               />
@@ -1877,7 +2345,8 @@ export function ManualEntryTab({
                                 inputMode="decimal"
                                 value={std.subjectAbsentsPR?.[subj] ? 'AB' : std.subjectMarksPR?.[subj] ?? ''}
                                 onChange={(e) => handleMarkChange(rIdx, e.target.value, 'PR', subj)}
-                                disabled={isSheetReadOnly || std.subjectAbsentsPR?.[subj]}
+                                onBlur={() => handleMarkBlur(rIdx, 'PR', subj)}
+                                disabled={isSheetReadOnly}
                                 placeholder={`PR (${cnf.prFullMarks})`}
                                 className="w-full px-2 py-1.5 border border-slate-300 rounded text-xs font-bold text-center bg-white disabled:bg-slate-100"
                               />
@@ -1914,21 +2383,66 @@ export function ManualEntryTab({
                 <>
                   <button
                     type="button"
-                    disabled={actionLoading !== null}
+                    disabled={actionLoading !== null || autoSaveStatus === 'saving'}
+                    aria-busy={autoSaveStatus === 'saving'}
                     onClick={handleSaveDraftClick}
-                    className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg text-xs font-bold bg-slate-800 hover:bg-slate-900 text-white disabled:opacity-50"
+                    className={`erp-btn gap-1.5 px-4 py-2 rounded-lg text-xs font-bold ${
+                      autoSaveStatus === 'error'
+                        ? 'erp-btn-danger'
+                        : autoSaveStatus === 'saved'
+                        ? 'erp-btn-success'
+                        : 'erp-btn-secondary'
+                    }`}
                   >
-                    <Save className="w-4 h-4" /> Save Draft
+                    {autoSaveStatus === 'saving' ? (
+                      <>
+                        <RefreshCw className="w-4 h-4 animate-spin" /> Saving...
+                      </>
+                    ) : autoSaveStatus === 'saved' ? (
+                      <>
+                        <CheckCircle2 className="w-4 h-4" /> Saved
+                      </>
+                    ) : autoSaveStatus === 'error' ? (
+                      <>
+                        <AlertCircle className="w-4 h-4" /> Save failed — Retry
+                      </>
+                    ) : (
+                      <>
+                        <Save className="w-4 h-4" /> Save Draft
+                      </>
+                    )}
                   </button>
 
                   <button
                     type="button"
-                    disabled={actionLoading !== null}
+                    disabled={actionLoading !== null || autoSaveStatus === 'saving'}
+                    aria-busy={actionLoading === 'SUBMIT'}
                     onClick={handleSubmitForReviewClick}
-                    className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white disabled:opacity-50"
+                    className={`erp-btn gap-1.5 px-4 py-2 rounded-lg text-xs font-bold ${
+                      lastActionOutcome?.action === 'SUBMIT' && lastActionOutcome.state === 'error'
+                        ? 'erp-btn-danger'
+                        : lastActionOutcome?.action === 'SUBMIT' && lastActionOutcome.state === 'success'
+                        ? 'erp-btn-success'
+                        : 'erp-btn-primary'
+                    }`}
                   >
-                    <Send className="w-4 h-4" />
-                    {actionLoading === 'SUBMIT' ? 'Submitting...' : 'Submit for Review'}
+                    {actionLoading === 'SUBMIT' ? (
+                      <>
+                        <RefreshCw className="w-4 h-4 animate-spin" /> Submitting...
+                      </>
+                    ) : lastActionOutcome?.action === 'SUBMIT' && lastActionOutcome.state === 'error' ? (
+                      <>
+                        <AlertCircle className="w-4 h-4" /> Submission failed — Retry
+                      </>
+                    ) : lastActionOutcome?.action === 'SUBMIT' && lastActionOutcome.state === 'success' ? (
+                      <>
+                        <CheckCircle2 className="w-4 h-4" /> Submitted
+                      </>
+                    ) : (
+                      <>
+                        <Send className="w-4 h-4" /> Submit for Review
+                      </>
+                    )}
                   </button>
                 </>
               )}
@@ -1936,24 +2450,56 @@ export function ManualEntryTab({
               {userRole === 'admin' && !isSheetReadOnly && examStatus === 'READY_FOR_REVIEW' && (
                 <button
                   type="button"
-                  disabled={actionLoading !== null}
+                  disabled={actionLoading !== null || autoSaveStatus === 'saving'}
+                  aria-busy={actionLoading === 'APPROVE'}
                   onClick={handleApproveExam}
-                  className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg text-xs font-bold bg-amber-600 hover:bg-amber-700 text-white disabled:opacity-50"
+                  className={`erp-btn gap-1.5 px-4 py-2 rounded-lg text-xs font-bold ${
+                    lastActionOutcome?.action === 'APPROVE' && lastActionOutcome.state === 'error'
+                      ? 'erp-btn-danger'
+                      : 'erp-btn-primary'
+                  }`}
                 >
-                  <ShieldCheck className="w-4 h-4" />
-                  {actionLoading === 'APPROVE' ? 'Approving...' : 'Approve Examination'}
+                  {actionLoading === 'APPROVE' ? (
+                    <>
+                      <RefreshCw className="w-4 h-4 animate-spin" /> Approving...
+                    </>
+                  ) : lastActionOutcome?.action === 'APPROVE' && lastActionOutcome.state === 'error' ? (
+                    <>
+                      <AlertCircle className="w-4 h-4" /> Approval failed — Retry
+                    </>
+                  ) : (
+                    <>
+                      <ShieldCheck className="w-4 h-4" /> Approve Examination
+                    </>
+                  )}
                 </button>
               )}
 
               {userRole === 'admin' && !isSheetReadOnly && examStatus === 'APPROVED' && (
                 <button
                   type="button"
-                  disabled={actionLoading !== null}
+                  disabled={actionLoading !== null || autoSaveStatus === 'saving'}
+                  aria-busy={actionLoading === 'PUBLISH'}
                   onClick={handlePublishResults}
-                  className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white disabled:opacity-50"
+                  className={`erp-btn gap-1.5 px-4 py-2 rounded-lg text-xs font-bold ${
+                    lastActionOutcome?.action === 'PUBLISH' && lastActionOutcome.state === 'error'
+                      ? 'erp-btn-danger'
+                      : 'erp-btn-success'
+                  }`}
                 >
-                  <CheckCircle2 className="w-4 h-4" />
-                  {actionLoading === 'PUBLISH' ? 'Publishing...' : 'Publish Official Results'}
+                  {actionLoading === 'PUBLISH' ? (
+                    <>
+                      <RefreshCw className="w-4 h-4 animate-spin" /> Publishing...
+                    </>
+                  ) : lastActionOutcome?.action === 'PUBLISH' && lastActionOutcome.state === 'error' ? (
+                    <>
+                      <AlertCircle className="w-4 h-4" /> Publication failed — Retry
+                    </>
+                  ) : (
+                    <>
+                      <CheckCircle2 className="w-4 h-4" /> Publish Official Results
+                    </>
+                  )}
                 </button>
               )}
             </div>
@@ -2003,7 +2549,7 @@ export function ManualEntryTab({
       {/* Admin Unpublish / Reopen Modal */}
       {unpublishModalOpen && (
         <ModalPortal>
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
+        <div className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
           <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 max-w-md w-full p-6 space-y-4">
             <h3 className="text-base font-bold text-slate-900">Unpublish &amp; Reopen Examination</h3>
             <p className="text-xs text-slate-600">
@@ -2011,6 +2557,7 @@ export function ManualEntryTab({
             </p>
             <textarea
               rows={3}
+              disabled={actionLoading === 'UNPUBLISH'}
               value={unpublishReason}
               onChange={(e) => setUnpublishReason(e.target.value)}
               placeholder="Enter mandatory audit reason (min 10 characters)..."
@@ -2019,8 +2566,9 @@ export function ManualEntryTab({
             <div className="flex justify-end gap-2">
               <button
                 type="button"
+                disabled={actionLoading === 'UNPUBLISH'}
                 onClick={() => setUnpublishModalOpen(false)}
-                className="px-4 py-2 rounded-lg text-xs font-semibold border border-slate-300 text-slate-700 hover:bg-slate-100"
+                className="px-4 py-2 rounded-lg text-xs font-semibold border border-slate-300 text-slate-700 hover:bg-slate-100 disabled:opacity-50"
               >
                 Cancel
               </button>
@@ -2028,9 +2576,15 @@ export function ManualEntryTab({
                 type="button"
                 disabled={unpublishReason.trim().length < 10 || actionLoading === 'UNPUBLISH'}
                 onClick={handleUnpublishExam}
-                className="px-4 py-2 rounded-lg text-xs font-bold bg-rose-600 text-white hover:bg-rose-700 disabled:bg-slate-300"
+                className="px-4 py-2 rounded-lg text-xs font-bold bg-rose-600 text-white hover:bg-rose-700 disabled:bg-slate-300 inline-flex items-center gap-1.5"
               >
-                {actionLoading === 'UNPUBLISH' ? 'Unpublishing...' : 'Confirm Unpublish'}
+                {actionLoading === 'UNPUBLISH' ? (
+                  <>
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin" /> Unpublishing...
+                  </>
+                ) : (
+                  'Confirm Unpublish'
+                )}
               </button>
             </div>
           </div>

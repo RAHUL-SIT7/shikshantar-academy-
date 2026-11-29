@@ -1,0 +1,288 @@
+{
+  "stage": "STAGE-10-PRODUCTION-READINESS-AND-SECURITY-VALIDATION",
+  "timestamp": "2026-11-27T11:15:14.398Z",
+  "baseUrl": "http://127.0.0.1:4174",
+  "projectId": "demo-shikshantar-test",
+  "evidenceDir": "/app/applet/tests/phase3_1_evidence_20261127_111415_stage10",
+  "baselineIntegrity": {
+    "sourceTreeSha256": "2e29f934dc9308fb59e541f6e88958eac72a1ceac980c755e1d9d366d6fc3af7",
+    "expectedSourceTreeSha256": "2e29f934dc9308fb59e541f6e88958eac72a1ceac980c755e1d9d366d6fc3af7",
+    "distE2eBundleSha256": "a2f2b0966497842477a3217c7409065da8b7b1ba87ab7c82cf9aaa08a30a84f1",
+    "expectedDistE2eBundleSha256": "a2f2b0966497842477a3217c7409065da8b7b1ba87ab7c82cf9aaa08a30a84f1",
+    "unmodifiedDuringStage10": true
+  },
+  "totalChecks": 32,
+  "passedCount": 32,
+  "failedCount": 0,
+  "forbiddenNetworkHits": [],
+  "consoleErrors": [],
+  "mimeConsoleErrors": [],
+  "screenshots": [
+    "s10_01_admin_desktop_1440.png",
+    "s10_02_admin_prep_tablet_768.png",
+    "s10_03_admin_mobile_390.png",
+    "s10_04_admin_btn_hover_warm_gold.png",
+    "s10_05_teacher_mobile_390.png",
+    "s10_06_student_download_hover_gold.png",
+    "s10_07_student_tablet_768.png",
+    "s10_08_student_mobile_390.png"
+  ],
+  "checks": [
+    {
+      "index": 1,
+      "group": "GROUP-A-SECURITY",
+      "id": "S10-SEC-01",
+      "description": "Inactive / Suspended account lockout: active teacher reads exam (200), suspended teacher is denied by Firestore Rules (exams, results, notifications) and Express API (403)",
+      "passed": true,
+      "detail": "activeRead=true, suspExamDenied=true, suspResultDenied=true, suspNotifDenied=true, suspApiStatus=403"
+    },
+    {
+      "index": 2,
+      "group": "GROUP-A-SECURITY",
+      "id": "S10-SEC-02",
+      "description": "Privilege & financial field self-escalation prevention: non-privileged profile edit succeeds while role, adminTier, assignmentKeys, primaryClassTeacher, monthlyFee, and self-activation mutations fail with permission-denied",
+      "passed": true,
+      "detail": "allowedEdit=true, roleEscDenied=true, feeMutateDenied=true, assignEscDenied=true, selfActivateDenied=true"
+    },
+    {
+      "index": 3,
+      "group": "GROUP-A-SECURITY",
+      "id": "S10-SEC-03",
+      "description": "Secondary Admin vs. Primary Admin escalation boundary: Primary Admin can provision admin doc while Secondary Admin cannot create admin, escalate adminTier, or delete Primary Admin",
+      "passed": true,
+      "detail": "primaryOk=true, secCreateAdminDenied=true, secTierDenied=true, secDeleteAdminDenied=true"
+    },
+    {
+      "index": 4,
+      "group": "GROUP-A-SECURITY",
+      "id": "S10-SEC-04",
+      "description": "Public form collections (admissions, contact_enquiries, alumni_submissions) block direct client creation and restrict admission reads to Admin only",
+      "passed": true,
+      "detail": "directAdmissionDenied=true, directEnquiryDenied=true, directAlumniDenied=true, stuReadDenied=true, adminReadOk=true"
+    },
+    {
+      "index": 5,
+      "group": "GROUP-A-SECURITY",
+      "id": "S10-SEC-05",
+      "description": "Audit logs and notifications resist client forgery: Admin can read audit_logs but cannot create/update audit_logs or ledger_audit_logs; Student can mark own notification read but cannot create, delete, or tamper title",
+      "passed": true,
+      "detail": "adminReadAudit=true, auditWriteDenied=true, notifReadUpdate=true, notifTamperDenied=true"
+    },
+    {
+      "index": 6,
+      "group": "GROUP-A-SECURITY",
+      "id": "S10-SEC-06",
+      "description": "JWT authentication & cross-role Admin endpoint guarding: missing/malformed/forged tokens return 401 and Student/Teacher tokens on Admin template/approve/publish/unpublish endpoints return 403",
+      "passed": true,
+      "detail": "noTok=401, badTok=401, forgedTok=401, stuTpl=403, stApprove=403, utPublish=403, ctUnpublish=403"
+    },
+    {
+      "index": 7,
+      "group": "GROUP-B-DATA-INTEGRITY",
+      "id": "S10-DATA-01",
+      "description": "Component mark bounds & type validation: negative marks (-5), overflow marks (80/75), and non-AB strings (\"PASS\") are rejected by Express API (400) and Firestore Rules (permission-denied)",
+      "passed": true,
+      "detail": "negApi=400, overflowApi=400, rulesOverflowDenied=true, rulesInvalidStrDenied=true"
+    },
+    {
+      "index": 8,
+      "group": "GROUP-B-DATA-INTEGRITY",
+      "id": "S10-DATA-02",
+      "description": "Subject mapping & full/pass mark structural integrity: valid draft write succeeds while mismatched fullMarks (120 != 75+25), thPass > thFull (80 > 75), and spoofed subjectKey fail with permission-denied",
+      "passed": true,
+      "detail": "validAllowed=true, mismatchFullDenied=true, invalidPassDenied=true, spoofSubjDenied=true"
+    },
+    {
+      "index": 9,
+      "group": "GROUP-B-DATA-INTEGRITY",
+      "id": "S10-DATA-03",
+      "description": "Duplicate student UID batch is rejected with 400 Bad Request, while unique student UID batch persists cleanly (200 OK)",
+      "passed": true,
+      "detail": "dupBatchStatus=400 (Duplicate or missing student UIDs in save request payload.), uniqueBatchStatus=200"
+    },
+    {
+      "index": 10,
+      "group": "GROUP-B-DATA-INTEGRITY",
+      "id": "S10-DATA-04",
+      "description": "Mandatory correction reason (>= 5 chars) & concurrency control: review-subject REQUEST_CORRECTION rejects empty/<5 char notes (400), stale expectedVersion rejects with 409 Conflict, <5 char save-marks reason normalizes to non-empty audit reason (\"Mark entry update\"), and >=5 char reason persists verbatim (200 OK)",
+      "passed": true,
+      "detail": "emptyReviewNote=400, shortReviewNote=400, staleVersion=409, shortSaveNormalized=\"Mark entry update\", validReason=200"
+    },
+    {
+      "index": 11,
+      "group": "GROUP-B-DATA-INTEGRITY",
+      "id": "S10-DATA-05",
+      "description": "Server-authored MARK_CORRECTION audit log records authenticated actorUid/actorRole and authoritative previous database marks (68 -> 71), overriding client-forged audit fields",
+      "passed": true,
+      "detail": "found=true, actorUid=UGCWOrmdw5xfKCro0IY6IP0iYdtf, actorRole=teacher, prev=\"TH: 68, PR: 22 (Total: 90)\", new=\"TH: 71, PR: 24 (Total: 95, Grade: A+)\", reason=\"Verified Q4 re-totaling sheet for Student 1\""
+    },
+    {
+      "index": 12,
+      "group": "GROUP-B-DATA-INTEGRITY",
+      "id": "S10-DATA-06",
+      "description": "OperationId idempotency: identical replay returns safe 200 OK, mutated payload with same operationId returns 409 Conflict, and cross-actor reuse returns 403 Forbidden",
+      "passed": true,
+      "detail": "replayStatus=200 (idempotent=false), mutatedStatus=409, crossActorStatus=403"
+    },
+    {
+      "index": 13,
+      "group": "GROUP-C-PUBLICATION-HISTORICAL",
+      "id": "S10-PUB-01",
+      "description": "Concurrent multi-teacher subject saves (Mathematics & Science in parallel) complete atomically without overwriting each other in exams.subjectStatus",
+      "passed": true,
+      "detail": "mathStatus=200, sciStatus=200, subjectStatusKeys=[\"Mathematics\",\"Science\"]"
+    },
+    {
+      "index": 14,
+      "group": "GROUP-C-PUBLICATION-HISTORICAL",
+      "id": "S10-PUB-02",
+      "description": "Incomplete/unapproved publication gate: premature approve (400) and premature publish (400/409) are blocked while full submit -> approve -> publish succeeds (200)",
+      "passed": true,
+      "detail": "prematureApprove=400, prematurePublish=400, validApprove=200, validPublish=200"
+    },
+    {
+      "index": 15,
+      "group": "GROUP-C-PUBLICATION-HISTORICAL",
+      "id": "S10-PUB-03",
+      "description": "Published record immutability: editing, deleting, or duplicate-publishing a PUBLISHED exam/result is blocked across Express APIs (400/403/409) and Firestore Rules (permission-denied)",
+      "passed": true,
+      "detail": "apiEdit=400, apiDel=409, apiDupPub=409, rulesDenied=true"
+    },
+    {
+      "index": 16,
+      "group": "GROUP-C-PUBLICATION-HISTORICAL",
+      "id": "S10-PUB-04",
+      "description": "Authorized Admin unpublish rejects <10 char reason (400), unlocks exam with >=10 char audit reason (200), and completes full re-submit -> re-approve -> re-publish lifecycle (200)",
+      "passed": true,
+      "detail": "shortReason=400, validUnpub=200 (published=false), republish=200"
+    },
+    {
+      "index": 17,
+      "group": "GROUP-C-PUBLICATION-HISTORICAL",
+      "id": "S10-HIST-01",
+      "description": "Cross-Academic-Year data isolation: 2083 edits never overwrite 2082 records (2082 thMarks remains 54 while 2083 thMarks is 71), and 2083-assigned teacher is blocked from writing 2082 via API (403) and Firestore Rules",
+      "passed": true,
+      "detail": "thMarks2082=54, thMarks2083=71, crossYearApi=403, crossYearRulesDenied=true"
+    },
+    {
+      "index": 18,
+      "group": "GROUP-C-PUBLICATION-HISTORICAL",
+      "id": "S10-HIST-02",
+      "description": "Historical template snapshot & authorized rank immutability: activating a new active template updates settings/result_template while historical First Terminal templateSnapshot and rank=#1 remain unchanged",
+      "passed": true,
+      "detail": "activateStatus=200, activeMotto=\"Knowledge, Discipline & Integrity — Stage 10 Active v2\", histSnapshotSchool=\"SHIKSHANTAR ACADEMY (HISTORICAL SNAPSHOT 2082)\", histRank=1"
+    },
+    {
+      "index": 19,
+      "group": "GROUP-C-PUBLICATION-HISTORICAL",
+      "id": "S10-HIST-03",
+      "description": "Nepal CDC NG policy & non-rank invariant on new publications: PASSED student has valid GPA and no fabricated rank; student failing 1 Theory component (<35% despite 94/100 in Science) has resultStatus=NG, gpa=null, percentage=null, failedSubjects=[Mathematics], and no rank",
+      "passed": true,
+      "detail": "s1(resultStatus=PASSED, gpa=4, rank=null), s2(resultStatus=NG, gpa=null, pct=null, failed=[\"Mathematics\"], rank=null)"
+    },
+    {
+      "index": 20,
+      "group": "GROUP-D-RESPONSIVE-BUTTONS",
+      "id": "S10-RESP-01",
+      "description": "Admin Portal Desktop (1440x900) passes zero horizontal overflow and zero button clipping across all 5 Admin screens",
+      "passed": true,
+      "detail": "admin_hub:ovf=false,clip=0; admin_prep:ovf=false,clip=0; admin_manual:ovf=false,clip=0; admin_history:ovf=false,clip=0; admin_designer:ovf=false,clip=0"
+    },
+    {
+      "index": 21,
+      "group": "GROUP-D-RESPONSIVE-BUTTONS",
+      "id": "S10-RESP-02",
+      "description": "Admin Portal Tablet (768x1024) passes zero overflow/clipping across all 5 Admin screens and open Calculator panel does not overlap Chat with Us",
+      "passed": true,
+      "detail": "admin_hub:ovf=false,clip=0; admin_prep:ovf=false,clip=0; admin_manual:ovf=false,clip=0; admin_history:ovf=false,clip=0; admin_designer:ovf=false,clip=0 | calc=panel=[16,410,336,954] chat=[0,0,0,0] fitsVw=true"
+    },
+    {
+      "index": 22,
+      "group": "GROUP-D-RESPONSIVE-BUTTONS",
+      "id": "S10-RESP-03",
+      "description": "Admin Portal Mobile (390x844) passes zero overflow/clipping across all 5 Admin screens and open Calculator fits within 390px viewport without overlapping Chat with Us",
+      "passed": true,
+      "detail": "admin_hub:ovf=false,clip=0; admin_prep:ovf=false,clip=0; admin_manual:ovf=false,clip=0; admin_history:ovf=false,clip=0; admin_designer:ovf=false,clip=0 | calc=panel=[16,230,336,774] chat=[0,0,0,0] fitsVw=true"
+    },
+    {
+      "index": 23,
+      "group": "GROUP-D-RESPONSIVE-BUTTONS",
+      "id": "S10-RESP-04",
+      "description": "Teacher Dashboard passes Tablet (768x1024) & Mobile (390x844) zero overflow/clipping and exposes zero Admin-only controls",
+      "passed": true,
+      "detail": "tablet(noOvf=true,clip=0), mobile(noOvf=true,clip=0), adminControlsExposed=false"
+    },
+    {
+      "index": 24,
+      "group": "GROUP-D-RESPONSIVE-BUTTONS",
+      "id": "S10-RESP-05",
+      "description": "Student Result Portal (/result) passes Tablet (768x1024) & Mobile (390x844) zero overflow/clipping with Download Report Card button accessible",
+      "passed": true,
+      "detail": "tablet(noOvf=true,clip=0,dl=true), mobile(noOvf=true,clip=0,dl=true)"
+    },
+    {
+      "index": 25,
+      "group": "GROUP-D-RESPONSIVE-BUTTONS",
+      "id": "S10-BTN-01",
+      "description": "Workstream B global button system verified across all 7 primary screens (Admin Hub, Result Prep, Manual Entry, Excel Upload, View/Manage, Fee Management, Student Result) and Notification Bell",
+      "passed": true,
+      "detail": "admin_hub:erpBtns=11,dur=0.17s; result_prep:erpBtns=19,dur=0.17s; manual_entry:erpBtns=11,dur=0.17s; excel_upload:erpBtns=11,dur=0.17s; view_manage:erpBtns=16,dur=0.17s; fee_management:erpBtns=10,dur=0.17s; student_result:erpBtns=1 | bellCursor=pointer"
+    },
+    {
+      "index": 26,
+      "group": "GROUP-D-RESPONSIVE-BUTTONS",
+      "id": "S10-BTN-02",
+      "description": "Workstream B Primary & Secondary hover contract: Primary transitions Navy (#0F2744) -> Warm Gold (#EAB308 + dark ink #0F172A) and Secondary border transitions to Warm Gold (#EAB308)",
+      "passed": true,
+      "detail": "adminPrimary=rgb(15, 39, 68)->rgb(234, 179, 8)/rgb(15, 23, 42), adminSecondaryBorder=rgb(234, 179, 8), studentPrimary=rgb(15, 39, 68)->rgb(234, 179, 8)/rgb(15, 23, 42)"
+    },
+    {
+      "index": 27,
+      "group": "GROUP-D-RESPONSIVE-BUTTONS",
+      "id": "S10-BTN-03",
+      "description": "Workstream B semantic invariants: Danger retains red on default & hover (rgb(220, 38, 38) -> rgb(185, 28, 28), never gold), Success retains green (rgb(21, 128, 61)), and Disabled enforces cursor:not-allowed with opacity <= 0.6",
+      "passed": true,
+      "detail": "danger=rgb(220, 38, 38)->rgb(185, 28, 28), success=rgb(21, 128, 61), disabledCursor=not-allowed, disabledOpacity=0.55"
+    },
+    {
+      "index": 28,
+      "group": "GROUP-D-RESPONSIVE-BUTTONS",
+      "id": "S10-BTN-04",
+      "description": "Workstream B keyboard :focus-visible renders warm gold outline (2px solid #D97706) and active press applies Darker Gold (#CA8A04) with scale(0.98)",
+      "passed": true,
+      "detail": "focused=true, outline=2px solid rgb(217, 119, 6), activeBg=rgb(202, 138, 4), activeTransform=matrix(0.98, 0, 0, 0.98, 0, 0)"
+    },
+    {
+      "index": 29,
+      "group": "GROUP-E-PERF-REGRESSION",
+      "id": "S10-PERF-01",
+      "description": "All 4 critical API endpoints satisfy the Project Acceptance Latency Threshold (p95 < 1500ms on local emulator environment) with 200 OK responses",
+      "passed": true,
+      "detail": "progress-monitoring:avg=41ms,p95=47ms; teacher-dashboard:avg=19ms,p95=35ms; student-published:avg=24ms,p95=45ms; save-marks:avg=38ms,p95=43ms"
+    },
+    {
+      "index": 30,
+      "group": "GROUP-E-PERF-REGRESSION",
+      "id": "S10-REG-01",
+      "description": "Static bundle asset & Service Worker MIME integrity: /logo.png serves image/png, /sw.js serves application/javascript, and zero unsupported MIME type console errors occur",
+      "passed": true,
+      "detail": "logo=200(image/png), sw=200(application/javascript; charset=utf-8), mimeConsoleErrors=0"
+    },
+    {
+      "index": 31,
+      "group": "GROUP-E-PERF-REGRESSION",
+      "id": "S10-REG-02",
+      "description": "Zero fatal runtime/Firestore assertion errors, zero outbound production Firebase/email requests, and zero external emails dispatched",
+      "passed": true,
+      "detail": "fatalUiErrors=0, forbiddenNetworkHits=0, sentExternalEmails=0"
+    },
+    {
+      "index": 32,
+      "group": "GROUP-E-PERF-REGRESSION",
+      "id": "S10-REG-03",
+      "description": "Source tree SHA-256, /tmp/dist_e2e bundle SHA-256, and all Stages 1–9 historical evidence reports (29 + 78 = 107 prior checks) remain 100% intact and unmodified",
+      "passed": true,
+      "detail": "sourceShaMatch=true, distShaMatch=true, priorReports=[Stages 1-6 Baseline (29 reqs / 42 checks):42/42(fail=0), Stage 7A Admin UI:10/10(fail=0), Stage 7B Teacher UI:14/14(fail=0), Stage 7C Student UI:14/14(fail=0), Stage 8 Multi-Teacher Notifications:26/26(fail=0), Stage 9 Four-Exam PDF Inspection:14/14(fail=0)]"
+    }
+  ]
+}

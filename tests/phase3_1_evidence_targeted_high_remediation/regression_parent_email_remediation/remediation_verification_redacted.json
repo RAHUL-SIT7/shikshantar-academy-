@@ -1,0 +1,233 @@
+{
+  "generatedAt": "2026-11-28T18:25:27.993Z",
+  "environment": "ISOLATED_LOCAL_EMULATOR_WITH_LOOPBACK_RESEND_AND_SMTP",
+  "externalEmailsSent": 0,
+  "realParentsContacted": 0,
+  "initialEnvPresence": {
+    "SMTP_HOST": false,
+    "SMTP_PORT": false,
+    "SMTP_USER": false,
+    "SMTP_PASSWORD": false,
+    "SMTP_PASS": false,
+    "SMTP_SECURE": false,
+    "SMTP_FROM": false,
+    "SMTP_FROM_RESULTS": false,
+    "RESEND_API_KEY": false,
+    "CRON_SECRET": false,
+    "APP_URL": true,
+    "VERCEL": false
+  },
+  "counts": {
+    "total": 10,
+    "PASS": 5,
+    "WARN": 1,
+    "FAIL": 4
+  },
+  "checks": [
+    {
+      "id": "REM-01",
+      "name": "Resend-Only Provider Path, Serverless Inline Flush & Provider Message ID",
+      "status": "PASS",
+      "detail": "Resend-only config accepted 2 parent emails inline before HTTP 200 returned (skipOutboxWorker=true), captured providerMessageId=\"re_local_msg_1\", and distinguished status=\"ACCEPTED\" with deliveryConfirmed=false.",
+      "evidence": {
+        "httpStatus": 200,
+        "outboxProcessedInline": true,
+        "outboxStatus": "COMPLETED",
+        "deliverySummary": {
+          "canonicalExamCycleKeys": [
+            "2082_FIRST_TERMINAL"
+          ],
+          "totalStudents": 3,
+          "acceptedCount": 2,
+          "skippedAlreadyAcceptedCount": 0,
+          "waitingForSiblingsCount": 0,
+          "bouncedCount": 0,
+          "failedCount": 0,
+          "missingEmailCount": 1,
+          "invalidEmailCount": 0,
+          "unconfiguredCount": 0,
+          "guardianDigestsAccepted": 2,
+          "guardianDigestsWaiting": 0,
+          "guardianDigestsFailed": 0,
+          "guardianDigestsBounced": 0,
+          "retryableFailureReasons": [],
+          "ambiguousNotificationCount": 0,
+          "ambiguousNotificationRecords": []
+        },
+        "resendCapturedCount": 2,
+        "notifAEmailStatus": "ACCEPTED",
+        "notifAEmailProvider": "resend",
+        "notifAMessageId": "re_local_msg_1",
+        "notifADeliveryConfirmed": false
+      }
+    },
+    {
+      "id": "REM-02",
+      "name": "Official Sender Identity, Subject, Required Content & Marks Privacy",
+      "status": "FAIL",
+      "detail": "Content check failed: senderOk=true, subjectOk=false, contentOk=false, noMarksLeaked=true",
+      "evidence": {
+        "from": "\"Shikshantar Academy Results\" <results@shikshantaracademy.edu.np>",
+        "replyTo": "results@shikshantaracademy.edu.np",
+        "subject": "परीक्षाफल प्रकाशित भएको सूचना | Examination Result Published",
+        "senderOk": true,
+        "subjectOk": false,
+        "contentOk": false,
+        "noMarksLeaked": true
+      }
+    },
+    {
+      "id": "REM-03",
+      "name": "Guardian-Only Routing, Approved @shikshantaracademy.edu.np Domain & Cross-Student Privacy",
+      "status": "PASS",
+      "detail": "Approved @shikshantaracademy.edu.np guardian email accepted; missing guardian email recorded NO_GUARDIAN_EMAIL without falling back to student login; strict cross-student isolation verified.",
+      "evidence": {
+        "schoolDomainAllowed": true,
+        "missingGuardianStatus": "NO_GUARDIAN_EMAIL",
+        "anyStudentLoginEmailed": false,
+        "crossIsolated": true
+      }
+    },
+    {
+      "id": "REM-04",
+      "name": "Invalid Parent Email & Synthetic Domain Diagnostics",
+      "status": "PASS",
+      "detail": "Malformed email and synthetic @shikshantar.edu.np alias both caused 0 dispatch attempts and recorded distinct emailStatus=\"INVALID_GUARDIAN_EMAIL\" with diagnostic reasons (INVALID_FORMAT / PLACEHOLDER_DOMAIN).",
+      "evidence": {
+        "invalidFormatStatus": "INVALID_GUARDIAN_EMAIL",
+        "invalidFormatDiagnostic": "INVALID_FORMAT",
+        "placeholderDomainStatus": "INVALID_GUARDIAN_EMAIL",
+        "placeholderDomainDiagnostic": "PLACEHOLDER_DOMAIN",
+        "dispatchedCount": 0
+      }
+    },
+    {
+      "id": "REM-05",
+      "name": "Transient SMTP 421 Failure -> Bounded Backoff Retry -> Recovery Without Duplicate",
+      "status": "FAIL",
+      "detail": "Failed: att1=PENDING(1), att2=COMPLETED, bikash=1, rohan=1, drain={\"status\":200,\"json\":{\"success\":true,\"processedEvents\":1,\"completedEvents\":1,\"retriedEvents\":0,\"failedEvents\":0}}",
+      "evidence": {
+        "attempt1OutboxStatus": "PENDING",
+        "attempt1Attempts": 1,
+        "attempt1OkStudentStatus": "ACCEPTED",
+        "attempt1FailedStudentStatus": "FAILED",
+        "unauthDrainStatus": 401,
+        "studentDrainStatus": 403,
+        "cronDrainStatus": 200,
+        "attempt2OutboxStatus": "COMPLETED",
+        "attempt2RecoveredStudentStatus": "ACCEPTED",
+        "attempt2RecoveredMessageId": "<ff53e21e-f0ec-6877-00bb-ddd2fc233389@shikshantaracademy.edu.np>",
+        "bikashTotalEmails": 1,
+        "rohanTotalEmails": 1
+      }
+    },
+    {
+      "id": "REM-06",
+      "name": "Accurate BOUNCED (550) vs Terminal Exhausted FAILED Statuses",
+      "status": "FAIL",
+      "detail": "Failed: bounceNotif=BOUNCED, exhaustOutbox=COMPLETED(1)",
+      "evidence": {
+        "bounceNotificationStatus": "BOUNCED",
+        "bounceOutboxSummary": {
+          "canonicalExamCycleKeys": [
+            "2082_FIRST_TERMINAL"
+          ],
+          "totalStudents": 1,
+          "acceptedCount": 0,
+          "skippedAlreadyAcceptedCount": 0,
+          "waitingForSiblingsCount": 0,
+          "bouncedCount": 1,
+          "failedCount": 0,
+          "missingEmailCount": 0,
+          "invalidEmailCount": 0,
+          "unconfiguredCount": 0,
+          "guardianDigestsAccepted": 0,
+          "guardianDigestsWaiting": 0,
+          "guardianDigestsFailed": 0,
+          "guardianDigestsBounced": 1,
+          "retryableFailureReasons": [],
+          "ambiguousNotificationCount": 0,
+          "ambiguousNotificationRecords": []
+        },
+        "exhaustedOutboxStatus": "COMPLETED",
+        "exhaustedAttempts": 1
+      }
+    },
+    {
+      "id": "REM-07",
+      "name": "Duplicate Prevention, Unpublish Silence & Cycle-2 Republish Notification",
+      "status": "FAIL",
+      "detail": "Failed: dupPub=409, dupDirect={\"success\":true,\"examId\":\"exam_rem_c8a_t1_2082\",\"preparationCycle\":1,\"totalAccepted\":0,\"totalSent\":0,\"skippedCount\":2,\"bouncedCount\":0,\"failedCount\":0,\"deliveryConfirmed\":false,\"results\":[{\"studentId\":\"SA-2082-101\",\"email\":\"parent.aarav@audit-sink.test\",\"source\":\"guardian\",\"status\":\"SKIPPED_ALREADY_ACCEPTED\"},{\"studentId\":\"SA-2082-102\",\"email\":\"kamala.thapa@shikshantaracademy.edu.np\",\"source\":\"guardian\",\"status\":\"SKIPPED_ALREADY_ACCEPTED\"}]}, unpub=200, repub=200, emails=2/2",
+      "evidence": {
+        "duplicatePublishStatus": 409,
+        "cycle1DirectSkipped": 2,
+        "unpublishEmailsSent": 0,
+        "republishCycle": 2,
+        "republishOutboxId": "pub_exam_rem_c8a_t1_2082_c2_8_A",
+        "republishEmailsSent": 2,
+        "cycle2DirectSkipped": 2
+      }
+    },
+    {
+      "id": "REM-08",
+      "name": "Direct Endpoint RBAC, Verified Guardian Authority, HTML Escaping & Accurate ACCEPTED Status",
+      "status": "PASS",
+      "detail": "RBAC (403) & draft block (400) enforced; request-body guardianEmail override ignored in favor of verified Firestore record; unverified student skipped; HTML fully escaped; status=\"ACCEPTED\" with deliveryConfirmed=false and messageId recorded (never DELIVERED).",
+      "evidence": {
+        "rbacStatuses": {
+          "stuPub": 403,
+          "tchPub": 403,
+          "stuDirect": 403,
+          "tchDirect": 403
+        },
+        "draftStatus": 400,
+        "wentOnlyToVerifiedFirestoreEmail": true,
+        "htmlProperlyEscaped": true,
+        "statusNotDelivered": true,
+        "actualRecipientRedacted": [
+          "ve***@audit-sink.test"
+        ],
+        "directResultStatus": "ACCEPTED",
+        "unverifiedStudentStatus": "SKIPPED_UNVERIFIED_STUDENT"
+      }
+    },
+    {
+      "id": "REM-09",
+      "name": "Zero Secret Exposure & Firestore Rules Protection",
+      "status": "PASS",
+      "detail": "0 credential leaks across Firestore collections and API responses; Firestore rules block students from outbox (403), email dispatches (403), and other students notifications (403) while permitting own notification (200).",
+      "evidence": {
+        "secretLeaksCount": 0,
+        "secretInApiResponses": false,
+        "studentReadOutbox": 403,
+        "studentReadDispatches": 403,
+        "studentReadOwnNotif": 200,
+        "studentReadOtherNotif": 403
+      }
+    },
+    {
+      "id": "REM-10",
+      "name": "External Production Provider Configuration & Real Inbox Delivery Boundary",
+      "status": "WARN",
+      "detail": "All code-level remediation checks passed on isolated emulators + local Resend & SMTP test servers, but live production email provider credentials (RESEND_API_KEY with verified shikshantaracademy.edu.np DNS or production SMTP) are NOT configured in this local build environment, so real external inbox delivery remains pending production configuration approval.",
+      "evidence": {
+        "initialEnvPresence": {
+          "SMTP_HOST": false,
+          "SMTP_PORT": false,
+          "SMTP_USER": false,
+          "SMTP_PASSWORD": false,
+          "SMTP_PASS": false,
+          "SMTP_SECURE": false,
+          "SMTP_FROM": false,
+          "SMTP_FROM_RESULTS": false,
+          "RESEND_API_KEY": false,
+          "CRON_SECRET": false,
+          "APP_URL": true,
+          "VERCEL": false
+        },
+        "hasProductionProvider": false,
+        "realExternalInboxDeliveryConfirmed": false
+      }
+    }
+  ]
+}

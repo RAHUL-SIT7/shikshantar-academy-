@@ -213,16 +213,19 @@ export default function CalculatorWidget() {
       dragControls={dragControls}
       dragListener={false}
       dragMomentum={false}
-      className="fixed bottom-6 left-6 md:left-[244px] z-50 font-sans print:hidden touch-none"
+      className={`fixed bottom-4 left-4 lg:left-[262px] font-sans print:hidden touch-none ${isOpen ? 'z-40' : 'z-30'}`}
     >
       <AnimatePresence>
         {isOpen && (
           <motion.div
-            initial={{ opacity: 0, y: 20, scale: 0.9, filter: 'blur(4px)' }}
-            animate={{ opacity: 1, y: 0, scale: 1, filter: 'blur(0px)' }}
-            exit={{ opacity: 0, y: 20, scale: 0.9, filter: 'blur(4px)' }}
-            transition={{ type: 'spring', damping: 20, stiffness: 250 }}
-            className="mb-4 w-80 bg-slate-900 border border-slate-800 rounded-2xl shadow-2xl overflow-hidden text-white flex flex-col"
+            id="calculator_expanded_panel"
+            role="dialog"
+            aria-label="School Admin Calculator"
+            initial={{ opacity: 0, y: 12, scale: 0.96 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 12, scale: 0.96 }}
+            transition={{ duration: 0.18, ease: 'easeOut' }}
+            className="mb-3 w-[min(20rem,calc(100vw-2rem))] max-h-[calc(100vh-7.5rem)] bg-slate-900 border border-slate-800 rounded-2xl shadow-2xl overflow-y-auto text-white flex flex-col"
           >
             {/* Title Bar */}
             <div
@@ -230,13 +233,15 @@ export default function CalculatorWidget() {
               className="bg-slate-800 px-4 py-3 flex justify-between items-center border-b border-slate-700 shrink-0 cursor-grab active:cursor-grabbing select-none"
             >
               <div className="flex items-center gap-2 pointer-events-none">
-                <Calculator className="w-4 h-4 text-emerald-400" />
-                <span className="text-[10px] font-black uppercase tracking-widest text-slate-300">School Admin Calculator</span>
+                <Calculator className="w-4 h-4 text-amber-400" />
+                <span className="text-[10px] font-black uppercase tracking-widest text-slate-200">School Admin Calculator</span>
               </div>
               <button
+                type="button"
+                aria-label="Close calculator"
                 onPointerDown={(e) => e.stopPropagation()}
                 onClick={() => setIsOpen(false)}
-                className="text-slate-400 hover:text-white p-1 rounded-lg transition-colors cursor-pointer"
+                className="text-slate-300 hover:text-slate-950 hover:bg-amber-400 p-1 rounded-lg transition-colors cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -643,13 +648,17 @@ export default function CalculatorWidget() {
       {/* Floating Trigger Button */}
       <motion.button
         id="calculator_floating_widget"
+        type="button"
+        aria-expanded={isOpen}
+        aria-controls="calculator_expanded_panel"
         onPointerDown={(e) => dragControls.start(e)}
         onClick={() => setIsOpen(!isOpen)}
-        whileHover={{ scale: 1.05 }}
-        whileTap={{ scale: 0.95 }}
-        className="flex items-center gap-2 px-5 py-3 rounded-full bg-slate-800 hover:bg-slate-700 text-white font-bold text-sm shadow-xl hover:shadow-2xl transition-all border border-slate-700/50 active:scale-95 group cursor-grab active:cursor-grabbing select-none"
+        whileHover={{ scale: 1.02 }}
+        whileTap={{ scale: 0.98 }}
+        transition={{ duration: 0.16, ease: 'easeOut' }}
+        className="erp-btn-primary flex items-center gap-2 px-4 py-2.5 rounded-full bg-[#13294B] hover:bg-[#EAB308] active:bg-[#CA8A04] text-white hover:text-slate-950 font-bold text-sm shadow-xl hover:shadow-2xl transition-all duration-150 border border-white/15 hover:border-amber-300 group cursor-grab active:cursor-grabbing select-none"
       >
-        <Calculator className="w-5 h-5 text-emerald-400 shrink-0 group-hover:rotate-6 transition-transform pointer-events-none" />
+        <Calculator className="w-4.5 h-4.5 text-amber-300 group-hover:text-slate-950 shrink-0 transition-colors pointer-events-none" />
         <span className="pointer-events-none">Calculator</span>
       </motion.button>
     </motion.div>

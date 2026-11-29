@@ -1,0 +1,90 @@
+bun audit v1.4.4 (38afee6c8)
+
+@grpc/grpc-js@1.9.16, 1.14.7
+  firebase > @firebase/firestore-compat > @firebase/firestore > @grpc/grpc-js
+  firebase-admin > @google-cloud/firestore > google-gax > @grpc/grpc-js
+  high: @grpc/grpc-js: In certain configurations, getAuthContext can return unauthorized certificates as though they were authorized (<1.13.6) - https://github.com/advisories/GHSA-m9gg-hp2v-232j
+  low: @grpc/grpc-js: The server transmits some error messages thrown by method handlers to the client in status messages (<1.13.6) - https://github.com/advisories/GHSA-f596-whhp-79r4
+
+dompurify@3.5.0, 2.5.9
+  isomorphic-dompurify > dompurify
+  jspdf > dompurify
+  moderate: DOMPurify allows Cross-site Scripting (XSS) (<3.2.4) - https://github.com/advisories/GHSA-vhxf-7vqr-mrjg
+  moderate: DOMPurify: Cross-realm IN_PLACE sanitization leaves executable markup intact via realm-bound `instanceof` checks (<=3.4.5) - https://github.com/advisories/GHSA-hpcv-96wg-7vj8
+  moderate: DOMPurify: IN_PLACE mode preserves attributes of a clobbered root element, allowing XSS via attacker-controlled root DOM (<=3.4.5) - https://github.com/advisories/GHSA-r47g-fvhr-h676
+  moderate: DOMPurify IN_PLACE Sanitization Bypass via Attached Shadow Root Inside <template>.content (<=3.4.6) - https://github.com/advisories/GHSA-rp9w-3fw7-7cwq
+  moderate: DOMPurify: FORBID_TAGS bypassed by function-based ADD_TAGS predicate (asymmetry with FORBID_ATTR fix) (<3.4.0) - https://github.com/advisories/GHSA-h7mw-gpvr-xq4m
+  moderate: DOMPurify has a SAFE_FOR_TEMPLATES bypass in RETURN_DOM mode (>=1.0.10 <3.4.0) - https://github.com/advisories/GHSA-crv5-9vww-q3g8
+  moderate: DOMPurify: Permanent `ALLOWED_ATTR` pollution via `setConfig()` bypassing the hook clone-guard (incomplete fix of the 3.4.7 hook-pollution patch) (<=3.4.10) - https://github.com/advisories/GHSA-cmwh-pvxp-8882
+  low: DOMPurify: Trusted Types policy survives `clearConfig()` and can poison later `RETURN_TRUSTED_TYPE` output (<3.4.9) - https://github.com/advisories/GHSA-vxr8-fq34-vvx9
+  low: DOMPurify: `IN_PLACE` mode trusts attacker-controlled `nodeName` on live non-form nodes, allowing script retention and XSS via attacker-supplied DOM objects (<=3.4.6) - https://github.com/advisories/GHSA-x4vx-rjvf-j5p4
+  moderate: DOMPurify: Hook mutation of `data.allowedTags` / `data.allowedAttributes` permanently pollutes `DEFAULT_ALLOWED_TAGS` / `DEFAULT_ALLOWED_ATTR` (<3.4.7) - https://github.com/advisories/GHSA-76mc-f452-cxcm
+  moderate: DOMPurify's ADD_TAGS function form bypasses FORBID_TAGS due to short-circuit evaluation (<=3.3.3) - https://github.com/advisories/GHSA-39q2-94rc-95cp
+  moderate: DOMPurify ADD_ATTR predicate skips URI validation (<=3.3.1) - https://github.com/advisories/GHSA-cjmm-f4jc-qw8r
+  moderate: DOMPurify USE_PROFILES prototype pollution allows event handlers (<=3.3.1) - https://github.com/advisories/GHSA-cj63-jhhr-wcxv
+  moderate: DOMPurify is vulnerable to mutation-XSS via Re-Contextualization  (<3.3.2) - https://github.com/advisories/GHSA-h8r8-wccr-v5f2
+  low: DOMPurify: `CUSTOM_ELEMENT_HANDLING` bypasses `afterSanitizeElements` for allowed custom elements. (<=3.4.11) - https://github.com/advisories/GHSA-c2j3-45gr-mqc4
+  moderate: DOMPurify: IN_PLACE hook removal leaves a detached subtree executable, causing XSS (<=3.4.12) - https://github.com/advisories/GHSA-55q2-fjhq-7xh7
+  low: DOMPurify: IN_PLACE returns a force-removed rawtext root whose text carries attacker markup — pure HTML reparse executes (<=3.4.15) - https://github.com/advisories/GHSA-6688-9rhm-gjv2
+  low: DOMPurify: SMIL attributeName=href guard is skipped when PARSER_MEDIA_TYPE is application/xhtml+xml (<=3.4.16) - https://github.com/advisories/GHSA-c6gr-qvv4-5v3f
+  low: DOMPurify IN_PLACE: hook that removes a parent or sibling leaves the detached subtree's event handlers armed (incomplete fix for GHSA-p98j-92pf-mc4p) (<=3.4.16) - https://github.com/advisories/GHSA-mrv2-3pqr-j5jr
+
+jspdf@2.5.2
+  (direct dependency)
+  jspdf-autotable > jspdf
+  high: jsPDF Bypass Regular Expression Denial of Service (ReDoS) (<3.0.1) - https://github.com/advisories/GHSA-w532-jxjh-hjhj
+  high: jsPDF Denial of Service (DoS) (<=3.0.1) - https://github.com/advisories/GHSA-8mvj-3j78-4qmw
+  critical: jsPDF has Local File Inclusion/Path Traversal vulnerability (<=3.0.4) - https://github.com/advisories/GHSA-f8cm-6447-x5h2
+  high: jsPDF has PDF Injection in AcroFormChoiceField that allows Arbitrary JavaScript Execution (<=4.0.0) - https://github.com/advisories/GHSA-pqxr-3g65-p328
+  high: jsPDF Vulnerable to Denial of Service (DoS) via Unvalidated BMP Dimensions in BMPDecoder (<=4.0.0) - https://github.com/advisories/GHSA-95fx-jjr5-f39c
+  moderate: jsPDF Vulnerable to Stored XMP Metadata Injection (Spoofing & Integrity Violation) (<=4.0.0) - https://github.com/advisories/GHSA-vm32-vv63-w422
+  moderate: jsPDF has Shared State Race Condition in addJS Plugin (<=4.0.0) - https://github.com/advisories/GHSA-cjw8-79x6-5cj4
+  high: jsPDF has a PDF Object Injection via Unsanitized Input in addJS Method (<4.2.0) - https://github.com/advisories/GHSA-9vjf-qc39-jprp
+  high: jsPDF Affected by Client-Side/Server-Side Denial of Service via Malicious GIF Dimensions (<4.2.0) - https://github.com/advisories/GHSA-67pg-wm7f-q7fj
+  high: jsPDF has a PDF Injection in AcroForm module allows Arbitrary JavaScript Execution (RadioButton.createOption and "AS" property) (<4.2.0) - https://github.com/advisories/GHSA-p5xg-68wr-hm3m
+  high: jsPDF has a PDF Object Injection via FreeText color (<=4.2.0) - https://github.com/advisories/GHSA-7x6v-j9x4-qf24
+  critical: jsPDF has HTML Injection in New Window paths (<=4.2.0) - https://github.com/advisories/GHSA-wfv2-pwc8-crg5
+
+nodemailer@6.10.1
+  (direct dependency)
+  high: Nodemailer: Message-level raw option bypasses disableFileAccess/disableUrlAccess, enabling arbitrary file read and full-response SSRF in the delivered message (<=9.0.0) - https://github.com/advisories/GHSA-p6gq-j5cr-w38f
+  moderate: Nodemailer: Email to an unintended domain can occur due to Interpretation Conflict (<7.0.7) - https://github.com/advisories/GHSA-mm7p-fcc7-pg87
+  moderate: Nodemailer: CRLF injection in Nodemailer List-* header comments allows arbitrary message header injection (<=8.0.8) - https://github.com/advisories/GHSA-268h-hp4c-crq3
+  moderate: Nodemailer jsonTransport bypasses disableFileAccess and disableUrlAccess during message normalization (<=8.0.8) - https://github.com/advisories/GHSA-wqvq-jvpq-h66f
+  low: Nodemailer has SMTP command injection due to unsanitized `envelope.size` parameter (<8.0.4) - https://github.com/advisories/GHSA-c7w3-x93f-qmm8
+  moderate: Nodemailer Vulnerable to SMTP Command Injection via CRLF in Transport name Option (EHLO/HELO)  (<=8.0.4) - https://github.com/advisories/GHSA-vvjj-xcjg-gr5g
+  high: Nodemailer’s addressparser is vulnerable to DoS caused by recursive calls (>=3.0.0 <=7.0.10) - https://github.com/advisories/GHSA-rcmh-qjqh-p98v
+  moderate: Nodemailer: resolveContent() on a MailMessage bypasses disableFileAccess/disableUrlAccess when called with the legacy signature (<=9.1.0) - https://github.com/advisories/GHSA-8m3c-c648-2xjj
+  moderate: Nodemailer: IDN/Punycode domain allow-list bypass leads to email delivery to an attacker-controlled domain (<9.1.0) - https://github.com/advisories/GHSA-wmmp-3585-3rmp
+  high: Nodemailer: Quadratic (O(n²)) time complexity in addressparser allows remote denial of service via a crafted address list (<9.1.0) - https://github.com/advisories/GHSA-2x7j-588g-ccc2
+  moderate: Nodemailer: Recipient-domain validation bypass via RFC 5322 comment mis-parsing leads to email delivery to an attacker-controlled domain (>=6.9.16 <9.1.0) - https://github.com/advisories/GHSA-cc9r-2j5m-2m83
+  moderate: Nodemailer: Quadratic backtracking in SMTP AUTH mechanism detection regexes allows pre-auth remote denial of service (>=3.0.0 <=10.0.12) - https://github.com/advisories/GHSA-4ffr-jq9g-5ffx
+  moderate: Nodemailer: RFC 5322 comment inside an angle-bracket address is never stripped (>=3.0.0 <=10.0.12) - https://github.com/advisories/GHSA-g73g-hqqh-jr95
+  moderate: Nodemailer: Quadratic (O(n^2)) SMTP client reply parsing lets a malicious server or MITM cause a pre-auth remote denial of service (>=3.0.0 <=10.0.9) - https://github.com/advisories/GHSA-4g23-2xm8-66gc
+  moderate: Nodemailer: A ";" inside a quoted string or comment ends an address group early in addressparser, turning display text into a recipient (>=3.0.0 <10.1.4) - https://github.com/advisories/GHSA-m943-m63m-w62w
+  moderate: Nodemailer: A ">" inside a quoted local part ends an angle-addr early in addressparser, delivering to a domain the header does not name (>=3.0.0 <10.1.4) - https://github.com/advisories/GHSA-85x2-q946-cp5h
+  high: Nodemailer: Improper TLS Certificate Validation in OAuth2 Token Fetch Enables Credential Interception (<=8.0.7) - https://github.com/advisories/GHSA-r7g4-qg5f-qqm2
+  high: Nodemailer: Quadratic backtracking in the addressparser free-text fallback allows remote denial of service (<=10.0.5) - https://github.com/advisories/GHSA-v53p-9fqp-m79j
+  moderate: Nodemailer: Process-global DNS cache reuses TLS `servername` across transports, enabling cross-tenant SMTP credential disclosure (>=5.0.0 <10.0.2) - https://github.com/advisories/GHSA-6vj9-mwq6-2f5v
+  moderate: Nodemailer: Nested structured recipient arrays bypass the parser depth limit and cause stack exhaustion DoS (<10.0.2) - https://github.com/advisories/GHSA-8vvx-rff5-p5rq
+  moderate: Nodemailer: Quadratic (O(n^2)) DKIM header unfolding lets a large folded header cause remote denial of service during signing (>=3.0.0 <=10.0.9) - https://github.com/advisories/GHSA-39m8-27wv-hr27
+  moderate: Nodemailer: A nested comment ends early in addressparser, releasing the rest of the comment as a recipient (>=3.0.0 <10.1.4) - https://github.com/advisories/GHSA-8c8m-p3m8-cjg8
+
+postcss-selector-parser@6.0.10
+  @tailwindcss/typography > postcss-selector-parser
+  moderate: PostCSS: Quadratic complexity in flat selector parsing allows CPU exhaustion (<6.1.5) - https://github.com/advisories/GHSA-rj75-hqrm-r3gf
+
+quill@2.0.3
+  react-quill-new > quill
+  low: Quill is vulnerable to XSS via HTML export feature (=2.0.3) - https://github.com/advisories/GHSA-v3m3-f69x-jf25
+
+uuid@8.3.2, 9.0.1
+  exceljs > uuid
+  firebase-admin > google-auth-library > gcp-metadata > gaxios > uuid
+  @google/genai > google-auth-library > gcp-metadata > gaxios > uuid
+  moderate: uuid: Missing buffer bounds check in v3/v5/v6 when buf is provided (<11.1.1) - https://github.com/advisories/GHSA-w5hq-g745-h8pq
+
+58 vulnerabilities (2 critical, 14 high, 33 moderate, 9 low)
+
+  bun audit fix           upgrade the vulnerable packages within their ranges
+  bun audit fix --latest  also cross major versions

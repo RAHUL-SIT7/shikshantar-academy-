@@ -6,6 +6,7 @@ import { exportToExcel } from '../../lib/excelExport';
 import { exportToPDF } from '../../lib/pdfExport';
 import { isBillActive, isTransactionActive, normalizeBSMonth, extractBSMonthName, extractBSYear } from '../../lib/reportingAnalyticsEngine';
 import { parseIntegerAmount } from '../../lib/cashPaymentEngine';
+import { auth } from '../../firebase';
 
 export interface ReportsAnalyticsProps {
   students: any[];
@@ -21,6 +22,7 @@ export default function ReportsAnalyticsTab({
   academicYear: initialAcademicYear = '2083'
 }: ReportsAnalyticsProps) {
   const [alertNotice, setAlertNotice] = useState<string | null>(null);
+  const [sendingBulkReminders, setSendingBulkReminders] = useState(false);
   const [selectedAcademicYear, setSelectedAcademicYear] = useState<string>(initialAcademicYear);
   const [selectedMonth, setSelectedMonth] = useState<string>('All');
   const [selectedClass, setSelectedClass] = useState<string>('All');
@@ -384,8 +386,62 @@ export default function ReportsAnalyticsTab({
             <p className="text-xs font-bold text-gray-500 uppercase tracking-widest">Students with outstanding dues in selected filter</p>
           </div>
           {defaulters.length > 0 && (
-            <button onClick={() => setAlertNotice('Bulk reminders have been queued for all defaulters.')} className="bg-blue-600 text-white px-4 py-2 rounded-xl text-xs font-black uppercase tracking-widest hover:bg-blue-700">
-              Send Bulk Reminders
+            <button
+              type="button"
+              disabled={sendingBulkReminders}
+              onClick={async () => {
+                setSendingBulkReminders(true);
+                setAlertNotice(null);
+                try {
+                  const idToken = await auth.currentUser?.getIdToken();
+                  const items = defaulters.map((s) => ({
+                    studentUid: s.id,
+                    studentId: String(s.permanentStudentId || s.studentId || s.id || '')
+                      .toUpperCase()
+                      .replace(/[^A-Z0-9]/g, ''),
+                    studentName: s.name,
+                    className: s.class,
+                    rollNumber: s.rollNumber || '',
+                    guardianName: s.guardianName || 'आदरणीय अभिभावकज्यू',
+                    guardianEmail: s.guardianEmail || s.parentEmail || s.email || '',
+                    guardianPhone: s.guardianPhone || s.parentPhone || '',
+                    billingPeriod:
+                      selectedMonth !== 'All' ? `${selectedMonth} (${selectedAcademicYear} BS)` : `${selectedAcademicYear} BS Pending Dues`,
+                    totalAmount: Number(s.due || 0),
+                    dueAmount: Number(s.due || 0),
+                  }));
+                  const res = await fetch('/api/fees/send-bill-reminders', {
+                    method: 'POST',
+                    headers: {
+                      'Content-Type': 'application/json',
+                      ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+                    },
+                    body: JSON.stringify({
+                      mode: 'fee_reminder',
+                      portalUrl: window.location.origin,
+                      items,
+                    }),
+                  });
+                  const data = await res.json().catch(() => ({}));
+                  if (!res.ok || !data.success) {
+                    throw new Error(data.error || 'Failed to send bulk fee reminder emails.');
+                  }
+                  setAlertNotice(
+                    `Sent ${data.sentCount} Bilingual Nepali + English Fee Reminder Email(s) covering ${data.totalStudentsCovered || defaulters.length} students${
+                      data.skippedNoEmailCount > 0
+                        ? ` (${data.skippedNoEmailCount} skipped without parent email)`
+                        : ''
+                    }!`
+                  );
+                } catch (err: any) {
+                  setAlertNotice(err.message || 'Failed to send bulk fee reminder emails.');
+                } finally {
+                  setSendingBulkReminders(false);
+                }
+              }}
+              className="bg-blue-600 text-white px-4 py-2 rounded-xl text-xs font-black uppercase tracking-widest hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
+            >
+              {sendingBulkReminders ? 'Sending Nepali Emails...' : `Send Bulk Email Reminders (${defaulters.length})`}
             </button>
           )}
         </div>

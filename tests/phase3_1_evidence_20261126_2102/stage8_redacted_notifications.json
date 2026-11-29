@@ -1,0 +1,175 @@
+{
+  "totalNotifications": 7,
+  "notifications": [
+    {
+      "notificationId": "229dbce0672bca0b7ce7b372b075f6e77cb3c2f19d34c675e7fa0b9485c245f8",
+      "type": "RESULT_PREP_REQUIRED",
+      "eventType": "RESULT_PREP_REQUIRED",
+      "examId": "FIRST_TERMINAL_8_A_2083",
+      "preparationCycle": 1,
+      "recipientRole": "teacher",
+      "recipientUid": "TEACHER_B_ST_ENG_SOC_[REDACTED_AJx3]",
+      "title": "Result Preparation Opened — First Terminal Examination (Class 8-A)",
+      "message": "Admin (Shikshantar Primary Admin (E2E)) opened First Terminal Examination for Class 8 (Section A) (2083 BS, Cycle 1). Please prepare and submit marks for your assigned subjects. [Subjects: English, Social Studies]",
+      "link": "/admin?tab=prep&examId=FIRST_TERMINAL_8_A_2083",
+      "read": true,
+      "readAt": "2026-11-28T13:42:02.046Z",
+      "emailStatus": "DEFERRED_BY_POLICY",
+      "metadata": {
+        "examTitle": "First Terminal Examination",
+        "subjects": [
+          "English",
+          "Social Studies"
+        ],
+        "isClassTeacher": false,
+        "preparationCycle": 1,
+        "initiatedByUid": "ADMIN_[REDACTED_hcex]",
+        "initiatedByName": "Shikshantar Primary Admin (E2E)",
+        "initiatedByRole": "admin"
+      },
+      "createdAt": "2026-11-28T13:41:41.853Z"
+    },
+    {
+      "notificationId": "2bc9ba9aab403d90cdaba17fdc92224bf2a0cb2d77eb49ee73451a23d4e3aa2b",
+      "type": "RESULT_PREP_REQUIRED",
+      "eventType": "RESULT_PREP_REQUIRED",
+      "examId": "FIRST_TERMINAL_8_A_2083",
+      "preparationCycle": 1,
+      "recipientRole": "teacher",
+      "recipientUid": "TEACHER_A_CT_MATH_SCI_[REDACTED_dtoJ]",
+      "title": "Result Preparation Opened — First Terminal Examination (Class 8-A)",
+      "message": "Admin (Shikshantar Primary Admin (E2E)) opened First Terminal Examination for Class 8 (Section A) (2083 BS, Cycle 1). Please prepare and submit marks for your assigned subjects. [Subjects: Mathematics, Science]",
+      "link": "/admin?tab=prep&examId=FIRST_TERMINAL_8_A_2083",
+      "read": true,
+      "readAt": "2026-11-28T13:41:52.884Z",
+      "emailStatus": "DEFERRED_BY_POLICY",
+      "metadata": {
+        "examTitle": "First Terminal Examination",
+        "subjects": [
+          "Mathematics",
+          "Science"
+        ],
+        "isClassTeacher": true,
+        "preparationCycle": 1,
+        "initiatedByUid": "ADMIN_[REDACTED_hcex]",
+        "initiatedByName": "Shikshantar Primary Admin (E2E)",
+        "initiatedByRole": "admin"
+      },
+      "createdAt": "2026-11-28T13:41:41.853Z"
+    },
+    {
+      "notificationId": "7f296f4cf63d26d61a2a2ef41d4cbf430e3a841fc23814b9c9f54f3174f8be4f",
+      "type": "RESULT_PREP_REQUIRED",
+      "eventType": "RESULT_PREP_REQUIRED",
+      "examId": "FIRST_TERMINAL_8_A_2083",
+      "preparationCycle": 2,
+      "recipientRole": "teacher",
+      "recipientUid": "TEACHER_A_CT_MATH_SCI_[REDACTED_dtoJ]",
+      "title": "Result Preparation Opened — First Terminal Examination (Class 8-A)",
+      "message": "Admin (Shikshantar Primary Admin (E2E)) opened First Terminal Examination for Class 8 (Section A) (2083 BS, Cycle 2). Please prepare and submit marks for your assigned subjects. [Subjects: Mathematics, Science]",
+      "link": "/admin?tab=prep&examId=FIRST_TERMINAL_8_A_2083",
+      "read": false,
+      "readAt": null,
+      "emailStatus": "DEFERRED_BY_POLICY",
+      "metadata": {
+        "examTitle": "First Terminal Examination",
+        "subjects": [
+          "Mathematics",
+          "Science"
+        ],
+        "isClassTeacher": true,
+        "preparationCycle": 2,
+        "initiatedByUid": "ADMIN_[REDACTED_hcex]",
+        "initiatedByName": "Shikshantar Primary Admin (E2E)",
+        "initiatedByRole": "admin"
+      },
+      "createdAt": "2026-11-28T13:42:34.475Z"
+    },
+    {
+      "notificationId": "8c8d6d2bed33de269db8f9664d1dd643d3451da1201ed4b65cfdbe8e6b4174e8",
+      "type": "CLASS_RESULT_READY",
+      "eventType": "CLASS_RESULT_READY",
+      "examId": "FIRST_TERMINAL_8_A_2083",
+      "preparationCycle": 1,
+      "recipientRole": "admin",
+      "recipientUid": "ADMIN_[REDACTED_hcex]",
+      "title": "Class Result Ready to Publish",
+      "message": "All 4 subjects for First Terminal Examination (Class 8-A, 2083 BS) have complete submitted marks. Ready for Admin review and explicit publication.",
+      "link": "/admin?tab=prep&examId=FIRST_TERMINAL_8_A_2083",
+      "read": true,
+      "readAt": "2026-11-28T13:42:16.678Z",
+      "emailStatus": "DEFERRED_BY_POLICY",
+      "metadata": {
+        "examTitle": "First Terminal Examination",
+        "subjectCount": 4,
+        "studentCount": 2,
+        "preparationCycle": 1,
+        "autoPublished": false,
+        "initiatedByUid": ""
+      },
+      "createdAt": "2026-11-28T13:42:09.312Z"
+    },
+    {
+      "notificationId": "9e4928504c7aa97ea46866e98ae2808616a44de59472e0d641ddce08c98516a7",
+      "type": "RESULT_PUBLISHED",
+      "eventType": "RESULT_PUBLISHED",
+      "examId": "FIRST_TERMINAL_8_A_2083",
+      "preparationCycle": 1,
+      "recipientRole": "student",
+      "recipientUid": "G8_STUDENT_1_[REDACTED_vuG2]",
+      "title": "Result Published — First Terminal Examination",
+      "message": "Dear Kiran Grade8 Student1, your result for First Terminal Examination (Class 8, 2083 BS) has been officially published by Shikshantar Academy.",
+      "link": "/result",
+      "read": false,
+      "readAt": null,
+      "emailStatus": "NO_GUARDIAN_EMAIL",
+      "metadata": null,
+      "createdAt": "2026-11-28T13:42:27.197Z"
+    },
+    {
+      "notificationId": "db229bccc0612c6beabd8f6f1ed2ff8a9c7f3dac38735218d2145429be2523a2",
+      "type": "RESULT_PUBLISHED",
+      "eventType": "RESULT_PUBLISHED",
+      "examId": "FIRST_TERMINAL_8_A_2083",
+      "preparationCycle": 1,
+      "recipientRole": "student",
+      "recipientUid": "G8_STUDENT_2_[REDACTED_zRqz]",
+      "title": "Result Published — First Terminal Examination",
+      "message": "Dear Mina Grade8 Student2, your result for First Terminal Examination (Class 8, 2083 BS) has been officially published by Shikshantar Academy.",
+      "link": "/result",
+      "read": false,
+      "readAt": null,
+      "emailStatus": "NO_GUARDIAN_EMAIL",
+      "metadata": null,
+      "createdAt": "2026-11-28T13:42:27.277Z"
+    },
+    {
+      "notificationId": "eb2e23f5835bda3f9a703ed66d62fa84494ff2bc27ce1c9d385c093ed72626c4",
+      "type": "RESULT_PREP_REQUIRED",
+      "eventType": "RESULT_PREP_REQUIRED",
+      "examId": "FIRST_TERMINAL_8_A_2083",
+      "preparationCycle": 2,
+      "recipientRole": "teacher",
+      "recipientUid": "TEACHER_B_ST_ENG_SOC_[REDACTED_AJx3]",
+      "title": "Result Preparation Opened — First Terminal Examination (Class 8-A)",
+      "message": "Admin (Shikshantar Primary Admin (E2E)) opened First Terminal Examination for Class 8 (Section A) (2083 BS, Cycle 2). Please prepare and submit marks for your assigned subjects. [Subjects: English, Social Studies]",
+      "link": "/admin?tab=prep&examId=FIRST_TERMINAL_8_A_2083",
+      "read": false,
+      "readAt": null,
+      "emailStatus": "DEFERRED_BY_POLICY",
+      "metadata": {
+        "examTitle": "First Terminal Examination",
+        "subjects": [
+          "English",
+          "Social Studies"
+        ],
+        "isClassTeacher": false,
+        "preparationCycle": 2,
+        "initiatedByUid": "ADMIN_[REDACTED_hcex]",
+        "initiatedByName": "Shikshantar Primary Admin (E2E)",
+        "initiatedByRole": "admin"
+      },
+      "createdAt": "2026-11-28T13:42:34.475Z"
+    }
+  ]
+}

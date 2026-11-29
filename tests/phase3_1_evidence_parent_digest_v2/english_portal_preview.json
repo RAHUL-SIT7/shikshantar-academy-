@@ -1,0 +1,82 @@
+{
+  "success": true,
+  "targetUid": "portal_stu_1",
+  "school": {
+    "nameNe": "शिक्षान्तर एकेडेमी",
+    "nameEn": "Shikshantar Academy",
+    "addressNe": "बस्तिपुर, कर्जन्हा–०५, सिरहा, नेपाल",
+    "addressEn": "Bastipur, Karjanha-05, Siraha, Nepal",
+    "logoUrl": "/logo.png"
+  },
+  "defaultLang": "ne",
+  "notices": [
+    {
+      "notificationId": "a9db13bfdf7bff5cd489334767c2d58355cd9afa2d34e3e16587d187daed177f",
+      "examId": "UI_EX_5A",
+      "studentName": "आरोही अधिकारी",
+      "examName": "First Terminal Examination",
+      "className": "5",
+      "section": "A",
+      "academicYear": "2082",
+      "preparationCycle": 1,
+      "digestType": "PRIMARY",
+      "publishedAt": "2026-11-28T11:38:49.738Z",
+      "localizedNotice": {
+        "ne": {
+          "tableHeaders": [
+            "विद्यार्थीको नाम",
+            "कक्षा",
+            "परीक्षा",
+            "शैक्षिक सत्र"
+          ],
+          "privacyNote": "विद्यार्थीको गोपनीयताको सुरक्षाका लागि प्राप्ताङ्क, ग्रेड वा जिपिए (GPA) इमेलमा समावेश गरिएको छैन।",
+          "introParagraph": "शिक्षान्तर एकेडेमीमा अध्ययनरत तपाईंका छोराछोरीहरूको परीक्षाफल प्रकाशित भएको जानकारी गराउन पाउँदा हामीलाई खुशी लागेको छ।",
+          "subject": "परीक्षाफल प्रकाशित भएको सूचना | Examination Result Published",
+          "greeting": "आदरणीय अभिभावकज्यू (श्री दीपक अधिकारी),",
+          "signOffLine": "सादर,",
+          "closingParagraph": "विद्यार्थीहरूको शैक्षिक प्रगतिबारे जानकारी प्राप्त गर्न कृपया आफ्नो सुरक्षित अभिभावक/विद्यार्थी पोर्टलमा लगइन गरी परीक्षाफल हेर्नुहोस्।",
+          "schoolAddress": "बस्तिपुर, कर्जन्हा–०५, सिरहा, नेपाल",
+          "salutation": "नमस्कार!",
+          "rows": [
+            {
+              "studentName": "आरोही अधिकारी",
+              "classDisplay": "कक्षा 5 (सेक्सन A)",
+              "examDisplay": "First Terminal Examination",
+              "academicYearDisplay": "२०८२ वि.सं. (2082 BS)",
+              "isRepublish": false
+            }
+          ],
+          "schoolName": "शिक्षान्तर एकेडेमी परिवार",
+          "ctaLabel": "आधिकारिक परीक्षाफल हेर्नुहोस्"
+        },
+        "en": {
+          "tableHeaders": [
+            "Student Name",
+            "Class",
+            "Examination",
+            "Academic Year"
+          ],
+          "privacyNote": "To protect student privacy, marks, grades, and GPA are never included in email notifications.",
+          "introParagraph": "We are pleased to inform you that the official examination result for your child studying at Shikshantar Academy has been published.",
+          "subject": "परीक्षाफल प्रकाशित भएको सूचना | Examination Result Published",
+          "greeting": "Dear श्री दीपक अधिकारी,",
+          "signOffLine": "Sincerely,",
+          "closingParagraph": "To review academic progress and view the official report card, please sign in to the secure Shikshantar Academy parent/student portal.",
+          "schoolAddress": "Bastipur, Karjanha-05, Siraha, Nepal",
+          "salutation": "Namaskar!",
+          "rows": [
+            {
+              "studentName": "आरोही अधिकारी",
+              "classDisplay": "Class 5 (Section A)",
+              "examDisplay": "First Terminal Examination",
+              "academicYearDisplay": "2082 BS",
+              "isRepublish": false
+            }
+          ],
+          "schoolName": "Shikshantar Academy Family",
+          "ctaLabel": "View Official Result"
+        }
+      }
+    }
+  ]
+}

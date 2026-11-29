@@ -1,0 +1,162 @@
+{
+  "executedAt": "2026-11-28T18:07:23.030Z",
+  "summary": {
+    "total": 12,
+    "pass": 12,
+    "fail": 0,
+    "fix1": {
+      "pass": 12,
+      "total": 12,
+      "status": "PASS"
+    },
+    "fix2": {
+      "pass": 0,
+      "total": 0,
+      "status": "PASS"
+    }
+  },
+  "checks": [
+    {
+      "id": "FIX1-01",
+      "defect": "DEF-P4-TEACHER-NOTICE-IDOR",
+      "title": "Unassigned teacher blocked on /api/student/published-results",
+      "status": "PASS",
+      "details": "byUid=403, byStudentId=403, leaked=false",
+      "evidence": {
+        "byUidStatus": 403,
+        "bySidStatus": 403,
+        "body": {
+          "error": "Forbidden: You are not authorized to access this student record."
+        }
+      }
+    },
+    {
+      "id": "FIX1-02",
+      "defect": "DEF-P4-TEACHER-NOTICE-IDOR",
+      "title": "Unassigned teacher blocked on /api/student/publication-notices",
+      "status": "PASS",
+      "details": "byUid=403, byStudentId=403, leaked=false",
+      "evidence": {
+        "byUidStatus": 403,
+        "bySidStatus": 403,
+        "body": {
+          "error": "Forbidden: You are not authorized to access this student record."
+        }
+      }
+    },
+    {
+      "id": "FIX1-03",
+      "defect": "DEF-P4-TEACHER-NOTICE-IDOR",
+      "title": "Assigned Class Teacher sees assigned 9-B 2082 results/notices and NOT historical 8-A 2081",
+      "status": "PASS",
+      "details": "resStatus=200 exams=[\"exam_2082_9b_t1\"] subjs=[\"Mathematics\",\"Nepali\"]; notStatus=200 notices=[\"exam_2082_9b_t1\"]",
+      "evidence": {
+        "resExams": [
+          "exam_2082_9b_t1"
+        ],
+        "notExams": [
+          "exam_2082_9b_t1"
+        ],
+        "subjs": [
+          "Mathematics",
+          "Nepali"
+        ]
+      }
+    },
+    {
+      "id": "FIX1-04",
+      "defect": "DEF-P4-TEACHER-NOTICE-IDOR",
+      "title": "Subject Teacher sees ONLY assigned subject (Nepali) and no cross-subject marks/averages/rank",
+      "status": "PASS",
+      "details": "subjs=[\"Nepali\"], hiKeys=[\"Nepali\"], avgKeys=[\"Nepali\"], rank=null, total=undefined",
+      "evidence": {
+        "subjs": [
+          "Nepali"
+        ],
+        "hiKeys": [
+          "Nepali"
+        ],
+        "avgKeys": [
+          "Nepali"
+        ],
+        "notExams": [
+          "exam_2082_9b_t1"
+        ]
+      }
+    },
+    {
+      "id": "FIX1-05",
+      "defect": "DEF-P4-TEACHER-NOTICE-IDOR",
+      "title": "Non-existent student UID returns uniform 403 identical to unassigned student (no enumeration)",
+      "status": "PASS",
+      "details": "results=(403/403), notices=(403/403), sameMsg=true",
+      "evidence": {
+        "rMiss1": {
+          "error": "Forbidden: You are not authorized to access this student record."
+        },
+        "rUnass1": {
+          "error": "Forbidden: You are not authorized to access this student record."
+        }
+      }
+    },
+    {
+      "id": "FIX1-06",
+      "defect": "DEF-P4-TEACHER-NOTICE-IDOR",
+      "title": "Missing or malformed/path-traversal/array studentId returns 400 on both endpoints",
+      "status": "PASS",
+      "details": "statuses=400,400,400,400,400,400",
+      "evidence": {
+        "statuses": [
+          400,
+          400,
+          400,
+          400,
+          400,
+          400
+        ]
+      }
+    },
+    {
+      "id": "FIX1-07",
+      "defect": "DEF-P4-TEACHER-NOTICE-IDOR",
+      "title": "Unauthenticated & forged-token requests rejected with 401 on both endpoints",
+      "status": "PASS",
+      "details": "statuses=401,401,401,401"
+    },
+    {
+      "id": "FIX1-08",
+      "defect": "DEF-P4-TEACHER-NOTICE-IDOR",
+      "title": "Student can read own published results & publication notices (current + historical)",
+      "status": "PASS",
+      "details": "resStatus=200 count=2, notStatus=200 count=2"
+    },
+    {
+      "id": "FIX1-09",
+      "defect": "DEF-P4-TEACHER-NOTICE-IDOR",
+      "title": "Student blocked (403) from reading another student by UID or studentId",
+      "status": "PASS",
+      "details": "statuses=403,403,403,403"
+    },
+    {
+      "id": "FIX1-10",
+      "defect": "DEF-P4-TEACHER-NOTICE-IDOR",
+      "title": "Admin authorized across all students, classes, academic years, and subjects",
+      "status": "PASS",
+      "details": "stu9bResults=2, stu3aNotices=1"
+    },
+    {
+      "id": "FIX1-11",
+      "defect": "DEF-P4-TEACHER-NOTICE-IDOR",
+      "title": "Teacher (9-B 2082) blocked from student whose only 9-B enrollment was historical (2081)",
+      "status": "PASS",
+      "details": "statuses=403,403,403,403"
+    },
+    {
+      "id": "FIX1-12",
+      "defect": "DEF-P4-TEACHER-NOTICE-IDOR",
+      "title": "Cancelled/deleted enrollments and spoofed class/section/year query params rejected (403)",
+      "status": "PASS",
+      "details": "statuses=403,403,403,403"
+    }
+  ]
+}

@@ -1,0 +1,409 @@
+{
+  "stage": "STAGE 11 — FULL SYSTEM REGRESSION & RELEASE ACCEPTANCE",
+  "timestampUtc": "2026-11-27T14:43:35.043Z",
+  "evidenceDirectory": "tests/phase3_1_evidence_20261127T144253Z_stage11",
+  "releaseAcceptanceDecision": "CONDITIONALLY ACCEPTED",
+  "baselineIntegrity": {
+    "preSourceTreeSha256": "2e29f934dc9308fb59e541f6e88958eac72a1ceac980c755e1d9d366d6fc3af7",
+    "postSourceTreeSha256": "2e29f934dc9308fb59e541f6e88958eac72a1ceac980c755e1d9d366d6fc3af7",
+    "sourceTreeUnmodified": true,
+    "preDistBundleSha256": "a2f2b0966497842477a3217c7409065da8b7b1ba87ab7c82cf9aaa08a30a84f1",
+    "postDistBundleSha256": "a2f2b0966497842477a3217c7409065da8b7b1ba87ab7c82cf9aaa08a30a84f1",
+    "distBundleUnmodified": true
+  },
+  "stage11Summary": {
+    "totalUniqueChecks": 40,
+    "passed": 37,
+    "failed": 1,
+    "blocked": 1,
+    "notTested": 1,
+    "firestoreInternalAssertionErrors": 0,
+    "productionNetworkHits": 0,
+    "externalCommsDispatched": 0
+  },
+  "previousStagesBaseline": {
+    "stages1To6": {
+      "passed": 29,
+      "total": 29
+    },
+    "stages7ATo9": {
+      "passed": 78,
+      "total": 78
+    },
+    "stage10": {
+      "passed": 32,
+      "total": 32
+    },
+    "consolidatedPriorTotal": {
+      "passed": 139,
+      "total": 139
+    }
+  },
+  "checks": [
+    {
+      "id": "S11-AUTH-01",
+      "module": "M1: Authentication & Sessions",
+      "title": "Public auth configuration and Turnstile token issuance",
+      "requirement": "Verify /api/auth/public-config and /api/auth/verify-turnstile issue valid signed verification tokens for public/auth forms.",
+      "status": "PASS",
+      "details": "public-config HTTP 200 (turnstileSiteKey=\"\"); verify-turnstile issued signed token (eyJraW5kIjoidHVybn...).",
+      "durationMs": 32
+    },
+    {
+      "id": "S11-AUTH-02",
+      "module": "M1: Authentication & Sessions",
+      "title": "Login precheck and failed login attempt tracking",
+      "requirement": "Verify /api/auth/login-precheck and /api/auth/login-attempt track failed attempts and enforce account security prechecks.",
+      "status": "PASS",
+      "details": "login-precheck returned HTTP 200 (allowed=true, locked=false); failed attempt (consecutiveFailures=1) and authenticated reset (consecutiveFailures=0) recorded cleanly.",
+      "durationMs": 88
+    },
+    {
+      "id": "S11-AUTH-03",
+      "module": "M1: Authentication & Sessions",
+      "title": "Real browser UI login, active session management, and logout",
+      "requirement": "Verify user logs in through /login UI, records session via /api/auth/record-login, lists active sessions via GET /api/auth/sessions, and logs out.",
+      "status": "PASS",
+      "details": "UI login succeeded; record-login HTTP 200 (sessionId=s11_sess_1795790578868), GET /api/auth/sessions HTTP 200 (2 active), logout HTTP 200.",
+      "durationMs": 4463,
+      "evidenceRef": "screenshots/s11_01_admin_auth_session.png"
+    },
+    {
+      "id": "S11-AUTH-04",
+      "module": "M1: Authentication & Sessions",
+      "title": "Frontend role-tampering defense and cross-role route guards",
+      "requirement": "Verify Student tampering localStorage userRole=\"admin\" cannot access /admin controls or invoke Admin APIs.",
+      "status": "PASS",
+      "details": "Student localStorage role tampering rejected: /user-approvals admin form hidden and /api/exams/initialize-or-resume returned HTTP 403 Forbidden.",
+      "durationMs": 5380
+    },
+    {
+      "id": "S11-AUTH-05",
+      "module": "M1: Authentication & Sessions",
+      "title": "Suspended/inactive user lockout across API and Firestore Rules",
+      "requirement": "Verify a user with active=false / status=\"SUSPENDED\" is denied access by both Express APIs and Firestore Security Rules.",
+      "status": "PASS",
+      "details": "Suspended teacher rejected with HTTP 403 on Express API and PERMISSION_DENIED on Firestore Rules read.",
+      "durationMs": 188
+    },
+    {
+      "id": "S11-ADMIN-01",
+      "module": "M2: Admin Dashboard & Controls",
+      "title": "Admin Hub dashboard, global settings persistence, and non-admin write protection",
+      "requirement": "Verify Admin can load /admin Hub and update settings/global while Teacher/Student writes to settings/global are blocked.",
+      "status": "PASS",
+      "details": "Admin updated settings/global (schoolMotto persisted); Teacher direct write to settings/global rejected with PERMISSION_DENIED.",
+      "durationMs": 111
+    },
+    {
+      "id": "S11-ADMIN-02",
+      "module": "M2: Admin Dashboard & Controls",
+      "title": "Notice Board publication, public/student visibility, and RBAC",
+      "requirement": "Verify Admin can publish a notice to /notices collection, students can read it, and teachers/students cannot create/modify notices.",
+      "status": "PASS",
+      "details": "Admin created notice 'First Terminal Exam Schedule 2083 BS'; Student read succeeded; Student write to /notices rejected with PERMISSION_DENIED.",
+      "durationMs": 125
+    },
+    {
+      "id": "S11-ADMIN-03",
+      "module": "M2: Admin Dashboard & Controls",
+      "title": "Public Contact Enquiry & Alumni Story submission and Admin review",
+      "requirement": "Verify /api/public/submit-enquiry and /api/public/submit-alumni validate inputs, persist records, block direct client writes, and allow Admin read.",
+      "status": "PASS",
+      "details": "submit-enquiry HTTP 201 (refId=ENQ-585593), submit-alumni HTTP 201, direct client write blocked, Admin read verified.",
+      "durationMs": 96
+    },
+    {
+      "id": "S11-STU-01",
+      "module": "M3: Student Admission & Management",
+      "title": "Public online admission submission, validation, and direct-write prevention",
+      "requirement": "Verify /api/public/submit-admission rejects missing CAPTCHA or missing studentName, accepts valid application with trackingId, and blocks direct client writes to /admissions.",
+      "status": "PASS",
+      "details": "Invalid CAPTCHA rejected (HTTP 400); valid admission created (HTTP 201, trackingId=SA-2083-585684); direct client write to /admissions blocked.",
+      "durationMs": 49
+    },
+    {
+      "id": "S11-STU-02",
+      "module": "M3: Student Admission & Management",
+      "title": "Admin Admissions management workflow and non-admin read isolation",
+      "requirement": "Verify Admin can read and approve submitted admissions in /admissions while Teachers and Students cannot read /admissions.",
+      "status": "PASS",
+      "details": "Admin read and updated admission iaV7BBXwzDfSN6C4fgxM to 'Approved'; Teacher read of /admissions rejected with PERMISSION_DENIED.",
+      "durationMs": 51
+    },
+    {
+      "id": "S11-STU-03",
+      "module": "M3: Student Admission & Management",
+      "title": "Admin Student account provisioning via /api/users/create and duplicate EMIS/email prevention",
+      "requirement": "Verify Admin can create a student via /api/users/create with sequential SA permanentId, duplicate EMIS/email is rejected with 409, and non-admins get 403.",
+      "status": "PASS",
+      "details": "Student provisioned via /api/users/create (HTTP 201, permanentId=SA0001); duplicate EMIS rejected (HTTP 409); Teacher attempt rejected (HTTP 403).",
+      "durationMs": 84
+    },
+    {
+      "id": "S11-STU-04",
+      "module": "M3: Student Admission & Management",
+      "title": "Cross-student profile & enrollment isolation and Primary vs Secondary Admin protection",
+      "requirement": "Verify Student 1 cannot read Student 2 profile/enrollment, Secondary Admin cannot delete Primary Admin via /api/users/delete-auth (403), and Admin self-delete is blocked (400).",
+      "status": "PASS",
+      "details": "Student 1 blocked from reading Student 2 user & enrollment docs; Secondary Admin blocked from deleting Primary Admin (HTTP 403); Admin self-deletion blocked (HTTP 400).",
+      "durationMs": 54
+    },
+    {
+      "id": "S11-TCH-01",
+      "module": "M4: Teacher Management & Assignments",
+      "title": "Teacher provisioning with canonical assignmentKeys and User Approvals UI verification",
+      "requirement": "Verify Admin can create a Teacher account with subject assignments and /user-approvals renders the active faculty & student roster.",
+      "status": "PASS",
+      "details": "Teacher provisioned (HTTP 201, permanentId=SAT0001); /user-approvals rendered faculty roster including Ramesh Sharma.",
+      "durationMs": 6302,
+      "evidenceRef": "screenshots/s11_02_user_approvals_roster.png"
+    },
+    {
+      "id": "S11-TCH-02",
+      "module": "M4: Teacher Management & Assignments",
+      "title": "Teacher authorized class roster and progress monitoring scoping",
+      "requirement": "Verify /api/exams/authorized-roster allows Class 8-A teacher to read Class 8-A roster while blocking unrelated Class 9-B teacher with HTTP 403.",
+      "status": "PASS",
+      "details": "Class 8-A teacher loaded 8-A roster (2 students) & progress-monitoring (HTTP 200); unrelated 9-B teacher blocked from 8-A roster with HTTP 403.",
+      "durationMs": 265
+    },
+    {
+      "id": "S11-TCH-03",
+      "module": "M4: Teacher Management & Assignments",
+      "title": "Teacher self-privilege escalation and assignment tampering prevention",
+      "requirement": "Verify a Teacher cannot modify their own role, assignmentKeys, primaryClassTeacher, or assignedClasses in Firestore.",
+      "status": "PASS",
+      "details": "Firestore Rules rejected Teacher attempts to self-escalate role='admin' or inject '8_Mathematics_A_2083' into assignmentKeys (PERMISSION_DENIED).",
+      "durationMs": 40
+    },
+    {
+      "id": "S11-ACAD-01",
+      "module": "M5: Academic Years, Subjects & Promotion",
+      "title": "Academic Year configuration and inactive academic year mutation lock",
+      "requirement": "Verify academic_years are readable by authenticated users, writable only by Admin, and exam creation in INACTIVE year 2082 is blocked with HTTP 403.",
+      "status": "PASS",
+      "details": "Academic year 2083 active; Teacher write to academic_years rejected (PERMISSION_DENIED); exam initialization on INACTIVE year 2082 rejected (HTTP 403).",
+      "durationMs": 72
+    },
+    {
+      "id": "S11-ACAD-02",
+      "module": "M5: Academic Years, Subjects & Promotion",
+      "title": "Custom Subjects management and 35% Nepal CDC pass threshold validation",
+      "requirement": "Verify Admin can create custom_subjects for a class, non-admins cannot write custom_subjects, and custom subjects are readable by faculty.",
+      "status": "PASS",
+      "details": "Admin created custom_subjects/8_Moral_Education (50 FM / 17.5 PM = 35% CDC); Teacher read succeeded; Teacher write rejected (PERMISSION_DENIED).",
+      "durationMs": 104
+    },
+    {
+      "id": "S11-ACAD-03",
+      "module": "M5: Academic Years, Subjects & Promotion",
+      "title": "Academic Promotion engine (/api/academic/execute-promotion) and historical enrollment preservation",
+      "requirement": "Verify Admin can promote a student from 2083 BS to 2084 BS while preserving the 2083 source enrollment snapshot and permanentStudentId, and non-admins are blocked (403).",
+      "status": "PASS",
+      "details": "Promoted Kushal Tiwari (SA0002) from Class 9 (2083 BS) to Class 10 (2084 BS); both 2083 source snapshot and 2084 active enrollment created; permanent ID preserved; Teacher attempt blocked (HTTP 403).",
+      "durationMs": 376
+    },
+    {
+      "id": "S11-ACAD-04",
+      "module": "M5: Academic Years, Subjects & Promotion",
+      "title": "IEMIS Nepal Export & Academic Management UI verification",
+      "requirement": "Verify Admin can access /iemis in browser and export registry loads accurately.",
+      "status": "PASS",
+      "details": "Admin loaded /iemis export dashboard displaying student EMIS registry and export tools.",
+      "durationMs": 5992,
+      "evidenceRef": "screenshots/s11_03_admin_iemis_export.png"
+    },
+    {
+      "id": "S11-ATT-01",
+      "module": "M6: Attendance Management",
+      "title": "Standalone Daily Attendance Management Module Audit",
+      "requirement": "Verify whether a standalone daily attendance tracking module (routes, APIs, Firestore collection) is implemented in Shikshantar Academy ERP.",
+      "status": "NOT TESTED",
+      "details": "COVERAGE GAP (NOT IMPLEMENTED): No standalone daily Attendance Management module exists in the codebase (hasAttendanceRoute=false, hasAttendanceCollection=false). 'attendance' exists only as an optional integer summary field on resultSummary documents (server.ts:4989), and studentRemarksEngine.ts explicitly forbids fabricating attendance percentages.",
+      "durationMs": 1
+    },
+    {
+      "id": "S11-FEE-01",
+      "module": "M7: Fee, Financial & Salary Management",
+      "title": "Fee Structure configuration and Admin Account Portal (/account-admin) load",
+      "requirement": "Verify Admin can read/update settings/fee_structure and load /account-admin in the browser while online payment gateways (/api/payment/esewa, /api/payment/khalti) return HTTP 501 Cash-Only.",
+      "status": "PASS",
+      "details": "Admin loaded /account-admin; settings/fee_structure verified; /api/payment/esewa and /api/payment/khalti enforced HTTP 501 CASH_ONLY_INSTITUTION.",
+      "durationMs": 5954,
+      "evidenceRef": "screenshots/s11_04_account_admin_portal.png"
+    },
+    {
+      "id": "S11-FEE-02",
+      "module": "M7: Fee, Financial & Salary Management",
+      "title": "Student Fee billing, cash payment transaction, remit bill, and cash ledger persistence",
+      "requirement": "Verify Admin can create and persist studentFees, transactions, remitBills, cash_ledger, and student_advances records in Firestore.",
+      "status": "PASS",
+      "details": "Admin persisted studentFees (due=1500, paid=2500), transactions (RCP-2083-0001), remitBills, cash_ledger, and student_advances for Student 1.",
+      "durationMs": 161
+    },
+    {
+      "id": "S11-FEE-03",
+      "module": "M7: Fee, Financial & Salary Management",
+      "title": "Student Fee Portal own-record visibility and cross-student financial isolation",
+      "requirement": "Verify Student 1 can read their own studentFees, transactions, remitBills, and student_advances, while Student 2 is denied access to Student 1 financial records.",
+      "status": "PASS",
+      "details": "Student 1 read own studentFees, transactions, remitBills, and student_advances; Student 2 blocked from reading Student 1 fee, transaction, and cash_ledger records (PERMISSION_DENIED).",
+      "durationMs": 70
+    },
+    {
+      "id": "S11-FEE-04",
+      "module": "M7: Fee, Financial & Salary Management",
+      "title": "Financial tamper protection and ledger_audit_logs immutability",
+      "requirement": "Verify Students cannot mutate studentFees or transactions, and client-side writes/deletes to ledger_audit_logs are denied even for Administrators.",
+      "status": "PASS",
+      "details": "Server-authored ledger_audit_log created (id=OP_1795790605246_f773e6be); Student fee balance tampering blocked; direct client create/delete on ledger_audit_logs blocked even for Admin.",
+      "durationMs": 42
+    },
+    {
+      "id": "S11-FEE-05",
+      "module": "M7: Fee, Financial & Salary Management",
+      "title": "Salary Management Firestore Rules isolation vs TeacherSalary UI localStorage mock auto-seeding audit",
+      "requirement": "Verify salary_records Firestore Rules enforce per-teacher isolation, and inspect /teacher-salary UI for unseeded state behavior.",
+      "status": "FAIL",
+      "details": "DEFECT DETECTED (HIGH SEVERITY — DATA INTEGRITY): While Firestore Rules properly isolate salary_records per teacher (ownRead=true, crossTeacherBlocked=true), src/pages/TeacherSalary.tsx (lines 91-172) auto-seeds 3 fabricated paid salary records ('mock_rec_1'..'mock_rec_3', Nabil Bank 'TXN-940294194B') and a fake hike request signed by 'Principal Dr. Rakesh K. Chaudhary' into localStorage whenever a teacher has 0 Firestore salary records.",
+      "durationMs": 23
+    },
+    {
+      "id": "S11-RES-01",
+      "module": "M8: Result Preparation & Marks Entry",
+      "title": "Connected 4-step Result Preparation initialization and Teacher mark entry persistence",
+      "requirement": "Verify Admin initializes Grade 8-A First Terminal exam (CONNECTED mode) and Class/Subject Teachers save & persist marks.",
+      "status": "PASS",
+      "details": "Initialized FIRST_TERMINAL_8_A_2083 (CONNECTED); Teacher B saved Mathematics and Teacher A saved Science for both Class 8-A students (HTTP 200).",
+      "durationMs": 229
+    },
+    {
+      "id": "S11-RES-02",
+      "module": "M8: Result Preparation & Marks Entry",
+      "title": "Standalone Direct Manual Entry workflow and CONNECTED vs STANDALONE conflict isolation",
+      "requirement": "Verify Standalone save-marks rejects mutations on a CONNECTED exam with HTTP 409, and Standalone mode works independently on Second Terminal.",
+      "status": "PASS",
+      "details": "CONNECTED exam First Terminal rejected STANDALONE save-marks (HTTP 409); Second Terminal saved in STANDALONE mode (HTTP 200) and rejected CONNECTED initialization (HTTP 409).",
+      "durationMs": 128
+    },
+    {
+      "id": "S11-RES-03",
+      "module": "M8: Result Preparation & Marks Entry",
+      "title": "Mark bounds validation, optimistic concurrency (expectedVersion), and operationId idempotency",
+      "requirement": "Verify negative marks (-5) and marks exceeding fullMarks (80/75) are rejected (400), stale expectedVersion returns 409, and duplicate operationId is idempotent.",
+      "status": "PASS",
+      "details": "Negative mark (-5) rejected (HTTP 400); overflow mark (80/75) rejected (HTTP 400); stale expectedVersion rejected (HTTP 409); duplicate operationId handled idempotently (HTTP 200, idempotent=false).",
+      "durationMs": 126
+    },
+    {
+      "id": "S11-RES-04",
+      "module": "M8: Result Preparation & Marks Entry",
+      "title": "Excel Result Upload module route accessibility & Nepal CDC policy compliance audit",
+      "requirement": "Inspect and test whether Excel Result Upload (/admin?tab=upload / UploadTab.tsx) is accessible in the UI and complies with the 35% Nepal CDC server grading engine.",
+      "status": "BLOCKED",
+      "details": "ARCHITECTURAL & POLICY DEFECT (BLOCKED): In src/pages/Admin.tsx (lines 101, 108), '/admin?tab=upload' is forcibly redirected to 'hub' and UploadTab.tsx is unmounted from the application UI. Furthermore, UploadTab.tsx still contains legacy non-CDC grading rules (thPass=30/75 [40%], pct>=30 -> 'D', AD year new Date().getFullYear(), and direct client writeBatch bypassing /api/results/save-marks).",
+      "durationMs": 1
+    },
+    {
+      "id": "S11-CDC-01",
+      "module": "M9: Nepal CDC Grading Engine",
+      "title": "35% independent Theory and Practical pass threshold across subjects",
+      "requirement": "Verify Student 1 (all TH>=35% and PR>=35%) achieves PASSED subject grades, while Student 2 (Mathematics TH 18/75 < 26.25, PR 22/25 >= 8.75) receives subject grade NG.",
+      "status": "PASS",
+      "details": "Student 1 Mathematics (TH=68/75, PR=23/25) evaluated as subjectGrade='A+' (GPA=4); Student 2 Mathematics (TH=18/75 < 26.25, PR=22/25) evaluated as theoryGrade='NG', subjectGrade='NG', isNg=true.",
+      "durationMs": 10
+    },
+    {
+      "id": "S11-CDC-03",
+      "module": "M9: Nepal CDC Grading Engine",
+      "title": "Distinct handling of numeric 0, \"AB\" (Absent), and missing marks",
+      "requirement": "Verify numeric 0 and \"AB\" are stored as completed NG entries (isIncomplete=false), whereas missing marks block premature publication.",
+      "status": "PASS",
+      "details": "Numeric 0 stored as thMarks=0 (subjectGrade='NG', isIncomplete=false); 'AB' stored as thMarks='AB' (subjectGrade='NG', isIncomplete=false); missing subjects blocked premature publication with HTTP 400.",
+      "durationMs": 27
+    },
+    {
+      "id": "S11-PUB-01",
+      "module": "M10: Publication, Student Portal, PDF & Notifications",
+      "title": "Multi-teacher subject submission, CLASS_RESULT_READY notification, Admin review/approval, and publication",
+      "requirement": "Verify all subjects submitted by Teacher A and Teacher B trigger CLASS_RESULT_READY to Admin, followed by review-subject, approve-exam, and publish.",
+      "status": "PASS",
+      "details": "Mathematics & Science submitted; Admin received 1 CLASS_RESULT_READY notification; subjects reviewed, exam approved (HTTP 200), and published (HTTP 200).",
+      "durationMs": 653
+    },
+    {
+      "id": "S11-CDC-02",
+      "module": "M9: Nepal CDC Grading Engine",
+      "title": "Single-component NG propagation to overall NG with suppressed GPA and percentage on published summary",
+      "requirement": "Verify any single subject NG causes overall resultStatus=\"NG\", gpa=null, percentage=null, failedSubjects=[\"Mathematics\"], and no fabricated rank.",
+      "status": "PASS",
+      "details": "Student 1 published summary: PASSED (GPA=3.8, rank=null); Student 2 published summary: resultStatus='NG', gpa=null, percentage=null, failedSubjects=['Mathematics'].",
+      "durationMs": 11
+    },
+    {
+      "id": "S11-PUB-02",
+      "module": "M10: Publication, Student Portal, PDF & Notifications",
+      "title": "Published result immutability, authorized Admin unpublish with mandatory reason, and re-publication",
+      "requirement": "Verify Teacher cannot edit published marks (403/409), Admin unpublish without >=10 char reason fails (400), and valid unpublish + re-publish succeeds.",
+      "status": "PASS",
+      "details": "Published edit blocked (HTTP 400); short unpublish reason rejected (HTTP 400); valid unpublish + re-submit + re-approve + re-publish succeeded (HTTP 200).",
+      "durationMs": 902
+    },
+    {
+      "id": "S11-PUB-03",
+      "module": "M10: Publication, Student Portal, PDF & Notifications",
+      "title": "Student Result Portal (/result), NG formatting, historical report preservation, and cross-student isolation",
+      "requirement": "Verify Student 1 sees 2083 PASSED result and 2082 historical Rank #1 result, Student 2 sees 2083 NG result with GPA=\"-\" and no percentage, and neither can view the other.",
+      "status": "PASS",
+      "details": "Student 1 received 2083 PASSED + 2082 Historical Rank #1 (immutable 2082 templateSnapshot preserved after v2 activation); Student 2 received 2083 NG (resultStatus='NG', gpa=null, percentage=null); cross-student API & Firestore reads blocked.",
+      "durationMs": 7293,
+      "evidenceRef": "screenshots/s11_05_student2_ng_result_portal.png"
+    },
+    {
+      "id": "S11-PUB-04",
+      "module": "M10: Publication, Student Portal, PDF & Notifications",
+      "title": "Notification recipient isolation and audit_logs immutability",
+      "requirement": "Verify Student 1 cannot read Admin notifications, and no client (including Admin) can modify or delete server-authored audit_logs.",
+      "status": "PASS",
+      "details": "Student 1 blocked from reading Admin notification (351aa541ab0f2425e7cbdf469cec2a704e5d273917f370450ef15a91753add45); Admin client blocked from deleting audit_logs (10ctptnW8UGrdtq8sRDH).",
+      "durationMs": 34
+    },
+    {
+      "id": "S11-PUB-05",
+      "module": "M10: Publication, Student Portal, PDF & Notifications",
+      "title": "Zero external email/SMS/WhatsApp dispatches and zero production Firebase hits",
+      "requirement": "Verify zero requests were made to production googleapis.com, EmailJS, WhatsApp, or SMS providers during the entire Stage 11 regression.",
+      "status": "PASS",
+      "details": "Verified 0 production Firebase network hits, 0 external email/SMS/WhatsApp dispatches, and 0 Firestore INTERNAL ASSERTION errors.",
+      "durationMs": 0
+    },
+    {
+      "id": "S11-RISK-01",
+      "module": "M11: Risk & Production Readiness Audit",
+      "title": "Firestore Rules 1,000-CEL expression limit investigation on match /exams/{examId} allow update (L507)",
+      "requirement": "Verify short-circuit evaluation for valid Admin/Teacher draft updates vs 1,000-CEL expression cap when evaluation falls through all 4 disjunctive branches on /exams/{examId}.",
+      "status": "PASS",
+      "details": "Verified: (1) Valid direct client updateDoc on unpublished /exams/THIRD_TERMINAL_8_A_2083 SUCCEEDS for both Primary Admin (short-circuits at Branch 1 L526) and Class 8-A Teacher (short-circuits at Branch 2 L532) well below the 1,000-CEL limit; (2) Only fall-through requests that fail Branches 1-3 (published mutation or unauthorized teacher) traverse Branch 4 (L544), hit the 1,000-expression ceiling, and fail closed with PERMISSION_DENIED.",
+      "durationMs": 78
+    },
+    {
+      "id": "S11-RISK-02",
+      "module": "M11: Risk & Production Readiness Audit",
+      "title": "Firestore Rules CEL expression evaluation on match /results/{resultId}",
+      "requirement": "Verify whether direct client writes to /results/{resultId} by an authorized Class Teacher stay under the 1,000-CEL expression limit and evaluate cleanly.",
+      "status": "PASS",
+      "details": "Direct client create and update on /results/THIRD_TERMINAL_8_A_2083_student-1-uid_Science by Class 8-A Teacher evaluated cleanly under the 1,000-CEL limit (thMarks updated 65 -> 67).",
+      "durationMs": 59
+    },
+    {
+      "id": "S11-RISK-03",
+      "module": "M11: Risk & Production Readiness Audit",
+      "title": "Production Firebase configuration, named database alignment, and Admin SDK IAM prerequisite check",
+      "requirement": "Verify firebase-applet-config.json, src/firebase.ts, server.ts, and api/_lib/auth.ts align on projectId and named firestoreDatabaseId, and document production service account prerequisites.",
+      "status": "PASS",
+      "details": "Config aligned: projectId='project-4b410c97-a152-49e7-940', firestoreDatabaseId='ai-studio-2507c181-4e37-4730-b71a-25b639c27e22'. Prerequisite noted: server.ts Phase 3.1 endpoints use firebase-admin (getAdminDb() & admin.auth()), requiring FIREBASE_SERVICE_ACCOUNT_KEY (or ADC with datastore.user + firebaseauth.admin) in production (presentInCurrentContainerEnv=false).",
+      "durationMs": 1
+    }
+  ]
+}

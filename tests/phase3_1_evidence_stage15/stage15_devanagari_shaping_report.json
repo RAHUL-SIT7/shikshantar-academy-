@@ -1,0 +1,38 @@
+{
+  "stage": "Stage 15 — Full Devanagari OpenType Shaping Remediation",
+  "timestampUtc": "2026-11-27T21:32:49Z",
+  "finalDecision": "BLOCKED",
+  "blockerReason": "Git branch/worktree isolation is unavailable in /app/applet: no .git repository exists in /app/applet or any parent directory (`git status` exited with `fatal: not a git repository (or any of the parent directories): .git`). Per Phase 1 instructions, work stopped without editing the accepted working tree or improvising a Git repository.",
+  "phase1BaselineChecks": {
+    "gitBinaryAvailable": true,
+    "gitVersion": "2.34.1",
+    "gitRepositoryPresent": false,
+    "featureBranchCreated": false,
+    "requestedBranchName": "feature/stage15-devanagari-shaping",
+    "acceptedWorkingTreeUntouched": true,
+    "finalAcceptanceSummaryPreserved": true,
+    "stage1To14EvidencePreserved": true
+  },
+  "recordedBaselineHashesSha256": {
+    "server.ts": "ef787afcf19557461e8d9291ea8403f472a929df012214a395b61e8bfd67ef36",
+    "firestore.rules": "f477503ac52142d6d2f947faddf84e338d00e73af8f4fa4afd80a05f044f4579",
+    "package.json": "b4eeb460015fe1c2d253627b44167e5496293e3f5ce2ca14491935f98abcdebf",
+    "src/lib/reportCardPdfGenerator.ts": "d595e4abc637267cc2b463e03c803155599b552691d7e23414f45306a56373ee",
+    "src/lib/notoDevanagariFonts.ts": "9a073904c8bd98cb3322fa846ec81f25f699fd844933ab8add4688bbdf216e48",
+    "srcTreeAggregate": "72046e2a4fe253adf5aa69c8f079f6fa5cd11cbe8c955951f7a9421358d0b423"
+  },
+  "baselineMatchAgainstStage13AFinalAcceptance": true,
+  "phasesExecuted": {
+    "phase1": "BLOCKED at Step 1 & Step 5 (hashes verified and recorded; no .git repository available for branch/worktree isolation)",
+    "phase2": "NOT EXECUTED (blocked at Phase 1 gate)",
+    "phase3": "NOT EXECUTED (blocked at Phase 1 gate)",
+    "phase4": "NOT EXECUTED (blocked at Phase 1 gate)",
+    "phase5": "NOT EXECUTED (blocked at Phase 1 gate)",
+    "phase6": "NOT EXECUTED (blocked at Phase 1 gate)",
+    "phase7": "NOT EXECUTED (blocked at Phase 1 gate)"
+  },
+  "unblockOptions": [
+    "Provide or restore the Git repository (.git) with the committed Stage 13A/14 accepted baseline branch so `feature/stage15-devanagari-shaping` can be branched cleanly without altering the baseline branch.",
+    "Or explicitly authorize creating a baseline Git commit / isolated directory copy before re-running Stage 15."
+  ]
+}

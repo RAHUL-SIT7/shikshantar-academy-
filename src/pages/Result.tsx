@@ -1,21 +1,59 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { CheckCircle2, Download, PieChart as PieChartIcon, Loader2, Search, User, ClipboardList, Filter, RotateCcw } from 'lucide-react';
+import { CheckCircle2, Download, PieChart as PieChartIcon, Loader2, Search, User, ClipboardList, Filter, RotateCcw, AlertTriangle, X, Globe, ShieldCheck } from 'lucide-react';
 import { auth, db } from '../firebase';
 import { onAuthStateChanged } from 'firebase/auth';
 import { collection, query, where, getDocs, doc, getDoc, updateDoc } from 'firebase/firestore';
 import { useAuth } from '../contexts/AuthContext';
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Legend } from 'recharts';
-import jsPDF from 'jspdf';
-import { toCanvas } from 'html-to-image';
 
-import { getNepalGPA, getGrade } from '../components/admin/ManualEntryTab';
 import { StudentResult } from '../data/resultsState';
-import { ReportCardTemplate } from '../components/admin/ReportCardTemplate';
+import { evaluateStudentResultCanonical } from '../lib/canonicalResultEvaluator';
+import { buildReportCardPdfAsync } from '../lib/reportCardPdfGenerator';
+import { ExportFeedback, runGuardedExportAction } from '../lib/exportActionRunner';
+import {
+  fetchLinkedSiblingsForUser,
+  getActiveSiblingUid,
+  setActiveSiblingChild,
+  SiblingChildSummary,
+  SIBLING_SWITCH_EVENT,
+} from '../lib/siblingFamilyAccountEngine';
+import { Users, ArrowRightLeft } from 'lucide-react';
 
 export default function Result() {
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const urlStudentId = searchParams.get('studentId') || searchParams.get('id') || searchParams.get('uid');
+  const initialLangParam = String(searchParams.get('lang') || '').trim().toLowerCase();
+
+  const [noticeLang, setNoticeLang] = useState<'ne' | 'en'>(initialLangParam === 'en' ? 'en' : 'ne');
+  const [portalLogoFailed, setPortalLogoFailed] = useState(false);
+  const [publicationNotices, setPublicationNotices] = useState<any[]>([]);
+  const [noticeSchoolMeta, setNoticeSchoolMeta] = useState<{
+    nameNe: string;
+    nameEn: string;
+    addressNe: string;
+    addressEn: string;
+    logoUrl: string;
+  }>({
+    nameNe: 'शिक्षान्तर एकेडेमी',
+    nameEn: 'Shikshantar Academy',
+    addressNe: 'बस्तिपुर, कर्जन्हा–०५, सिरहा, नेपाल',
+    addressEn: 'Bastipur, Karjanha-05, Siraha, Nepal',
+    logoUrl: '/logo.png'
+  });
+
+  useEffect(() => {
+    const lp = String(searchParams.get('lang') || '').trim().toLowerCase();
+    if (lp === 'en') setNoticeLang('en');
+    else if (lp === 'ne') setNoticeLang('ne');
+  }, [searchParams]);
+
+  const handleToggleNoticeLang = (lang: 'ne' | 'en') => {
+    setNoticeLang(lang);
+    const next = new URLSearchParams(searchParams);
+    next.set('lang', lang);
+    setSearchParams(next, { replace: true });
+  };
 
   const [studentId, setStudentId] = useState('');
   const [results, setResults] = useState<StudentResult[]>([]);
@@ -23,6 +61,11 @@ export default function Result() {
   const [filterAcademicYear, setFilterAcademicYear] = useState<string>('ALL');
   const [filterExamType, setFilterExamType] = useState<string>('ALL');
   const [generatingPdf, setGeneratingPdf] = useState(false);
+  const [pdfError, setPdfError] = useState<string | null>(null);
+  const [exportingExcel, setExportingExcel] = useState(false);
+  const [exportingClassPdf, setExportingClassPdf] = useState(false);
+  const [exportFeedback, setExportFeedback] = useState<ExportFeedback | null>(null);
+  const [activeTemplate, setActiveTemplate] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [searchStudentId, setSearchStudentId] = useState(urlStudentId || '');
   const [userRole, setUserRole] = useState('guest');
@@ -30,150 +73,59 @@ export default function Result() {
   const [selectedChildId, setSelectedChildId] = useState<string>('');
   const [compareExamA, setCompareExamA] = useState<string>('');
   const [compareExamB, setCompareExamB] = useState<string>('');
-
-  const pdfRef = useRef<HTMLDivElement>(null);
+  const [resultsError, setResultsError] = useState<string | null>(null);
+  const [lastTargetUid, setLastTargetUid] = useState<string>('');
 
   const fetchResults = async (targetUid: string, resolvedRole?: string) => {
      setLoading(true);
+     setResultsError(null);
      try {
-         // Authenticated student portal query strictly uses auth.currentUser.uid
          const currentUser = auth.currentUser;
          const effectiveRole = resolvedRole || userRole;
-         const studentUid = (effectiveRole === 'student' && currentUser) ? currentUser.uid : targetUid;
+         const studentUid = (effectiveRole === 'student' && currentUser && !selectedChildId) ? currentUser.uid : targetUid;
+         setLastTargetUid(studentUid || targetUid || '');
 
-         if (!studentUid) {
+         if (!currentUser || !studentUid) {
              setResults([]);
              setLoading(false);
              return;
          }
 
-         // Query secured student-specific subcollection: results_secure/{studentUid}/records where published == true
-         const recordsSnap = await getDocs(
-           query(
-             collection(db, 'results_secure', studentUid, 'records'),
-             where('published', '==', true)
-           )
-         );
-
-         if (recordsSnap.empty) {
-             setResults([]);
-             setLoading(false);
-             return;
+         const idToken = await currentUser.getIdToken();
+         const params = new URLSearchParams();
+         if (effectiveRole !== 'student' || studentUid !== currentUser.uid) {
+           params.set('studentId', studentUid);
          }
 
-         // Group individual subject records by examId
-         const recordsByExam: Record<string, {
-           examId: string;
-           examType: string;
-           academicYear: string;
-           class: string;
-           section: string;
-           studentName: string;
-           rollNo: string;
-           subjects: Record<string, any>;
-         }> = {};
-
-         recordsSnap.forEach(docSnap => {
-            const data = docSnap.data();
-            const examId = data.examId || `${data.subjectKey || 'exam'}_${data.academicYear || ''}`;
-
-            if (!recordsByExam[examId]) {
-              recordsByExam[examId] = {
-                examId,
-                examType: data.examType || (data.examId ? data.examId.split('_')[0].replace(/_/g, ' ') : 'Terminal Examination'),
-                academicYear: data.academicYear || '',
-                class: String(data.class || ''),
-                section: data.section || 'A',
-                studentName: data.studentName || '',
-                rollNo: data.rollNo || data.rollNumberSnapshot || '',
-                subjects: {}
-              };
-            }
-
-            recordsByExam[examId].subjects[data.subject] = {
-              fullMarks: data.fullMarks || ((data.thFull || 0) + (data.prFull || 0)),
-              obtained: data.marks,
-              thMarks: data.thMarks,
-              prMarks: data.prMarks,
-              thFull: data.thFull,
-              prFull: data.prFull,
-              thPass: data.thPass,
-              prPass: data.prPass
-            };
+         const qs = params.toString();
+         const res = await fetch(`/api/student/published-results${qs ? `?${qs}` : ''}`, {
+           headers: { Authorization: `Bearer ${idToken}` }
          });
+         const json = await res.json().catch(() => ({}));
 
-         // Load readable summary doc for rank and class teacher remarks
-         const summaryMap = new Map<string, any>();
-         try {
-           const summarySnap = await getDocs(
-             query(
-               collection(db, 'resultSummary'),
-               where('studentUid', '==', studentUid),
-               where('published', '==', true)
-             )
-           );
-           summarySnap.forEach(sDoc => {
-             summaryMap.set(sDoc.data().examId, sDoc.data());
-           });
-         } catch (_) {}
+         if (!res.ok || !json.success) {
+           throw new Error(json.error || `Failed to load published results (${res.status}).`);
+         }
 
-         // Load parent exam documents for highestMarks & classAverages
-         const examStats: Record<string, { highestMarks?: Record<string, number>; classAverages?: Record<string, number> }> = {};
-         try {
-           const examIds = Object.keys(recordsByExam);
-           for (const eid of examIds) {
-             const eDoc = await getDoc(doc(db, 'exams', eid));
-             if (eDoc.exists()) {
-               const eData = eDoc.data();
-               examStats[eid] = {
-                 highestMarks: eData.highestMarks || {},
-                 classAverages: eData.classAverages || {}
-               };
-             }
-           }
-         } catch (_) {}
+         if (json.activeTemplate) {
+           setActiveTemplate(json.activeTemplate);
+         }
 
-         const parsedData: StudentResult[] = Object.values(recordsByExam).map(rec => {
-           const summaryDoc = summaryMap.get(rec.examId) || {};
-
-           let totalObtained = 0;
-           let fullTotal = 0;
-
-           Object.values(rec.subjects).forEach((sub: any) => {
-             if (sub.obtained !== 'AB') {
-               totalObtained += Number(sub.obtained) || 0;
-             }
-             fullTotal += Number(sub.fullMarks) || 0;
-           });
-
-           const pct = fullTotal > 0 ? (totalObtained / fullTotal) * 100 : 0;
-           const grade = summaryDoc.grade || getGrade(totalObtained, fullTotal);
-           const gpa = summaryDoc.gpa !== undefined ? summaryDoc.gpa : getNepalGPA(pct);
-
+         const rawList: any[] = Array.isArray(json.results) ? json.results : [];
+         const parsedData: StudentResult[] = rawList.map((rawRecord: any) => {
+           const evaluated = evaluateStudentResultCanonical(rawRecord);
            return {
-             studentUid: studentUid,
-             studentId: summaryDoc.studentId || studentUid,
-             permanentStudentId: summaryDoc.permanentStudentId || studentUid,
-             studentEmis: summaryDoc.studentEmis || '',
-             studentName: summaryDoc.studentName || rec.studentName || 'Student',
-             academicYear: rec.academicYear || summaryDoc.academicYear || '',
-             class: rec.class || summaryDoc.class || '',
-             section: rec.section || summaryDoc.section || 'A',
-             rollNumberSnapshot: rec.rollNo || summaryDoc.rollNo || '',
-             rollNo: rec.rollNo || summaryDoc.rollNo || '',
-             examType: summaryDoc.examType || rec.examType,
-             examId: rec.examId,
-             subjects: rec.subjects,
-             highestMarks: examStats[rec.examId]?.highestMarks || summaryDoc.highestMarks || {},
-             classAverages: examStats[rec.examId]?.classAverages || summaryDoc.classAverages || {},
-             total: summaryDoc.total !== undefined ? summaryDoc.total : totalObtained,
-             fullTotal: summaryDoc.fullTotal !== undefined ? summaryDoc.fullTotal : fullTotal,
-             percentage: summaryDoc.percentage !== undefined ? summaryDoc.percentage : pct,
-             grade,
-             gpa,
-             rank: summaryDoc.rank || 0,
-             published: true,
-             classTeacherRemark: summaryDoc.classTeacherRemark || ''
+             ...rawRecord,
+             total: rawRecord.total ?? rawRecord.totalMarks ?? evaluated.totalObtained,
+             totalMarks: rawRecord.totalMarks ?? rawRecord.total ?? evaluated.totalObtained,
+             fullTotal: rawRecord.fullTotal ?? evaluated.totalFullMarks,
+             percentage: evaluated.isNg ? null : evaluated.overallPercentage,
+             grade: evaluated.overallGrade,
+             gpa: evaluated.overallGpa,
+             gpaDisplay: evaluated.gpaDisplay,
+             overallStatus: evaluated.overallStatus,
+             failedSubjects: evaluated.failedSubjects,
+             rank: evaluated.authorizedHistoricalRank,
            };
          });
 
@@ -181,9 +133,27 @@ export default function Result() {
          if (parsedData.length > 0) {
              setActiveTab(parsedData[parsedData.length - 1].examId || parsedData[parsedData.length - 1].examType);
          }
+
+         // Load authenticated bilingual publication notices (Nepali default + English translation)
+         try {
+           const noticeRes = await fetch(`/api/student/publication-notices${qs ? `?${qs}` : ''}`, {
+             headers: { Authorization: `Bearer ${idToken}` }
+           });
+           const noticeJson = await noticeRes.json().catch(() => ({}));
+           if (noticeRes.ok && noticeJson.success) {
+             if (noticeJson.school) setNoticeSchoolMeta(noticeJson.school);
+             setPublicationNotices(Array.isArray(noticeJson.notices) ? noticeJson.notices : []);
+           } else {
+             setPublicationNotices([]);
+           }
+         } catch (_) {
+           setPublicationNotices([]);
+         }
      } catch (err: any) {
          console.error("Error retrieving student results:", err);
          setResults([]);
+         setPublicationNotices([]);
+         setResultsError(err?.message || 'Unable to load published results. Please try again.');
      } finally {
          setLoading(false);
      }
@@ -221,9 +191,17 @@ export default function Result() {
                    uidToUse = urlStudentId;
                    setSearchStudentId(urlStudentId);
                } else if (role === 'student') {
-                   if (userData.children && userData.children.length > 0) {
+                   const siblingInfo = await fetchLinkedSiblingsForUser(user.uid);
+                   if (siblingInfo.siblings.length > 1) {
+                       setChildrenList(siblingInfo.siblings);
+                       const activeUid = selectedChildId || getActiveSiblingUid(user.uid, siblingInfo.siblings);
+                       if (!selectedChildId) {
+                           setSelectedChildId(activeUid);
+                       }
+                       uidToUse = activeUid;
+                   } else if (userData.children && userData.children.length > 0) {
                        setChildrenList(userData.children);
-                       const activeId = selectedChildId || userData.children[0].studentId;
+                       const activeId = selectedChildId || userData.children[0].uid || userData.children[0].studentId;
                        if (!selectedChildId) {
                            setSelectedChildId(activeId);
                        }
@@ -264,11 +242,28 @@ export default function Result() {
   }, [selectedChildId, urlStudentId, isAuthenticated, contextRole, contextProfile]);
 
   const handleChildChange = (childId: string) => {
+     const matched = childrenList.find((c: any) => (c.uid || c.studentId) === childId);
+     if (matched && matched.uid) {
+       setActiveSiblingChild(matched as SiblingChildSummary);
+     }
      setSelectedChildId(childId);
      setStudentId(childId);
      localStorage.setItem('studentId', childId);
      fetchResults(childId);
   };
+
+  useEffect(() => {
+    const handleSiblingSwitch = (e: Event) => {
+      const detail = (e as CustomEvent<SiblingChildSummary>).detail;
+      if (detail?.uid && detail.uid !== selectedChildId) {
+        setSelectedChildId(detail.uid);
+        setStudentId(detail.uid);
+        fetchResults(detail.uid);
+      }
+    };
+    window.addEventListener(SIBLING_SWITCH_EVENT, handleSiblingSwitch);
+    return () => window.removeEventListener(SIBLING_SWITCH_EVENT, handleSiblingSwitch);
+  }, [selectedChildId]);
 
   const handleAdminSearch = (e: React.FormEvent) => {
       e.preventDefault();
@@ -325,18 +320,9 @@ export default function Result() {
      setFilterExamType('ALL');
   };
 
-  const getGradeInfo = (obtained: number | "AB", full: number) => {
-     if (obtained === "AB") return { grade: "NG", gpa: 0, pass: false, text: "Absent" };
-     const pct = (obtained / full) * 100;
-     if (pct >= 90) return { grade: "A+", gpa: 4.0, pass: true, text: "Outstanding" };
-     if (pct >= 80) return { grade: "A", gpa: 3.6, pass: true, text: "Excellent" };
-     if (pct >= 70) return { grade: "B+", gpa: 3.2, pass: true, text: "Very Good" };
-     if (pct >= 60) return { grade: "B", gpa: 2.8, pass: true, text: "Good" };
-     if (pct >= 50) return { grade: "C+", gpa: 2.4, pass: true, text: "Satisfactory" };
-     if (pct >= 40) return { grade: "C", gpa: 2.0, pass: true, text: "Acceptable" };
-     if (pct >= 35) return { grade: "D", gpa: 1.6, pass: true, text: "Basic" }; 
-     return { grade: "NG", gpa: 0, pass: false, text: "Not Graded" };
-  };
+  const currentEvaluation = useMemo(() => {
+     return currentResult ? evaluateStudentResultCanonical(currentResult) : null;
+  }, [currentResult]);
 
   const chartData = useMemo(() => {
      if (!currentResult) return [];
@@ -389,21 +375,28 @@ export default function Result() {
      };
   }, [currentResult]);
 
+  useEffect(() => {
+    let cancelled = false;
+    getDoc(doc(db, 'settings', 'result_template'))
+      .then((snap) => {
+        if (!cancelled && snap.exists()) setActiveTemplate(snap.data());
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   const downloadPDFReport = async () => {
-      if (!pdfRef.current || !currentResult) return;
+      if (!currentResult || generatingPdf) return;
       setGeneratingPdf(true);
-      
+      setPdfError(null);
       try {
-          await new Promise(r => setTimeout(r, 300));
-          const canvas = await toCanvas(pdfRef.current, { pixelRatio: 2 });
-          const imgData = canvas.toDataURL('image/png');
-          const pdf = new jsPDF('p', 'mm', 'a4');
-          const pdfWidth = pdf.internal.pageSize.getWidth();
-          const pdfHeight = (canvas.height * pdfWidth) / canvas.width;
-          pdf.addImage(imgData, 'PNG', 0, 0, pdfWidth, pdfHeight);
+          const pdf = await buildReportCardPdfAsync(currentResult, activeTemplate);
           pdf.save(`${currentResult.studentName}_${currentResult.examType}_ReportCard.pdf`);
-      } catch (err) {
+      } catch (err: any) {
           console.error("PDF generation failed:", err);
+          setPdfError(`Could not generate report card PDF: ${err?.message || 'Please retry.'}`);
       } finally {
           setGeneratingPdf(false);
       }
@@ -411,114 +404,311 @@ export default function Result() {
 
    const downloadClassResultExcel = async () => {
       if (!currentResult) return;
-      try {
-         const summariesSnap = await getDocs(query(collection(db, 'resultSummary'), where('examId', '==', currentResult.examId)));
-         const resultsSnap = await getDocs(query(collection(db, 'results'), where('examId', '==', currentResult.examId)));
-         
-         const resultsByStudent: Record<string, any> = {};
-         resultsSnap.forEach(doc => {
-            const data = doc.data();
-            if (!resultsByStudent[data.studentId]) resultsByStudent[data.studentId] = {};
-            resultsByStudent[data.studentId][data.subject] = data.marks;
-         });
+      await runGuardedExportAction(
+         {
+            isLocked: () => exportingExcel || exportingClassPdf,
+            setLoading: setExportingExcel,
+            setFeedback: setExportFeedback,
+         },
+         async () => {
+            const summariesSnap = await getDocs(query(collection(db, 'resultSummary'), where('examId', '==', currentResult.examId)));
+            if (summariesSnap.empty) {
+               throw new Error('No published class records found for this examination.');
+            }
+            const resultsSnap = await getDocs(query(collection(db, 'results'), where('examId', '==', currentResult.examId)));
 
-         const excelData = summariesSnap.docs.map(doc => {
-             const data = doc.data();
-             return {
-                 "Student ID": data.studentId,
-                 "Student Name": data.studentName,
-                 "Class": data.class,
-                 "Total Marks": data.total,
-                 "Percentage": data.percentage,
-                 "GPA": data.gpa,
-                 "Grade": data.grade,
-                 "Rank": data.rank,
-                 ...resultsByStudent[data.studentId]
-             };
-         });
-         
-         excelData.sort((a, b) => (a.Rank || 999) - (b.Rank || 999));
+            const resultsByStudent: Record<string, any> = {};
+            resultsSnap.forEach(docSnap => {
+               const data = docSnap.data();
+               if (!resultsByStudent[data.studentId]) resultsByStudent[data.studentId] = {};
+               resultsByStudent[data.studentId][data.subject] = data.marks;
+            });
 
-         // Prepare columns for exportToExcel
-         const columns = [
-            { header: 'Student ID', key: 'Student ID', width: 15 },
-            { header: 'Student Name', key: 'Student Name', width: 25 },
-            { header: 'Class', key: 'Class', width: 15 },
-            { header: 'Total Marks', key: 'Total Marks', width: 15 },
-            { header: 'Percentage', key: 'Percentage', width: 15 },
-            { header: 'GPA', key: 'GPA', width: 15 },
-            { header: 'Grade', key: 'Grade', width: 15 },
-            { header: 'Rank', key: 'Rank', width: 15 },
-         ];
+            const excelData = summariesSnap.docs.map(dSnap => {
+               const data = dSnap.data();
+               const isNg = data.resultStatus === 'NG' || data.isNg === true || data.grade === 'NG';
+               const row: Record<string, any> = {
+                  "Student ID": data.studentId,
+                  "Student Name": data.studentName,
+                  "Class": data.class,
+                  "Total Marks": data.total ?? data.totalMarks ?? '-',
+                  "Percentage": isNg ? '-' : (typeof data.percentage === 'number' ? Number(data.percentage.toFixed(2)) : '-'),
+                  "GPA": isNg ? '-' : (data.gpa !== null && data.gpa !== undefined ? Number(data.gpa).toFixed(2) : '-'),
+                  "Grade": isNg ? 'NG' : (data.grade || '-'),
+                  ...resultsByStudent[data.studentId]
+               };
+               if (data.rankAuthorized !== false && Number(data.rank) > 0) {
+                  row["Rank"] = data.rank;
+               }
+               return row;
+            });
 
-         // Add dynamic subject columns
-         if (excelData.length > 0) {
-            const firstStudent = excelData[0];
-            const baseKeys = ['Student ID', 'Student Name', 'Class', 'Total Marks', 'Percentage', 'GPA', 'Grade', 'Rank'];
-             Object.keys(firstStudent).forEach(key => {
-                 if (!baseKeys.includes(key)) {
+            const hasHistoricalRank = excelData.some(r => Number(r.Rank) > 0);
+            if (hasHistoricalRank) {
+               excelData.sort((a, b) => (a.Rank || 999) - (b.Rank || 999));
+            }
+
+            const columns = [
+               { header: 'Student ID', key: 'Student ID', width: 15 },
+               { header: 'Student Name', key: 'Student Name', width: 25 },
+               { header: 'Class', key: 'Class', width: 15 },
+               { header: 'Total Marks', key: 'Total Marks', width: 15 },
+               { header: 'Percentage', key: 'Percentage', width: 15 },
+               { header: 'GPA', key: 'GPA', width: 15 },
+               { header: 'Grade', key: 'Grade', width: 15 },
+               ...(hasHistoricalRank ? [{ header: 'Rank', key: 'Rank', width: 15 }] : []),
+            ];
+
+            if (excelData.length > 0) {
+               const firstStudent = excelData[0];
+               const baseKeys = ['Student ID', 'Student Name', 'Class', 'Total Marks', 'Percentage', 'GPA', 'Grade', 'Rank'];
+               Object.keys(firstStudent).forEach(key => {
+                  if (!baseKeys.includes(key)) {
                      columns.push({ header: key, key: key, width: 20 });
-                 }
-             });
-         }
+                  }
+               });
+            }
 
-         const { exportToExcel } = await import('../lib/excelExport');
-         await exportToExcel(`Class_${currentResult.class}_${currentResult.examType}_Results`, `Class ${currentResult.class} | ${currentResult.examType} Results`, columns, excelData);
-      } catch (err: any) {
-         console.error("Error downloading excel", err);
-         if (err.message.includes("permission")) {
-             alert("Permission Denied: You must be an admin to download class results.");
-         }
-      }
+            const { exportToExcel } = await import('../lib/excelExport');
+            await exportToExcel(`Class_${currentResult.class}_${currentResult.examType}_Results`, `Class ${currentResult.class} | ${currentResult.examType} Results`, columns, excelData);
+            return `Downloaded Class ${currentResult.class} (${currentResult.examType}) Excel sheet.`;
+         },
+         'Could not export class Excel sheet',
+         'excel'
+      );
    };
 
    const downloadClassResultPDF = async () => {
       if (!currentResult) return;
-      try {
-         const summariesSnap = await getDocs(query(collection(db, 'resultSummary'), where('examId', '==', currentResult.examId)));
-         
-         const pdfData = summariesSnap.docs.map(doc => doc.data());
-         pdfData.sort((a, b) => (a.rank || 999) - (b.rank || 999));
+      await runGuardedExportAction(
+         {
+            isLocked: () => exportingExcel || exportingClassPdf,
+            setLoading: setExportingClassPdf,
+            setFeedback: setExportFeedback,
+         },
+         async () => {
+            const summariesSnap = await getDocs(query(collection(db, 'resultSummary'), where('examId', '==', currentResult.examId)));
+            if (summariesSnap.empty) {
+               throw new Error('No published class records found for this examination.');
+            }
 
-         const columns = ['Rank', 'Student ID', 'Name', 'Class', 'Total', 'Pct', 'GPA', 'Grade'];
-         const body = pdfData.map(s => [
-             s.rank || '-',
-             s.studentId || '-',
-             s.studentName || '-',
-             s.class || '-',
-             `${s.total}/${s.fullTotal}`,
-             `${s.percentage?.toFixed(1)}%`,
-             s.gpa || '-',
-             s.grade || '-'
-         ]);
+            const pdfData = summariesSnap.docs.map(dSnap => dSnap.data());
+            const hasHistoricalRank = pdfData.some(s => s.rankAuthorized !== false && Number(s.rank) > 0);
+            if (hasHistoricalRank) {
+               pdfData.sort((a, b) => (a.rank || 999) - (b.rank || 999));
+            }
 
-         const { exportToPDF } = await import('../lib/pdfExport');
-         await exportToPDF(`Class ${currentResult.class} | ${currentResult.examType} Results`, columns, body, `Class_${currentResult.class}_${currentResult.examType}_Results`, true);
-      } catch (err: any) {
-         console.error("Error downloading class PDF", err);
-         if (err.message.includes("permission")) {
-             alert("Permission Denied: You must be an admin to download class results.");
-         }
-      }
+            const columns = hasHistoricalRank
+               ? ['Rank', 'Student ID', 'Name', 'Class', 'Total', 'Pct', 'GPA', 'Grade']
+               : ['Student ID', 'Name', 'Class', 'Total', 'Pct', 'GPA', 'Grade'];
+            const body = pdfData.map(s => {
+               const isNg = s.resultStatus === 'NG' || s.isNg === true || s.grade === 'NG';
+               const totalVal = s.total ?? s.totalMarks ?? '-';
+               const pctStr = isNg ? '-' : (typeof s.percentage === 'number' ? `${s.percentage.toFixed(1)}%` : '-');
+               const gpaStr = isNg ? '-' : (s.gpa !== null && s.gpa !== undefined ? Number(s.gpa).toFixed(2) : '-');
+               const gradeStr = isNg ? 'NG' : (s.grade || '-');
+               const baseRow = [
+                  s.studentId || '-',
+                  s.studentName || '-',
+                  s.class || '-',
+                  `${totalVal}/${s.fullTotal ?? '-'}`,
+                  pctStr,
+                  gpaStr,
+                  gradeStr
+               ];
+               return hasHistoricalRank ? [s.rankAuthorized !== false && Number(s.rank) > 0 ? s.rank : '-', ...baseRow] : baseRow;
+            });
+
+            const { exportToPDF } = await import('../lib/pdfExport');
+            await exportToPDF(`Class ${currentResult.class} | ${currentResult.examType} Results`, columns, body, `Class_${currentResult.class}_${currentResult.examType}_Results`, true);
+            return `Downloaded Class ${currentResult.class} (${currentResult.examType}) PDF summary.`;
+         },
+         'Could not export class PDF',
+         'classPdf'
+      );
    };
 
+  const latestNotice = publicationNotices.length > 0 ? publicationNotices[0] : null;
+  const activeLocalized = latestNotice?.localizedNotice?.[noticeLang] || null;
+
   return (
-    <div className="flex flex-col gap-5 pb-20">
-      {childrenList.length > 1 && (
-         <div className="bg-white p-5 rounded-3xl border border-gray-100 flex flex-col sm:flex-row gap-4 items-center justify-between shadow-sm">
-            <div>
-               <h3 className="font-black text-gray-800 text-sm">Select Student Account</h3>
-               <p className="text-xs text-gray-500 font-semibold mt-0.5">Toggle between your linked children's report cards.</p>
+    <div className="flex flex-col gap-5 pb-20 max-w-full overflow-x-hidden">
+      {/* OFFICIAL BILINGUAL RESULT PUBLICATION NOTICE HEADER (Nepali Default / English via ?lang=en or Toggle) */}
+      {userRole !== 'guest' && (
+        <section
+          aria-label={noticeLang === 'ne' ? 'आधिकारिक परीक्षाफल सूचना' : 'Official Result Publication Notice'}
+          data-testid="official-publication-notice"
+          className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden"
+        >
+          <div className="bg-[#0B3D91] text-white px-4 sm:px-6 py-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
+              {!portalLogoFailed ? (
+                <img
+                  src={noticeSchoolMeta.logoUrl || '/logo.png'}
+                  alt={noticeLang === 'ne' ? `${noticeSchoolMeta.nameNe} लोगो` : `${noticeSchoolMeta.nameEn} Logo`}
+                  onError={() => setPortalLogoFailed(true)}
+                  className="w-11 h-11 rounded-full bg-white p-1 object-contain shrink-0 border border-white/30"
+                />
+              ) : (
+                <div className="w-11 h-11 rounded-full bg-white/15 border border-white/30 flex items-center justify-center font-black text-sm shrink-0">
+                  SA
+                </div>
+              )}
+              <div className="min-w-0">
+                <h1 className="text-base sm:text-lg font-black tracking-tight truncate">
+                  {noticeLang === 'ne' ? noticeSchoolMeta.nameNe : noticeSchoolMeta.nameEn}
+                </h1>
+                <p className="text-xs text-blue-100 truncate">
+                  {noticeLang === 'ne' ? noticeSchoolMeta.addressNe : noticeSchoolMeta.addressEn}
+                </p>
+              </div>
             </div>
-            <select 
-               value={selectedChildId} 
-               onChange={(e) => handleChildChange(e.target.value)}
-               className="border border-gray-200 px-4 py-2.5 rounded-xl text-sm bg-white font-bold text-gray-800 outline-none focus:ring-2 focus:ring-blue-500 w-full sm:w-auto min-w-[220px] shadow-sm cursor-pointer"
+
+            {/* Accessible Segmented Nepali / English Language Switcher */}
+            <div
+              className="inline-flex items-center bg-white/15 rounded-lg p-1 self-start sm:self-auto shrink-0"
+              role="group"
+              aria-label="Notice Language"
             >
-               {childrenList.map((c: any) => (
-                  <option key={c.studentId} value={c.studentId}>{c.name} (Class {c.class})</option>
-               ))}
-            </select>
+              <Globe className="w-3.5 h-3.5 text-blue-100 mx-1.5" />
+              <button
+                type="button"
+                data-testid="portal-lang-ne"
+                onClick={() => handleToggleNoticeLang('ne')}
+                className={`px-2.5 py-1 rounded-md text-xs font-bold transition-colors cursor-pointer ${
+                  noticeLang === 'ne' ? 'bg-white text-[#0B3D91]' : 'text-white hover:bg-white/10'
+                }`}
+              >
+                नेपाली
+              </button>
+              <button
+                type="button"
+                data-testid="portal-lang-en"
+                onClick={() => handleToggleNoticeLang('en')}
+                className={`px-2.5 py-1 rounded-md text-xs font-bold transition-colors cursor-pointer ${
+                  noticeLang === 'en' ? 'bg-white text-[#0B3D91]' : 'text-white hover:bg-white/10'
+                }`}
+              >
+                English
+              </button>
+            </div>
+          </div>
+
+          {activeLocalized && (
+            <div className="p-4 sm:p-6 space-y-4">
+              <div className="space-y-1.5">
+                <div className="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-1 rounded-md">
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  <span>
+                    {noticeLang === 'ne' ? 'परीक्षाफल प्रकाशित भएको आधिकारिक सूचना' : 'Official Examination Result Notice'}
+                  </span>
+                </div>
+                <p className="text-sm font-bold text-slate-900 pt-1" data-testid="portal-notice-greeting">
+                  {activeLocalized.greeting}
+                  {activeLocalized.salutation ? ` ${activeLocalized.salutation}` : ''}
+                </p>
+                <p className="text-xs sm:text-sm text-slate-700 leading-relaxed" data-testid="portal-notice-intro">
+                  {activeLocalized.introParagraph || activeLocalized.intro}
+                </p>
+              </div>
+
+              {Array.isArray(activeLocalized.rows || activeLocalized.children) &&
+                (activeLocalized.rows || activeLocalized.children).length > 0 && (
+                <div className="border border-slate-200 rounded-xl overflow-hidden">
+                  {/* Desktop Table */}
+                  <table className="hidden sm:table w-full text-left border-collapse text-xs sm:text-sm">
+                    <thead>
+                      <tr className="bg-slate-50 border-b border-slate-200 text-slate-700 font-bold">
+                        <th className="py-2.5 px-3.5">{noticeLang === 'ne' ? 'विद्यार्थीको नाम' : 'Student Name'}</th>
+                        <th className="py-2.5 px-3.5">{noticeLang === 'ne' ? 'कक्षा' : 'Class'}</th>
+                        <th className="py-2.5 px-3.5">{noticeLang === 'ne' ? 'परीक्षा' : 'Examination'}</th>
+                        <th className="py-2.5 px-3.5">{noticeLang === 'ne' ? 'शैक्षिक सत्र' : 'Academic Year'}</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200">
+                      {(activeLocalized.rows || activeLocalized.children).map((row: any, idx: number) => (
+                        <tr key={`${row.studentName}-${row.classDisplay || row.className}-${idx}`} className="bg-white">
+                          <td className="py-2.5 px-3.5 font-bold text-slate-900">{row.studentName}</td>
+                          <td className="py-2.5 px-3.5 text-slate-700">{row.classDisplay || row.className}</td>
+                          <td className="py-2.5 px-3.5 text-slate-700">{row.examDisplay || row.examName}</td>
+                          <td className="py-2.5 px-3.5 text-slate-700 tabular-nums">{row.academicYearDisplay || row.academicYear}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                  {/* Mobile Cards */}
+                  <div className="sm:hidden divide-y divide-slate-200">
+                    {(activeLocalized.rows || activeLocalized.children).map((row: any, idx: number) => (
+                      <div key={`${row.studentName}-m-${idx}`} className="p-3 bg-white space-y-1 text-xs">
+                        <div className="font-bold text-slate-900 text-sm">{row.studentName}</div>
+                        <div className="text-slate-600">
+                          {noticeLang === 'ne' ? 'कक्षा' : 'Class'}: <strong className="text-slate-800">{row.classDisplay || row.className}</strong>
+                        </div>
+                        <div className="text-slate-600">
+                          {noticeLang === 'ne' ? 'परीक्षा' : 'Exam'}: <strong className="text-slate-800">{row.examDisplay || row.examName}</strong>
+                        </div>
+                        <div className="text-slate-600">
+                          {noticeLang === 'ne' ? 'शैक्षिक सत्र' : 'Academic Year'}: <strong className="text-slate-800">{row.academicYearDisplay || row.academicYear}</strong>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {activeLocalized.closingParagraph && (
+                <p className="text-xs sm:text-sm text-slate-700 leading-relaxed">
+                  {activeLocalized.closingParagraph}
+                </p>
+              )}
+
+              <p className="text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 leading-relaxed">
+                {activeLocalized.privacyNote}
+              </p>
+            </div>
+          )}
+        </section>
+      )}
+
+      {childrenList.length > 1 && (
+         <div className="bg-white p-4 sm:p-5 rounded-2xl border border-blue-200 flex flex-col sm:flex-row gap-4 items-start sm:items-center justify-between shadow-sm">
+            <div className="flex items-center gap-3">
+               <div className="w-10 h-10 rounded-xl bg-blue-600 text-white flex items-center justify-center shrink-0">
+                 <Users className="w-5 h-5" />
+               </div>
+               <div>
+                 <h3 className="font-black text-slate-900 text-sm">Family Linked Sibling Switcher ({childrenList.length} Children)</h3>
+                 <p className="text-xs text-slate-500 font-semibold mt-0.5">Click any child below to view and download their individual terminal &amp; final report card.</p>
+               </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+               {childrenList.map((c: any) => {
+                  const targetId = c.uid || c.studentId;
+                  const displayStuId = c.studentId || c.uid;
+                  const displayClass = c.studentClass || c.class || '-';
+                  const isSelected = selectedChildId === targetId;
+                  return (
+                    <button
+                      key={targetId}
+                      type="button"
+                      onClick={() => handleChildChange(targetId)}
+                      className={`px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-2 transition-all cursor-pointer border ${
+                        isSelected
+                          ? 'bg-blue-600 text-white border-blue-600 shadow-sm'
+                          : 'bg-slate-50 hover:bg-blue-50 text-slate-700 border-slate-200'
+                      }`}
+                    >
+                      <ArrowRightLeft className="w-3.5 h-3.5 opacity-80" />
+                      <div className="text-left">
+                        <div className="leading-tight font-black">{c.name}</div>
+                        <div className={`text-[10px] font-mono ${isSelected ? 'text-blue-100' : 'text-slate-500'}`}>
+                          {displayStuId} • Class {displayClass}
+                        </div>
+                      </div>
+                    </button>
+                  );
+               })}
+            </div>
          </div>
       )}
       {(userRole === 'admin' || userRole === 'teacher') && (
@@ -637,6 +827,19 @@ export default function Result() {
                  ))}
               </div>
            </div>
+      ) : resultsError ? (
+          <div className="bg-red-50 rounded-3xl p-8 md:p-10 text-center shadow-sm border border-red-200 max-w-2xl mx-auto mt-8 space-y-3">
+             <AlertTriangle className="w-10 h-10 text-red-600 mx-auto" />
+             <h3 className="text-lg font-black text-red-900">Unable to load results</h3>
+             <p className="text-sm text-red-700 font-medium">{resultsError}</p>
+             <button
+               type="button"
+               onClick={() => fetchResults(lastTargetUid || studentId || auth.currentUser?.uid || '')}
+               className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-sm font-bold shadow-sm cursor-pointer"
+             >
+               <RotateCcw className="w-4 h-4" /> Retry Loading Results
+             </button>
+          </div>
       ) : !currentResult ? (
           <div className="bg-white rounded-3xl p-8 md:p-12 text-center shadow-sm border border-gray-100 max-w-2xl mx-auto mt-8">
              <div className="w-20 h-20 bg-primary rounded-full flex items-center justify-center mx-auto mb-4 border border-gray-100">
@@ -654,35 +857,52 @@ export default function Result() {
                <div className="flex-1 text-center md:text-left w-full">
                   <p className="text-xs font-bold text-gray-500 uppercase tracking-widest mb-1">{currentResult.examType} | Class {currentResult.class}</p>
                   <h2 className="text-2xl md:text-3xl font-black text-gray-900">{currentResult.studentName}</h2>
-                  <p className="text-sm font-bold text-gray-500 mt-2">Rank: 🏆 {currentResult.rank} </p>
+                  {currentEvaluation?.authorizedHistoricalRank && (
+                    <p className="text-sm font-bold text-gray-500 mt-2">Historical Rank: #{currentEvaluation.authorizedHistoricalRank}</p>
+                  )}
+                  {currentEvaluation?.isNg && currentEvaluation.failedSubjects.length > 0 && (
+                    <div className="mt-2.5 inline-flex flex-wrap items-center gap-1.5 px-3 py-1.5 rounded-xl bg-red-50 border border-red-200 text-xs font-bold text-red-700">
+                      <span>NG (Non-Graded) — Subjects Requiring Improvement:</span>
+                      <span>{currentEvaluation.failedSubjects.join(', ')}</span>
+                    </div>
+                  )}
                </div>
                
                <div className="flex flex-wrap justify-center gap-4 w-full md:w-auto">
                   <div className="bg-blue-50 px-5 py-3 rounded-2xl border border-blue-100 text-center flex-1 min-w-[120px]">
                      <p className="text-[10px] font-bold text-blue-400 uppercase tracking-widest mb-1">Total</p>
-                     <p className="text-2xl font-black text-blue-700">{currentResult.total}<span className="text-sm text-blue-400">/{currentResult.fullTotal}</span></p>
+                     <p className="text-2xl font-black text-blue-700">
+                       {currentEvaluation?.totalObtained ?? currentResult.total ?? 0}
+                       <span className="text-sm text-blue-400">/{currentEvaluation?.totalFullMarks ?? currentResult.fullTotal ?? 0}</span>
+                     </p>
                   </div>
                   <div className="bg-purple-50 px-5 py-3 rounded-2xl border border-purple-100 text-center flex-1 min-w-[120px]">
                      <p className="text-[10px] font-bold text-purple-400 uppercase tracking-widest mb-1">Percentage</p>
-                     <p className="text-2xl font-black text-purple-700">{currentResult.percentage.toFixed(1)}%</p>
+                     <p className="text-2xl font-black text-purple-700">
+                       {currentEvaluation?.isNg ? '-' : (currentEvaluation?.overallPercentage !== null && currentEvaluation?.overallPercentage !== undefined ? `${currentEvaluation.overallPercentage.toFixed(1)}%` : '-')}
+                     </p>
                   </div>
-                  <div className="bg-emerald-50 px-5 py-3 rounded-2xl border border-emerald-100 text-center flex-1 min-w-[120px]">
-                     <p className="text-[10px] font-bold text-emerald-500 uppercase tracking-widest mb-1">Grade</p>
-                     <p className="text-2xl font-black text-emerald-600">{currentResult.grade}</p>
+                  <div className={`px-5 py-3 rounded-2xl border text-center flex-1 min-w-[120px] ${currentEvaluation?.isNg ? 'bg-red-50 border-red-200' : 'bg-emerald-50 border-emerald-100'}`}>
+                     <p className={`text-[10px] font-bold uppercase tracking-widest mb-1 ${currentEvaluation?.isNg ? 'text-red-500' : 'text-emerald-500'}`}>Grade</p>
+                     <p className={`text-2xl font-black ${currentEvaluation?.isNg ? 'text-red-600' : 'text-emerald-600'}`}>
+                       {currentEvaluation?.overallGrade || '-'}
+                     </p>
                   </div>
                   <div className="bg-amber-50 px-5 py-3 rounded-2xl border border-amber-100 text-center flex-1 min-w-[120px]">
                      <p className="text-[10px] font-bold text-amber-500 uppercase tracking-widest mb-1">GPA</p>
                      <p className="text-2xl font-black text-amber-600">
-                        {(() => {
-                             const subjects = Object.values(currentResult.subjects) as any[];
-                             if (subjects.length === 0) return '0.0';
-                             const totalGpa = subjects.reduce((acc, marks) => acc + getGradeInfo(marks.obtained, marks.fullMarks).gpa, 0);
-                             return (totalGpa / subjects.length).toFixed(1);
-                        })()}
+                       {currentEvaluation?.gpaDisplay ?? '-'}
                      </p>
                   </div>
                </div>
             </div>
+
+            {currentEvaluation?.personalizedRemark && (
+              <div className="bg-amber-50/70 border border-amber-200 rounded-2xl px-5 py-3.5 text-sm text-amber-950">
+                <span className="text-xs uppercase tracking-wider text-amber-700 font-bold mr-2">Remark:</span>
+                <strong className="font-extrabold">{currentEvaluation.personalizedRemark}</strong>
+              </div>
+            )}
 
             {/* SUBJECT TABLE */}
             <div className="bg-white rounded-3xl shadow-sm border border-gray-100 overflow-hidden">
@@ -691,46 +911,61 @@ export default function Result() {
                     <thead className="text-primary border-b border-gray-100">
                       <tr>
                         <th className="p-4 font-black text-gray-600">Subject</th>
+                        <th className="p-4 font-black text-gray-600 text-center">Theory</th>
+                        <th className="p-4 font-black text-gray-600 text-center">Practical</th>
                         <th className="p-4 font-black text-gray-600 text-center">Full Marks</th>
                         <th className="p-4 font-black text-gray-600 text-center">Obtained</th>
                         <th className="p-4 font-black text-gray-600 text-center">Grade</th>
                         <th className="p-4 font-black text-gray-600 text-center">GPA</th>
-                        <th className="p-4 font-black text-gray-600">Pass/Fail</th>
+                        <th className="p-4 font-black text-gray-600">Status</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-gray-50">
-                      {Object.entries(currentResult.subjects).map(([subject, rawMarks]) => {
-                         const marks: any = rawMarks;
-                         const { grade, pass, gpa } = getGradeInfo(marks.obtained, marks.fullMarks);
-                         return (
-                            <tr key={subject} className="hover:bg-blue-50/20">
-                              <td className="p-4 font-bold text-gray-800">{subject}</td>
-                              <td className="p-4 text-center text-gray-500 font-medium">{marks.fullMarks}</td>
-                              <td className="p-4 text-center font-black text-gray-900">{marks.obtained}</td>
-                              <td className="p-4 text-center">
-                                 <span className={`px-2 py-1 rounded text-xs font-bold ${ grade.includes('A') ? 'bg-green-100 text-green-700' : grade.includes('B') ? 'bg-blue-100 text-blue-700' : grade.includes('C') ? 'bg-orange-100 text-orange-700' : 'bg-red-100 text-red-700' }`}>
-                                    {grade}
-                                 </span>
-                              </td>
-                              <td className="p-4 text-center font-bold text-gray-800">{gpa.toFixed(1)}</td>
-                              <td className="p-4 font-bold">
-                                 {pass ? <span className="text-green-600">✅ Pass</span> : <span className="text-red-600">❌ Fail</span>}
-                              </td>
-                            </tr>
-                         );
-                      })}
+                      {(currentEvaluation?.subjects || []).map((subEval) => (
+                        <tr key={subEval.subjectName} className="hover:bg-blue-50/20">
+                          <td className="p-4 font-bold text-gray-800">{subEval.subjectName}</td>
+                          <td className="p-4 text-center text-gray-700 font-medium">
+                            {subEval.hasTh ? (subEval.thMarks !== null && subEval.thMarks !== undefined ? `${subEval.thMarks} / ${subEval.thFullMarks}` : '-') : 'N/A'}
+                          </td>
+                          <td className="p-4 text-center text-gray-700 font-medium">
+                            {subEval.hasPr ? (subEval.prMarks !== null && subEval.prMarks !== undefined ? `${subEval.prMarks} / ${subEval.prFullMarks}` : '-') : 'N/A'}
+                          </td>
+                          <td className="p-4 text-center text-gray-500 font-medium">{subEval.totalFullMarks}</td>
+                          <td className="p-4 text-center font-black text-gray-900">{subEval.displayObtained}</td>
+                          <td className="p-4 text-center">
+                             <span className={`px-2 py-1 rounded text-xs font-bold ${ subEval.finalGrade === 'NG' ? 'bg-red-100 text-red-700' : subEval.finalGrade.includes('A') ? 'bg-green-100 text-green-700' : subEval.finalGrade.includes('B') ? 'bg-blue-100 text-blue-700' : subEval.finalGrade.includes('C') || subEval.finalGrade === 'D' ? 'bg-orange-100 text-orange-700' : 'bg-gray-100 text-gray-700' }`}>
+                                {subEval.finalGrade}
+                             </span>
+                          </td>
+                          <td className="p-4 text-center font-bold text-gray-800">{subEval.gradePointDisplay}</td>
+                          <td className="p-4 font-bold">
+                             {subEval.isMissing ? (
+                               <span className="text-gray-500">Incomplete</span>
+                             ) : subEval.passed ? (
+                               <span className="text-green-600">Pass</span>
+                             ) : (
+                               <span className="text-red-600">NG / Fail</span>
+                             )}
+                          </td>
+                        </tr>
+                      ))}
                       <tr className="text-primary font-black text-gray-900 border-t-2 border-gray-200">
                          <td className="p-4 uppercase">TOTAL</td>
-                         <td className="p-4 text-center">{currentResult.fullTotal}</td>
-                         <td className="p-4 text-center">{currentResult.total}</td>
-                         <td className="p-4 text-center">{currentResult.grade}</td>
-                         <td className="p-4 text-center text-primary">{(() => {
-                             const subjects = Object.values(currentResult.subjects) as any[];
-                             if (subjects.length === 0) return '0.0';
-                             const totalGpa = subjects.reduce((acc, marks) => acc + getGradeInfo(marks.obtained, marks.fullMarks).gpa, 0);
-                             return (totalGpa / subjects.length).toFixed(1);
-                         })()}</td>
-                         <td className="p-4">{currentResult.percentage >= 40 ? 'PASSED ✅' : 'FAILED ❌'}</td>
+                         <td className="p-4 text-center">-</td>
+                         <td className="p-4 text-center">-</td>
+                         <td className="p-4 text-center">{currentEvaluation?.totalFullMarks ?? currentResult.fullTotal ?? 0}</td>
+                         <td className="p-4 text-center">{currentEvaluation?.totalObtained ?? currentResult.total ?? 0}</td>
+                         <td className="p-4 text-center">{currentEvaluation?.overallGrade || '-'}</td>
+                         <td className="p-4 text-center text-primary">{currentEvaluation?.gpaDisplay ?? '-'}</td>
+                         <td className="p-4">
+                           {currentEvaluation?.isPassed ? (
+                             <span className="text-green-700">PASSED</span>
+                           ) : currentEvaluation?.isNg ? (
+                             <span className="text-red-600">NG / FAIL</span>
+                           ) : (
+                             <span className="text-gray-500">INCOMPLETE</span>
+                           )}
+                         </td>
                       </tr>
                     </tbody>
                   </table>
@@ -868,52 +1103,67 @@ export default function Result() {
                         
                         if (!examA || !examB) return null;
 
-                        const gpaA = Number(examA.gpa) || 0;
-                        const gpaB = Number(examB.gpa) || 0;
-                        const gpaDiff = gpaB - gpaA;
+                        const evalA = evaluateStudentResultCanonical(examA);
+                        const evalB = evaluateStudentResultCanonical(examB);
 
-                        const pctA = examA.percentage || 0;
-                        const pctB = examB.percentage || 0;
-                        const pctDiff = pctB - pctA;
+                        const gpaA = evalA.overallGpa;
+                        const gpaB = evalB.overallGpa;
+                        const gpaDiff = gpaA !== null && gpaB !== null ? gpaB - gpaA : null;
 
-                        const rankA = examA.rank || 0;
-                        const rankB = examB.rank || 0;
-                        const rankDiff = rankA - rankB; 
+                        const pctA = evalA.overallPercentage;
+                        const pctB = evalB.overallPercentage;
+                        const pctDiff = pctA !== null && pctB !== null ? pctB - pctA : null;
+
+                        const rankA = evalA.authorizedHistoricalRank;
+                        const rankB = evalB.authorizedHistoricalRank;
+                        const rankDiff = rankA !== null && rankB !== null ? rankA - rankB : null;
 
                         return (
                            <div className="space-y-5 pt-2">
-                              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                              <div className={`grid grid-cols-1 ${rankA || rankB ? 'sm:grid-cols-3' : 'sm:grid-cols-2'} gap-4`}>
                                  <div className="bg-gray-50/50 p-4 rounded-2xl border border-gray-100 flex flex-col justify-between">
                                     <span className="text-[10px] font-black uppercase tracking-widest text-gray-400">GPA Transition</span>
                                     <div className="flex items-baseline justify-between mt-2">
-                                       <span className="text-lg font-black text-gray-900">{gpaA.toFixed(2)} → {gpaB.toFixed(2)}</span>
-                                       <span className={`text-[10px] font-black px-2 py-0.5 rounded-lg ${gpaDiff >= 0 ? 'bg-green-100 text-green-700' : 'bg-red-100 text-red-700'}`}>
-                                          {gpaDiff >= 0 ? `+${gpaDiff.toFixed(2)}` : gpaDiff.toFixed(2)}
-                                       </span>
+                                       <span className="text-lg font-black text-gray-900">{evalA.gpaDisplay} → {evalB.gpaDisplay}</span>
+                                       {gpaDiff !== null ? (
+                                         <span className={`text-[10px] font-black px-2 py-0.5 rounded-lg ${gpaDiff >= 0 ? 'bg-green-100 text-green-700' : 'bg-red-100 text-red-700'}`}>
+                                            {gpaDiff >= 0 ? `+${gpaDiff.toFixed(2)}` : gpaDiff.toFixed(2)}
+                                         </span>
+                                       ) : (
+                                         <span className="text-[10px] text-gray-400 font-bold">-</span>
+                                       )}
                                     </div>
                                  </div>
                                  <div className="bg-gray-50/50 p-4 rounded-2xl border border-gray-100 flex flex-col justify-between">
                                     <span className="text-[10px] font-black uppercase tracking-widest text-gray-400">Percentage Shift</span>
                                     <div className="flex items-baseline justify-between mt-2">
-                                       <span className="text-lg font-black text-gray-900">{pctA.toFixed(1)}% → {pctB.toFixed(1)}%</span>
-                                       <span className={`text-[10px] font-black px-2 py-0.5 rounded-lg ${pctDiff >= 0 ? 'bg-green-100 text-green-700' : 'bg-red-100 text-red-700'}`}>
-                                          {pctDiff >= 0 ? `+${pctDiff.toFixed(1)}%` : `${pctDiff.toFixed(1)}%`}
+                                       <span className="text-lg font-black text-gray-900">
+                                         {pctA !== null ? `${pctA.toFixed(1)}%` : '-'} → {pctB !== null ? `${pctB.toFixed(1)}%` : '-'}
                                        </span>
-                                    </div>
-                                 </div>
-                                 <div className="bg-gray-50/50 p-4 rounded-2xl border border-gray-100 flex flex-col justify-between">
-                                    <span className="text-[10px] font-black uppercase tracking-widest text-gray-400">Class Rank Standing</span>
-                                    <div className="flex items-baseline justify-between mt-2">
-                                       <span className="text-lg font-black text-gray-900">Rank #{rankA || '-'} → #{rankB || '-'}</span>
-                                       {rankA && rankB ? (
-                                          <span className={`text-[10px] font-black px-2 py-0.5 rounded-lg ${rankDiff >= 0 ? 'bg-green-100 text-green-700' : 'bg-red-100 text-red-700'}`}>
-                                             {rankDiff >= 0 ? `▲ Improved by ${rankDiff}` : `▼ Dropped by ${Math.abs(rankDiff)}`}
-                                          </span>
+                                       {pctDiff !== null ? (
+                                         <span className={`text-[10px] font-black px-2 py-0.5 rounded-lg ${pctDiff >= 0 ? 'bg-green-100 text-green-700' : 'bg-red-100 text-red-700'}`}>
+                                            {pctDiff >= 0 ? `+${pctDiff.toFixed(1)}%` : `${pctDiff.toFixed(1)}%`}
+                                         </span>
                                        ) : (
-                                          <span className="text-[10px] text-gray-400 font-bold">N/A</span>
+                                         <span className="text-[10px] text-gray-400 font-bold">-</span>
                                        )}
                                     </div>
                                  </div>
+                                 {(rankA || rankB) && (
+                                   <div className="bg-gray-50/50 p-4 rounded-2xl border border-gray-100 flex flex-col justify-between">
+                                      <span className="text-[10px] font-black uppercase tracking-widest text-gray-400">Historical Rank Standing</span>
+                                      <div className="flex items-baseline justify-between mt-2">
+                                         <span className="text-lg font-black text-gray-900">Rank #{rankA ?? '-'} → #{rankB ?? '-'}</span>
+                                         {rankDiff !== null ? (
+                                            <span className={`text-[10px] font-black px-2 py-0.5 rounded-lg ${rankDiff >= 0 ? 'bg-green-100 text-green-700' : 'bg-red-100 text-red-700'}`}>
+                                               {rankDiff >= 0 ? `Improved by ${rankDiff}` : `Dropped by ${Math.abs(rankDiff)}`}
+                                            </span>
+                                         ) : (
+                                            <span className="text-[10px] text-gray-400 font-bold">-</span>
+                                         )}
+                                      </div>
+                                   </div>
+                                 )}
                               </div>
 
                               <div className="border border-gray-100 rounded-2xl overflow-hidden">
@@ -923,21 +1173,22 @@ export default function Result() {
                                     <span className="text-center">{examB.examType}</span>
                                  </div>
                                  <div className="divide-y divide-gray-50 text-xs font-semibold text-gray-700">
-                                    {Object.keys(examB.subjects).map(sub => {
-                                       const marksA = examA.subjects[sub]?.obtained;
-                                       const marksB = examB.subjects[sub]?.obtained;
+                                    {Object.keys(examB.subjects || {}).map(sub => {
+                                       const marksA = examA.subjects?.[sub]?.obtained;
+                                       const marksB = examB.subjects?.[sub]?.obtained;
 
-                                       const numA = marksA === 'AB' ? 0 : Number(marksA) || 0;
-                                       const numB = marksB === 'AB' ? 0 : Number(marksB) || 0;
-                                       const delta = numB - numA;
+                                       const hasA = marksA !== undefined && marksA !== null && String(marksA) !== '';
+                                       const hasB = marksB !== undefined && marksB !== null && String(marksB) !== '';
+                                       const numericBoth = hasA && hasB && marksA !== 'AB' && marksB !== 'AB' && Number.isFinite(Number(marksA)) && Number.isFinite(Number(marksB));
+                                       const delta = numericBoth ? Number(marksB) - Number(marksA) : null;
 
                                        return (
                                           <div key={sub} className="p-4 grid grid-cols-4 items-center hover:bg-gray-50/30">
                                              <span className="col-span-2 font-bold text-gray-800">{sub}</span>
-                                             <span className="text-center text-gray-500 font-bold">{marksA || '-'}</span>
+                                             <span className="text-center text-gray-500 font-bold">{hasA ? String(marksA) : '-'}</span>
                                              <span className="text-center text-gray-900 font-black flex items-center justify-center gap-1.5">
-                                                {marksB || '-'}
-                                                {marksA && marksB && (
+                                                {hasB ? String(marksB) : '-'}
+                                                {delta !== null && (
                                                    <span className={`text-[10px] font-black ${delta >= 0 ? 'text-green-600' : 'text-red-500'}`}>
                                                       ({delta >= 0 ? `+${delta}` : delta})
                                                    </span>
@@ -1034,33 +1285,99 @@ export default function Result() {
             <div className="flex flex-col sm:flex-row justify-end mt-4 gap-3">
                {(userRole === 'admin' || userRole === 'teacher') && (
                  <div className="flex bg-white rounded-xl shadow-sm border border-gray-200 overflow-hidden">
-                   <button onClick={downloadClassResultExcel} className="text-gray-700 bg-white px-4 py-3 font-bold flex items-center justify-center gap-2 transition-all hover:bg-gray-50 border-r border-gray-200">
-                     <Download className="w-4 h-4 text-green-600" />
-                     Class Result (Excel)
+                   <button
+                     type="button"
+                     onClick={downloadClassResultExcel}
+                     disabled={exportingExcel || exportingClassPdf}
+                     aria-busy={exportingExcel}
+                     className={`px-4 py-3 font-bold flex items-center justify-center gap-2 transition-all duration-150 border-r border-gray-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-emerald-600 ${
+                       exportingExcel || exportingClassPdf
+                         ? 'bg-gray-100 text-gray-400 cursor-not-allowed'
+                         : 'text-gray-700 bg-white hover:bg-emerald-50 hover:text-emerald-800 active:scale-[0.98] cursor-pointer'
+                     }`}
+                   >
+                     {exportingExcel ? <Loader2 className="w-4 h-4 animate-spin text-emerald-600" /> : <Download className="w-4 h-4 text-green-600" />}
+                     {exportingExcel ? 'Exporting Excel...' : 'Class Result (Excel)'}
                    </button>
-                   <button onClick={downloadClassResultPDF} className="text-gray-700 bg-white px-4 py-3 font-bold flex items-center justify-center gap-2 transition-all hover:bg-gray-50">
-                     <Download className="w-4 h-4 text-red-600" />
-                     Class Result (PDF)
+                   <button
+                     type="button"
+                     onClick={downloadClassResultPDF}
+                     disabled={exportingExcel || exportingClassPdf}
+                     aria-busy={exportingClassPdf}
+                     className={`px-4 py-3 font-bold flex items-center justify-center gap-2 transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-red-600 ${
+                       exportingExcel || exportingClassPdf
+                         ? 'bg-gray-100 text-gray-400 cursor-not-allowed'
+                         : 'text-gray-700 bg-white hover:bg-rose-50 hover:text-rose-800 active:scale-[0.98] cursor-pointer'
+                     }`}
+                   >
+                     {exportingClassPdf ? <Loader2 className="w-4 h-4 animate-spin text-red-600" /> : <Download className="w-4 h-4 text-red-600" />}
+                     {exportingClassPdf ? 'Exporting PDF...' : 'Class Result (PDF)'}
                    </button>
                  </div>
                )}
-               <button onClick={downloadPDFReport} disabled={generatingPdf} className={`text-white px-6 py-3 rounded-xl font-bold flex items-center justify-center gap-2 shadow-md transition-all active:scale-95 ${generatingPdf ? 'bg-gray-400 cursor-not-allowed' : 'bg-blue-600 hover:bg-blue-700'}`}>
+               <button
+                 type="button"
+                 onClick={downloadPDFReport}
+                 disabled={generatingPdf}
+                 aria-busy={generatingPdf}
+                 data-btn-variant="primary"
+                 className="erp-btn erp-btn-primary px-6 py-3 rounded-xl font-bold flex items-center justify-center gap-2"
+               >
                  {generatingPdf ? <Loader2 className="w-5 h-5 animate-spin" /> : <Download className="w-5 h-5" />}
-                 {generatingPdf ? 'Generating...' : '📄 Download My Report Card'}
+                 {generatingPdf ? 'Generating...' : 'Download My Report Card (PDF)'}
                </button>
             </div>
+            {exportFeedback && (
+              <div
+                role={exportFeedback.type === 'error' ? 'alert' : 'status'}
+                className={`mt-2 p-3 rounded-xl border text-xs font-bold flex items-center justify-between gap-3 ${
+                  exportFeedback.type === 'error'
+                    ? 'bg-red-50 border-red-200 text-red-700'
+                    : 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                }`}
+              >
+                <div className="flex items-center gap-2">
+                  {exportFeedback.type === 'error' ? (
+                    <AlertTriangle className="w-4 h-4 shrink-0 text-red-600" />
+                  ) : (
+                    <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600" />
+                  )}
+                  <span>{exportFeedback.message}</span>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  {exportFeedback.type === 'error' && exportFeedback.action && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        exportFeedback.action === 'excel'
+                          ? downloadClassResultExcel()
+                          : downloadClassResultPDF()
+                      }
+                      disabled={exportingExcel || exportingClassPdf}
+                      data-btn-variant="danger"
+                      className="erp-btn erp-btn-danger px-2.5 py-1 rounded-lg text-xs"
+                    >
+                      Retry
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setExportFeedback(null)}
+                    aria-label="Dismiss notification"
+                    className="p-1 rounded-lg hover:bg-black/5 transition-colors cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+            {pdfError && (
+              <div role="alert" className="mt-2 p-3 rounded-xl bg-red-50 border border-red-200 text-xs font-bold text-red-700 text-right">
+                {pdfError}
+              </div>
+            )}
           </>
       )}
-
-      {/* Hidden Print Container for PDF */}
-      <div style={{ position: 'absolute', top: '-9999px', left: '-9999px' }}>
-         {currentResult && (
-            <ReportCardTemplate 
-               ref={pdfRef} 
-               student={currentResult} 
-            />
-         )}
-      </div>
     </div>
   );
 }

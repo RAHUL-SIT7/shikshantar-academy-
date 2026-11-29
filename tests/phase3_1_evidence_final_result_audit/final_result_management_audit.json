@@ -1,0 +1,282 @@
+{
+  "auditTitle": "Final Result Management Module — Complete Implementation Audit",
+  "project": "Shikshantar Academy ERP",
+  "auditTimestampUtc": "2026-11-27T21:58:00Z",
+  "finalDecision": "CONDITIONALLY ACCEPTED — DOCUMENTED WORK REMAINS",
+  "readyToFreezeForFeeManagement": true,
+  "readyToFreezeCondition": "Result Management and Academic Promotion are functionally complete, secure, and verified across 99/99 functional, security, grading, PDF, browser E2E, and stress checks. Developer should commit this verified snapshot (including the post-Stage-14 React duplicate-key fix in src/components/admin/ResultTemplateDesigner.tsx) to Git to establish the locked baseline before beginning Fee Management.",
+  "productionReadinessStatement": "NOT DEPLOYED TO PRODUCTION AND NOT YET CLEARED FOR UNCONDITIONAL PRODUCTION CUTOVER. Production Firebase data, production Firestore rules, and deployments remain untouched. Controlled production deployment requires: (1) configuring mandatory production environment secrets (FIREBASE_SERVICE_ACCOUNT_KEY, CAPTCHA_HMAC_SECRET, DEVICE_SECURITY_SECRET, TURNSTILE_SECRET_KEY, VERCEL_ENV=production), (2) completing Stage 15 Devanagari OpenType GSUB/HarfBuzz shaping if accurate Nepali conjunct and pre-base i-matra rendering is required for production report cards, and (3) tracking documented non-blocking hardening items (firestore.rules L507 CEL simplification, dedicated JSON /api/health endpoint, and jspdf/nodemailer/dompurify dependency upgrades).",
+  "safetyCompliance": {
+    "gitInitializedOrModified": false,
+    "sourceCodeModifiedDuringAudit": false,
+    "firestoreRulesModified": false,
+    "packageJsonModified": false,
+    "productionDeployed": false,
+    "productionFirebaseTouched": false,
+    "feeManagementStarted": false,
+    "stage15Implemented": false,
+    "priorEvidencePreserved": true
+  },
+  "historicalStagesReview": [
+    {
+      "stage": "Stages 1–6 (RBAC & Core Result Workflows)",
+      "status": "PASS",
+      "verifiedCounts": "42 / 42 PASS in suite1_rbac_workflow.json (29 core baseline items counted in Stage 10 ledger)",
+      "evidencePath": "tests/phase3_1_evidence_20261126_1257/suite1_rbac_workflow.json"
+    },
+    {
+      "stage": "Stage 7A (Admin Browser E2E)",
+      "status": "PASS",
+      "verifiedCounts": "10 / 10 PASS",
+      "evidencePath": "tests/phase3_1_evidence_20261126_1308/stage7a_admin_report.json"
+    },
+    {
+      "stage": "Stage 7B (Teacher Browser E2E)",
+      "status": "PASS",
+      "verifiedCounts": "14 / 14 PASS",
+      "evidencePath": "tests/phase3_1_evidence_20261126_1955/stage7b_teachers_report.json"
+    },
+    {
+      "stage": "Stage 7C (Student Browser E2E)",
+      "status": "PASS",
+      "verifiedCounts": "14 / 14 PASS",
+      "evidencePath": "tests/phase3_1_evidence_20261126_2040/stage7c_students_report.json"
+    },
+    {
+      "stage": "Stage 8 (Multi-Teacher Notifications)",
+      "status": "PASS",
+      "verifiedCounts": "26 / 26 PASS",
+      "evidencePath": "tests/phase3_1_evidence_20261126_2102/stage8_notifications_report.json"
+    },
+    {
+      "stage": "Stage 9 (4-Exam PDF Visual Inspection)",
+      "status": "PASS",
+      "verifiedCounts": "14 / 14 PASS",
+      "evidencePath": "tests/phase3_1_evidence_20261126_2156/stage9_pdf_inspection_report.json"
+    },
+    {
+      "stage": "Stage 10 (Security & Readiness Ledger)",
+      "status": "PASS",
+      "verifiedCounts": "32 / 32 PASS (139 / 139 consolidated Stages 1–10)",
+      "evidencePath": "tests/phase3_1_evidence_20261127_111415_stage10/stage10_security_readiness_report.json"
+    },
+    {
+      "stage": "Stage 11 (Full System Regression — Pre-Scope Lock)",
+      "status": "PARTIAL (NON-RESULT EXCLUSIONS & OUT-OF-SCOPE DEFECT)",
+      "verifiedCounts": "37 / 40 PASS, 1 NOT TESTED (S11-ATT-01 excluded Attendance), 1 BLOCKED (S11-RES-04 excluded Excel Upload), 1 FAIL (S11-FEE-05 out-of-scope Salary/Fee data integrity defect)",
+      "evidencePath": "tests/phase3_1_evidence_20261127T144253Z_stage11/stage11_full_regression_report.json"
+    },
+    {
+      "stage": "Stage 12 (Result Lock & Academic Promotion Safety)",
+      "status": "PASS",
+      "verifiedCounts": "45 / 45 PASS",
+      "evidencePath": "tests/phase3_1_evidence_20261127T175605Z_stage12/stage12_result_acceptance_report.json"
+    },
+    {
+      "stage": "Stage 13 (Independent Adversarial Audit — Pre-Remediation)",
+      "status": "CONDITIONALLY ACCEPTED (3 DEFECTS FOUND)",
+      "verifiedCounts": "44 / 47 PASS, 3 FAIL (S13-STRESS-07 duplicate roll, S13-PDF-01 long name overflow, S13-PDF-02 Devanagari WinAnsi corruption) + 45 / 45 Stage 12",
+      "evidencePath": "tests/phase3_1_evidence_20261127T185145Z_stage13/stage13_adversarial_audit_report.json"
+    },
+    {
+      "stage": "Stage 13A (Targeted Remediation & Final Acceptance Lock)",
+      "status": "ACCEPTED",
+      "verifiedCounts": "47 / 47 Stage 13 + 8 / 8 Stage 13A + 45 / 45 Stage 12 = 100 / 100 PASS",
+      "evidencePath": "tests/phase3_1_evidence_20261127T194203Z_stage13a/FINAL_ACCEPTANCE_SUMMARY.md"
+    },
+    {
+      "stage": "Stage 14 (Production Readiness Audit & Isolated Rehearsal)",
+      "status": "CONDITIONALLY READY",
+      "verifiedCounts": "25 PASS, 6 WARN, 0 FAIL + 100 / 100 Phase 6 regression",
+      "evidencePath": "tests/phase3_1_evidence_stage14/stage14_production_readiness_report.json"
+    },
+    {
+      "stage": "Stage 15 (Devanagari OpenType Shaping — Separate Pending Task)",
+      "status": "BLOCKED (NO .git REPOSITORY IN WORKSPACE)",
+      "verifiedCounts": "Blocked at Phase 1 branch/worktree gate; 0 source edits",
+      "evidencePath": "tests/phase3_1_evidence_stage15/stage15_devanagari_shaping_report.json"
+    }
+  ],
+  "moduleVerification": {
+    "adminModule": {
+      "status": "PASS",
+      "verifiedAreas": [
+        "Exam initialization & resumption (/api/exams/initialize-or-resume, server.ts:2277) with Bikram Sambat year validation (2040-2099, active-year policy) and terminal types (FIRST_TERMINAL, SECOND_TERMINAL, THIRD_TERMINAL, FINAL).",
+        "Class/section & subject configuration (/api/exams/update-subject-config, server.ts:2721) with Theory/Practical full marks and 35% pass thresholds.",
+        "Result preparation & roster loading (/api/exams/authorized-roster, /api/exams/progress-monitoring, ResultPreparationTab.tsx) displaying incomplete vs submitted subjects and validating invalid/missing marks.",
+        "Approval & Publication lifecycle: /api/results/approve-exam (server.ts:4727) enforces completeness and explicitly sets published: false; /api/results/publish (server.ts:4817) requires Admin auth, freezes active templateSnapshot, and recomputes authoritative Nepal CDC grades; /api/results/unpublish (server.ts:5143) enforces mandatory >=10-char audit reason and cascades published: false across exams/resultSummary/results/results_secure.",
+        "Correction & republication workflow (/api/results/review-subject, audit_logs, teacher notifications) verified.",
+        "Result Template Designer & activation (/api/templates/activate, server.ts:5755; ResultTemplateDesigner.tsx; ReportCardTemplate.tsx:21 preferring immutable templateSnapshot over live template so historical reports remain unchanged)."
+      ]
+    },
+    "teacherModule": {
+      "status": "PASS",
+      "verifiedAreas": [
+        "Class Teacher & Subject Teacher scoped authorization enforced on /api/exams/authorized-roster, /api/results/save-marks (server.ts:3590), and /api/results/submit-subject (server.ts:4384).",
+        "Unassigned class and unassigned subject mutations rejected HTTP 403.",
+        "Distinct preservation of numeric 0, 'AB', and missing/null marks with reload persistence and rejection of negative, overflowing, non-numeric, or simultaneous numeric+AB inputs.",
+        "Multi-teacher subject submission completion transitions exam to READY FOR REVIEW and triggers Admin notification.",
+        "Correction request handling verified; teachers strictly blocked from approving, publishing, or unpublishing exams (HTTP 403 / Firestore PERMISSION_DENIED)."
+      ]
+    },
+    "studentModule": {
+      "status": "PASS",
+      "verifiedAreas": [
+        "Student authentication & own published result retrieval via /api/student/published-results (server.ts:5319) and src/pages/Result.tsx.",
+        "Draft and Approved-but-unpublished exams remain strictly hidden.",
+        "Cross-student access, URL ?studentId= tampering, API parameter manipulation (HTTP 403), and direct Firestore client-SDK peer reads on results_secure/results/resultSummary all blocked.",
+        "Historical result retrieval with frozen templateSnapshot and preserved authorized historical rank verified.",
+        "Canonical GPA/percentage display on PASS, NG display ('-' GPA/percentage) with failedSubjects notice, live browser PDF download, and desktop (1440x900) / mobile (390x844) responsiveness verified."
+      ]
+    },
+    "nepalCdcGrading": {
+      "status": "PASS",
+      "sourceFiles": [
+        "src/lib/nepalGradingEngine.ts",
+        "src/lib/canonicalResultEvaluator.ts"
+      ],
+      "verifiedRules": [
+        "Independent 35% Theory and Practical pass thresholds when both components are configured (computeMinPassMarks + calculateSubjectResult lines 339-376).",
+        "Below 35% in either Theory or Practical produces subject NG; any subject NG yields overallStatus='NG', overallGrade='NG', overallGpa=null ('-'), overallPercentage=null ('-'), and populates failedSubjects.",
+        "Numeric 0, 'AB', missing/null, N/A, and invalid inputs handled distinctly (validateMarkValue lines 92-175).",
+        "Negative, overflowing, and non-numeric marks explicitly rejected.",
+        "No fabricated ranks; authorizedHistoricalRank preserved only when stored > 0 and rankAuthorized !== false.",
+        "Unweighted Nepal CDC GPA computed strictly for complete passing results."
+      ]
+    },
+    "academicPromotion": {
+      "status": "PASS",
+      "sourceFiles": [
+        "server.ts:5813-6230 (/api/academic/execute-promotion)",
+        "src/lib/academicPromotionEngine.ts",
+        "src/components/admin/AcademicPromotionTab.tsx"
+      ],
+      "verifiedRules": [
+        "Supported class transitions (Play Group -> Nursery -> ... -> Class 10 -> Graduated) and outcomes (PROMOTED, RETAINED, TRANSFERRED, GRADUATED, INACTIVE).",
+        "Bikram Sambat forward-only validation (rejecting same-year, backward, AD/invalid, and archived/inactive source years).",
+        "Strict normalized role === 'student' identity check rejecting Admin/Teacher/missing/deleted accounts.",
+        "Atomic Firestore transaction with deterministic per-student-year lock (student_enrollment_locks/{targetBsYear}_{studentUid}) ensuring retry idempotency and concurrent race safety.",
+        "Transactional target roll uniqueness across both student_enrollment_roll_locks and full target-year student_enrollments scan (ignoring GRADUATED/TRANSFERRED/INACTIVE records).",
+        "Permanent Student ID, EMIS number, immutable source-year enrollment snapshots, and historical published results preserved across promotion and verified after fresh sessions and backup/restore drills."
+      ]
+    },
+    "securityAndDataIntegrity": {
+      "status": "PASS WITH KNOWN WARNINGS",
+      "verifiedControls": [
+        "Server-side Bearer ID token verification (verifyUserAuth, requireAdminAuth) against authoritative active Firestore user docs.",
+        "Role-based authorization and teacher assignment scoping on all result/exam/promotion endpoints.",
+        "Per-route rateLimiter middleware on all /api/* endpoints (note: in-memory Map per instance).",
+        "Server-side Admin SDK transactions for approval, publication, unpublication, template activation, and promotion with immutable audit_logs entries.",
+        "Student record isolation across API and Firestore rules; deterministic enrollment & roll locks."
+      ],
+      "knownWarnings": [
+        "firestore.rules L507 (/exams/{examId} allow update): Invokes isAdmin() 5x and isAuthorizedTeacherForClass() 1x inside multi-branch OR expressions, hitting Firestore's 1,000-CEL expression limit on unauthorized fallback paths. Fails closed (7 PERMISSION_DENIED) today, but simplification is recommended in a future hardening branch.",
+        "firestore.rules L607/L620 (/resultSummary/{summaryId} allow create/update): Requires numeric percentage on direct client-SDK writes, rejecting NG (percentage: null). Official publication uses server-side Admin SDK (/api/results/publish) safely while client-SDK spoofing remains denied."
+      ]
+    },
+    "pdfAndReportCard": {
+      "status": "PASS WITH KNOWN LIMITATION (STAGE 15 PENDING)",
+      "sourceFiles": [
+        "src/lib/reportCardPdfGenerator.ts",
+        "src/lib/notoDevanagariFonts.ts",
+        "src/components/admin/ReportCardTemplate.tsx",
+        "src/pages/Result.tsx"
+      ],
+      "verifiedControls": [
+        "A4 portrait structure (210x297mm), configurable school logo and GState opacity watermark, student metadata, exam header & academic year, subject marks table, summary cards (total/percentage/GPA/grade/status), NG failed-subjects box, remarks, and Class Teacher / Principal signature sections.",
+        "Width-aware wrapping/shrink-to-fit for long student names (verified short, medium, 54-char, 74-char without label collision).",
+        "Graceful handling of missing optional fields (no regNo, no traits, no templateSnapshot, rank=null).",
+        "Compact English-only Type1 PDFs (~22 KB) without Devanagari TTF bloat; live browser Student Portal download verified.",
+        "Devanagari Unicode text embeds NotoSansDevanagari Regular/Bold (Identity-H + ToUnicode CMap), eliminating WinAnsi corruption."
+      ],
+      "knownLimitation": "Full OpenType GSUB/HarfBuzz Devanagari shaping is NOT complete. jsPDF renders pre-base i-matra (ि) visually after its base consonant and renders complex conjuncts with explicit halants rather than full ligatures. Stage 15 remediation remains pending and is required prior to production acceptance if accurate Nepali typography is mandatory."
+    }
+  },
+  "automatedRegressionExecution": {
+    "runTimestampUtc": "2026-11-27T21:55:26Z",
+    "typeScriptCheck": "PASS (tsc --noEmit exited 0)",
+    "productionViteBuild": "PASS (5 JS chunks, 26.63s, 0 emulator hosts, 0 private keys)",
+    "stage12Checks": {
+      "total": 45,
+      "passed": 45,
+      "failed": 0,
+      "evidencePath": "tests/phase3_1_evidence_20261127T215347Z_stage12/stage12_result_acceptance_report.json"
+    },
+    "stage13Checks": {
+      "total": 47,
+      "passed": 47,
+      "failed": 0,
+      "evidencePath": "tests/phase3_1_evidence_20261127T215236Z_stage13a/stage13a_remediation_report.json"
+    },
+    "stage13aTargetedChecks": {
+      "total": 8,
+      "passed": 7,
+      "failed": 1,
+      "evidencePath": "tests/phase3_1_evidence_20261127T215236Z_stage13a/stage13a_remediation_report.json",
+      "failures": [
+        {
+          "testId": "S13A-TARGET-08",
+          "title": "Strict source-scope hash comparison against pre-Stage-13A baseline",
+          "details": "Source scope drift detected: unexpected=[\"src/components/admin/ResultTemplateDesigner.tsx\"]. Caused solely by the user-requested post-Stage-14 bugfix (at 2026-11-27T13:47-13:49) fixing React duplicate key 'default-shikshantar-v1' in template_versions history modal. Zero functional, security, grading, PDF, or promotion regressions."
+        }
+      ]
+    },
+    "combinedTarget100": {
+      "total": 100,
+      "passed": 99,
+      "failed": 1,
+      "functionalSecurityPdfPromotionPassRate": "99 / 99 PASS (100%)"
+    }
+  },
+  "scopeAudit": {
+    "attendanceExcluded": true,
+    "excelCsvUploadExcluded": true,
+    "uploadTabPreservedUntouched": true,
+    "uploadTabSha256MatchesLock": true,
+    "feesSeparateAndNotStarted": true,
+    "salarySeparateAndUntouched": true,
+    "unrelatedErpModulesUntouched": true
+  },
+  "sourceHashComparison": {
+    "aggregateSrcTree": {
+      "stage13aAccepted": "72046e2a4fe253adf5aa69c8f079f6fa5cd11cbe8c955951f7a9421358d0b423",
+      "current": "987b3551c4d13c840f7148ee0d56ba1e7c2e6c7926411b0a35fc23ded8e33c86",
+      "match": false,
+      "explanation": "Shifted solely due to the user-requested duplicate React key fix in src/components/admin/ResultTemplateDesigner.tsx."
+    },
+    "files": [
+      { "file": "server.ts", "stage13a": "ef787afcf19557461e8d9291ea8403f472a929df012214a395b61e8bfd67ef36", "current": "ef787afcf19557461e8d9291ea8403f472a929df012214a395b61e8bfd67ef36", "match": true },
+      { "file": "firestore.rules", "stage13a": "f477503ac52142d6d2f947faddf84e338d00e73af8f4fa4afd80a05f044f4579", "current": "f477503ac52142d6d2f947faddf84e338d00e73af8f4fa4afd80a05f044f4579", "match": true },
+      { "file": "package.json", "stage13a": "b4eeb460015fe1c2d253627b44167e5496293e3f5ce2ca14491935f98abcdebf", "current": "b4eeb460015fe1c2d253627b44167e5496293e3f5ce2ca14491935f98abcdebf", "match": true },
+      { "file": "src/lib/nepalGradingEngine.ts", "stage13a": "1918bae6811edd84f5e9a87767b98dfb9d29f0232f7b610ee1d39ae0f527f4a8", "current": "1918bae6811edd84f5e9a87767b98dfb9d29f0232f7b610ee1d39ae0f527f4a8", "match": true },
+      { "file": "src/lib/canonicalResultEvaluator.ts", "stage13a": "607bea7a575994cc0cff1646758d8b7b888e9bfd6a89ae62a386c632c36bb406", "current": "607bea7a575994cc0cff1646758d8b7b888e9bfd6a89ae62a386c632c36bb406", "match": true },
+      { "file": "src/lib/resultPreparationEngine.ts", "stage13a": "363597321af27413a2793a2ea670993b2c00d4e4e4a16a7a65e6ae5f4e2fb185", "current": "363597321af27413a2793a2ea670993b2c00d4e4e4a16a7a65e6ae5f4e2fb185", "match": true },
+      { "file": "src/lib/academicPromotionEngine.ts", "stage13a": "351857454f5d1cdebd841e3e571481c0f084cd793ddd20b26a71344309ae8192", "current": "351857454f5d1cdebd841e3e571481c0f084cd793ddd20b26a71344309ae8192", "match": true },
+      { "file": "src/lib/academicYearEngine.ts", "stage13a": "51e3801a2033b6b43c4cd35192ea35d33ffd862e80d2efc95d912ad67319fd57", "current": "51e3801a2033b6b43c4cd35192ea35d33ffd862e80d2efc95d912ad67319fd57", "match": true },
+      { "file": "src/lib/classResultMatrixEngine.ts", "stage13a": "31dbdacd814adf89967062579127cb3e60779a843b601aab610aac3c4346b10b", "current": "31dbdacd814adf89967062579127cb3e60779a843b601aab610aac3c4346b10b", "match": true },
+      { "file": "src/lib/personalizedRemarkEngine.ts", "stage13a": "b344ec2150cea07041d5dfafce86a8ef48116438a22428220961ebb45dab28d7", "current": "b344ec2150cea07041d5dfafce86a8ef48116438a22428220961ebb45dab28d7", "match": true },
+      { "file": "src/lib/studentRemarksEngine.ts", "stage13a": "961f94e9b661bf3b0e73da6f6f65b0aa89b34d6471e0ab51e904ab35664b12b2", "current": "961f94e9b661bf3b0e73da6f6f65b0aa89b34d6471e0ab51e904ab35664b12b2", "match": true },
+      { "file": "src/lib/activeTemplateLoader.ts", "stage13a": "2b076865bcfc4524f1f3c921db9feb92a0a8fcf875c98b9ae2c885a8a4b3ca50", "current": "2b076865bcfc4524f1f3c921db9feb92a0a8fcf875c98b9ae2c885a8a4b3ca50", "match": true },
+      { "file": "src/lib/reportCardPdfGenerator.ts", "stage13a": "d595e4abc637267cc2b463e03c803155599b552691d7e23414f45306a56373ee", "current": "d595e4abc637267cc2b463e03c803155599b552691d7e23414f45306a56373ee", "match": true },
+      { "file": "src/lib/notoDevanagariFonts.ts", "stage13a": "9a073904c8bd98cb3322fa846ec81f25f699fd844933ab8add4688bbdf216e48", "current": "9a073904c8bd98cb3322fa846ec81f25f699fd844933ab8add4688bbdf216e48", "match": true },
+      { "file": "src/pages/Result.tsx", "stage13a": "0fadca2ed77a7fda56a5197de04c2f4e473753fb5ba00b86b6bb1ae131e4085e", "current": "0fadca2ed77a7fda56a5197de04c2f4e473753fb5ba00b86b6bb1ae131e4085e", "match": true },
+      { "file": "src/components/admin/ResultPreparationTab.tsx", "stage13a": "6950dfb2a73c6e297cdea14da7cd0eb3396b27b5614bd0631139b1404eb669ac", "current": "6950dfb2a73c6e297cdea14da7cd0eb3396b27b5614bd0631139b1404eb669ac", "match": true },
+      { "file": "src/components/admin/AcademicPromotionTab.tsx", "stage13a": "65295fdb30394c25022cbe8906d949eef8835ad737a1107bcac214312d003612", "current": "65295fdb30394c25022cbe8906d949eef8835ad737a1107bcac214312d003612", "match": true },
+      { "file": "src/components/admin/AcademicYearManagementTab.tsx", "stage13a": "a146203edce548337604f7203f93537c2846efee169621f0063c3208c9fa9439", "current": "a146203edce548337604f7203f93537c2846efee169621f0063c3208c9fa9439", "match": true },
+      { "file": "src/components/admin/ClassResultMatrix.tsx", "stage13a": "481ff7299b2dbf15f4d060e76d7c88e422f29fa29401cf2c2235ee84956b0007", "current": "481ff7299b2dbf15f4d060e76d7c88e422f29fa29401cf2c2235ee84956b0007", "match": true },
+      { "file": "src/components/admin/IndividualStudentResultTab.tsx", "stage13a": "7796953e0b85a86235470c0c39ba70d405bc101bed331d4b08ce6a12a5b2f77c", "current": "7796953e0b85a86235470c0c39ba70d405bc101bed331d4b08ce6a12a5b2f77c", "match": true },
+      { "file": "src/components/admin/ReportCardTemplate.tsx", "stage13a": "1fab834b4a89cbaf44dbaba27888309dcf226b27710a173bc55fcf943b747af2", "current": "1fab834b4a89cbaf44dbaba27888309dcf226b27710a173bc55fcf943b747af2", "match": true },
+      { "file": "src/components/admin/ResultTemplateDesigner.tsx", "stage13a": "71fbff65903add4017ac6e11be3204eeddeeb06083279db8c9f9a074cf274618", "current": "f03b3dd2d1bd6f2b5bd4c45d819285e9c8d17b737db4d27800a9e2d508f31c40", "match": false, "note": "Modified after Stage 14 per explicit user request ('Fix the errors in the app' -> 'do') to fix duplicate React key 'default-shikshantar-v1' in template_versions history list." },
+      { "file": "src/components/admin/UploadTab.tsx", "stage13a": "cfa91a2e375e19cbdb49cf29e9456022a4f1c418708d65d07aefa09f0d2104ca", "current": "cfa91a2e375e19cbdb49cf29e9456022a4f1c418708d65d07aefa09f0d2104ca", "match": true },
+      { "file": "tests/phase3_1_stage12_result_lock_and_promotion_safety.ts", "stage13a": "42bb761f604dbdfc5ef279d64d1804d3586285ceaac775d83837aa2a224482bf", "current": "42bb761f604dbdfc5ef279d64d1804d3586285ceaac775d83837aa2a224482bf", "match": true },
+      { "file": "tests/phase3_1_stage13_adversarial_audit.ts", "stage13a": "830e3a7d2e43e8f69f4dc8b7ab0c60216b65e2ca2ce94b31a47663be9bb7afc0", "current": "830e3a7d2e43e8f69f4dc8b7ab0c60216b65e2ca2ce94b31a47663be9bb7afc0", "match": true },
+      { "file": "tests/phase3_1_stage13a_remediation_verification.ts", "stage13a": "027c28f4b1db9a342038eb4f36bad1aaee1cfd1baddf0f4cdd9e5fb9ec31768a", "current": "027c28f4b1db9a342038eb4f36bad1aaee1cfd1baddf0f4cdd9e5fb9ec31768a", "match": true }
+    ]
+  },
+  "remainingWork": [
+    "Stage 15 (Pending): Implement true OpenType GSUB/HarfBuzz Devanagari shaping for PDFs once Git branch/worktree isolation is established by the developer.",
+    "Baseline Re-Lock: Record updated hash of src/components/admin/ResultTemplateDesigner.tsx (post-Stage-14 duplicate key fix) when committing the frozen Result Management baseline to Git.",
+    "Pre-Production Configuration & Hardening (Stage 14 conditions): Set production secrets (FIREBASE_SERVICE_ACCOUNT_KEY, CAPTCHA_HMAC_SECRET, DEVICE_SECURITY_SECRET, TURNSTILE_SECRET_KEY, VERCEL_ENV=production), simplify firestore.rules L507 CEL count, add JSON GET /api/health, and schedule jspdf/nodemailer/dompurify upgrades.",
+    "Future Separate Modules: Audit and address S11-FEE-05 when Fee Management / Salary Management development begins; decide separately on retiring obsolete UploadTab.tsx."
+  ]
+}

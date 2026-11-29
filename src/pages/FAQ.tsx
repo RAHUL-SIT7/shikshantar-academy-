@@ -3,6 +3,7 @@ import { useAuth } from '../contexts/AuthContext';
 import { Helmet } from 'react-helmet-async';
 import { HelpCircle, Search, Edit2, Trash2, Plus, ArrowUp, ArrowDown, ChevronDown, ChevronUp, MapPin, Mail, Phone } from 'lucide-react';
 import { motion, AnimatePresence, LayoutGroup } from 'motion/react';
+import { showAppConfirm } from '../lib/appDialog';
 
 const initialFAQs = [
   // GENERAL & LOCATION
@@ -197,8 +198,8 @@ export default function FAQ() {
     setEditingFaq(null);
   };
 
-  const handleDelete = (id: number) => {
-    if (window.confirm("Delete this question? Students will no longer see it.")) {
+  const handleDelete = async (id: number) => {
+    if (await showAppConfirm("Delete this question? Students will no longer see it.")) {
       setFaqs(faqs.filter(f => f.id !== id));
     }
   };

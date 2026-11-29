@@ -23,7 +23,8 @@ import {
   where,
   runTransaction,
   serverTimestamp,
-  orderBy
+  orderBy,
+  deleteField
 } from 'firebase/firestore';
 import { recordAuditLog } from './auditLogger';
 import { getBSYearMonthDate } from './nepaliDate';
@@ -92,6 +93,11 @@ export interface PromotionCandidate {
   existingTargetEnrollment?: AcademicEnrollment;
   hasRollConflict?: boolean;
   rollConflictMessage?: string;
+  examRank?: number;
+  examPercentage?: number;
+  examGpa?: number;
+  examTotalMarks?: number;
+  examBasisLabel?: string;
 }
 
 export interface PromotionBatchResult {
@@ -213,7 +219,11 @@ export async function getStudentAcademicEnrollments(
 }
 
 /**
- * Loads eligible promotion candidate students for a given source academic context
+ * Loads eligible promotion candidate students for a given source academic context.
+ * Automatically computes exam rankings:
+ * - Class 8 (BLE by Municipality): Uses 3rd Terminal Examination by default + 100% manual roll editing.
+ * - Class 10 (SEE by NEB): Defaults to GRADUATED (Alumni) + references 3rd Terminal rank.
+ * - Play Group to Class 7 & Class 9: Uses Final Terminal Examination by default (fallback to 3rd Terminal).
  */
 export async function getPromotionCandidates(
   sourceAcademicYear: string,
@@ -224,6 +234,7 @@ export async function getPromotionCandidates(
   defaultTargetSection?: string
 ): Promise<PromotionCandidate[]> {
   const normSourceClass = normalizeClass(sourceClass);
+  const sourceBsYearStr = String(getCurrentBSAcademicYear(sourceAcademicYear));
   const targetBsYear = getCurrentBSAcademicYear(targetAcademicYear);
 
   const blockedStatuses = new Set([
@@ -249,7 +260,15 @@ export async function getPromotionCandidates(
   usersSnap.forEach(d => {
     const u = d.data();
     const rawStatus = String(u.status || '').trim().toLowerCase();
-    if (u.deleted === true || u.isDeleted === true || u.active === false || blockedStatuses.has(rawStatus)) {
+    const acadStatus = String(u.academicStatus || '').trim().toUpperCase();
+    if (
+      u.deleted === true ||
+      u.isDeleted === true ||
+      u.active === false ||
+      blockedStatuses.has(rawStatus) ||
+      acadStatus === 'TRANSFERRED' ||
+      acadStatus === 'GRADUATED'
+    ) {
       return;
     }
 
@@ -277,9 +296,109 @@ export async function getPromotionCandidates(
     }
   });
 
-  // 3. Assemble promotion candidate objects
+  // 3. Fetch exam result summaries to auto-rank roll numbers
+  // Class 8 -> BLE conducted by Municipality, so school uses 3rd Terminal Examination by default
+  // Class 10 -> SEE conducted by NEB, defaults to GRADUATED
+  // Other Classes -> Final Terminal Examination by default (fallback to 3rd Terminal if Final not published)
+  const isClass8BLE = normSourceClass === '8';
+  const isClass10SEE = normSourceClass === '10';
+
+  const studentExamStats: Record<
+    string,
+    {
+      percentage: number;
+      total: number;
+      gpa: number;
+      explicitRank: number;
+      basisLabel: string;
+      priority: number;
+    }
+  > = {};
+
+  try {
+    const summarySnap = await getDocs(collection(db, 'resultSummary'));
+    summarySnap.forEach(d => {
+      const data = d.data();
+      const sClass = normalizeClass(String(data.class || ''));
+      if (sClass.toLowerCase() !== normSourceClass.toLowerCase()) return;
+
+      // Match academicYear if available on summary
+      const rawYear = String(data.academicYear || '');
+      if (rawYear && !rawYear.includes(sourceBsYearStr)) {
+        return;
+      }
+
+      const examTypeRaw = String(data.examType || data.examId || '').toLowerCase();
+      const isThirdTerm =
+        examTypeRaw.includes('third') ||
+        examTypeRaw.includes('3rd') ||
+        examTypeRaw.includes('third_terminal');
+      const isFinalTerm =
+        examTypeRaw.includes('final') ||
+        examTypeRaw.includes('annual') ||
+        examTypeRaw.includes('final_terminal');
+
+      let priority = 0;
+      let basisLabel = '';
+
+      if (isClass8BLE || isClass10SEE) {
+        // Class 8 BLE & Class 10 SEE prioritize 3rd Terminal Examination
+        if (isThirdTerm) {
+          priority = 2;
+          basisLabel = isClass8BLE ? '3rd Term (BLE Default)' : '3rd Term (SEE Ref)';
+        } else if (isFinalTerm) {
+          priority = 1;
+          basisLabel = 'Final Exam';
+        }
+      } else {
+        // Normal school classes prioritize Final Terminal Examination, fallback to 3rd Terminal
+        if (isFinalTerm) {
+          priority = 2;
+          basisLabel = 'Final Exam';
+        } else if (isThirdTerm) {
+          priority = 1;
+          basisLabel = '3rd Term (Fallback)';
+        }
+      }
+
+      if (priority === 0) return;
+
+      const uidKey = String(data.studentUid || '').trim();
+      const permIdKey = String(data.permanentStudentId || data.studentId || '').trim();
+      const pct = Number(data.percentage || 0);
+      const tot = Number(data.total || 0);
+      const gpa = Number(data.gpa || 0);
+      const explicitRank = Number(data.rank || 0);
+
+      const record = {
+        percentage: pct,
+        total: tot,
+        gpa,
+        explicitRank,
+        basisLabel,
+        priority
+      };
+
+      if (uidKey) {
+        const existing = studentExamStats[uidKey];
+        if (!existing || priority > existing.priority || (priority === existing.priority && pct > existing.percentage)) {
+          studentExamStats[uidKey] = record;
+        }
+      }
+      if (permIdKey) {
+        const existing = studentExamStats[permIdKey];
+        if (!existing || priority > existing.priority || (priority === existing.priority && pct > existing.percentage)) {
+          studentExamStats[permIdKey] = record;
+        }
+      }
+    });
+  } catch (examErr) {
+    console.warn('Could not load exam summaries for auto-rank roll assignment:', examErr);
+  }
+
+  // 4. Assemble promotion candidate objects
   const defaultTargetNext = targetClass || getNextAcademicClass(sourceClass).nextClass;
-  const isGraduating = defaultTargetNext.toLowerCase().includes('graduated');
+  const isGraduating = isClass10SEE || defaultTargetNext.toLowerCase().includes('graduated');
 
   const candidates: PromotionCandidate[] = candidateUsers.map(u => {
     const existingTarget = targetEnrByUid[u.id];
@@ -290,9 +409,12 @@ export async function getPromotionCandidates(
       ? (existingTarget.section || currentSec)
       : (defaultTargetSection && defaultTargetSection !== 'Keep' ? defaultTargetSection : currentSec);
 
+    const permId = u.permanentStudentId || u.studentId || `STU-${u.id.substring(0, 6)}`;
+    const stat = studentExamStats[u.id] || studentExamStats[permId];
+
     return {
       studentUid: u.id,
-      studentId: u.permanentStudentId || u.studentId || `STU-${u.id.substring(0, 6)}`,
+      studentId: permId,
       permanentStudentId: u.permanentStudentId || u.studentId,
       emisNumber: u.emisNumber || u.studentEmis || '',
       studentName: u.fullName || u.name || 'Unnamed Student',
@@ -310,18 +432,68 @@ export async function getPromotionCandidates(
         ? (existingTarget.promotionOutcome || 'PROMOTED')
         : (isGraduating ? 'GRADUATED' : 'PROMOTED'),
       alreadyEnrolledInTargetYear: alreadyEnrolled,
-      existingTargetEnrollment: existingTarget
+      existingTargetEnrollment: existingTarget,
+      examPercentage: stat ? Number(stat.percentage.toFixed(2)) : undefined,
+      examGpa: stat ? Number(stat.gpa.toFixed(2)) : undefined,
+      examTotalMarks: stat ? stat.total : undefined,
+      examBasisLabel: stat ? stat.basisLabel : (isClass8BLE ? '3rd Term (Manual/BLE)' : isClass10SEE ? 'SEE (NEB)' : undefined)
     };
   });
 
-  // Sort candidates by current roll number numerically, then alphabetically by name
+  // Compute authoritative examRank (1, 2, 3...) among candidates who have exam scores
+  const rankedList = candidates
+    .filter(c => c.examPercentage !== undefined && c.examPercentage > 0)
+    .sort((a, b) => {
+      if ((b.examPercentage || 0) !== (a.examPercentage || 0)) {
+        return (b.examPercentage || 0) - (a.examPercentage || 0);
+      }
+      if ((b.examTotalMarks || 0) !== (a.examTotalMarks || 0)) {
+        return (b.examTotalMarks || 0) - (a.examTotalMarks || 0);
+      }
+      const rA = parseInt(a.currentRoll, 10) || 9999;
+      const rB = parseInt(b.currentRoll, 10) || 9999;
+      return rA - rB;
+    });
+
+  const rankByUid: Record<string, number> = {};
+  rankedList.forEach((item, idx) => {
+    rankByUid[item.studentUid] = idx + 1;
+  });
+
+  candidates.forEach(c => {
+    if (rankByUid[c.studentUid]) {
+      c.examRank = rankByUid[c.studentUid];
+    }
+  });
+
+  // Sort candidates by Exam Rank first (1st, 2nd, 3rd...), then by current Roll No numerically
   candidates.sort((a, b) => {
+    if (a.examRank !== undefined && b.examRank !== undefined && a.examRank !== b.examRank) {
+      return a.examRank - b.examRank;
+    }
+    if (a.examRank !== undefined && b.examRank === undefined) return -1;
+    if (a.examRank === undefined && b.examRank !== undefined) return 1;
+
     const numA = parseInt(a.currentRoll, 10);
     const numB = parseInt(b.currentRoll, 10);
     if (!isNaN(numA) && !isNaN(numB) && numA !== numB) return numA - numB;
     if (!isNaN(numA) && isNaN(numB)) return -1;
     if (isNaN(numA) && !isNaN(numB)) return 1;
     return a.studentName.localeCompare(b.studentName);
+  });
+
+  // Auto-assign targetRoll (1, 2, 3...) per Target Class + Section according to sorted Rank order
+  // (while preserving already-enrolled students' existing targetRoll and keeping 100% manual editability)
+  const rollCounterByGroup: Record<string, number> = {};
+  candidates.forEach(c => {
+    if (c.alreadyEnrolledInTargetYear) return;
+    if (c.proposedOutcome === 'GRADUATED' || c.proposedOutcome === 'TRANSFERRED' || c.proposedOutcome === 'INACTIVE') {
+      c.targetRoll = '';
+      return;
+    }
+    const groupKey = `${normalizeClass(c.targetClass)}_${(c.targetSection || 'A').toUpperCase()}`;
+    rollCounterByGroup[groupKey] = (rollCounterByGroup[groupKey] || 0) + 1;
+    c.targetRoll = String(rollCounterByGroup[groupKey]);
   });
 
   return candidates;
@@ -363,6 +535,43 @@ export function validateTargetRollAssignments(
     valid: conflicts.length === 0,
     conflicts
   };
+}
+
+/**
+ * Synchronizes a promoted/jumped/transferred student's Fee Management profile fields
+ * so future billing in AccountAdmin.tsx immediately uses the new targetClass fee structure
+ * and excludes TRANSFERRED/GRADUATED students from future active billing.
+ */
+async function syncPromotedStudentFeeProfiles(candidates: PromotionCandidate[]): Promise<void> {
+  try {
+    for (const c of candidates) {
+      if (!c.studentUid) continue;
+      const userRef = doc(db, 'users', c.studentUid);
+      if (c.proposedOutcome === 'PROMOTED' || c.proposedOutcome === 'RETAINED') {
+        const classChanged = normalizeClass(c.targetClass).toLowerCase() !== normalizeClass(c.currentClass).toLowerCase();
+        if (classChanged) {
+          // Clear old-class hardcoded fee overrides so AccountAdmin resolves the new class's Fee Structure
+          await updateDoc(userRef, {
+            monthlyFee: deleteField(),
+            examFee: deleteField(),
+            computerFee: deleteField(),
+            billingHold: false
+          }).catch(() => {});
+        }
+      } else if (
+        c.proposedOutcome === 'TRANSFERRED' ||
+        c.proposedOutcome === 'GRADUATED' ||
+        c.proposedOutcome === 'INACTIVE'
+      ) {
+        await updateDoc(userRef, {
+          academicStatus: c.proposedOutcome,
+          billingHold: true
+        }).catch(() => {});
+      }
+    }
+  } catch (err) {
+    console.warn('Non-fatal warning syncing promoted student fee structure:', err);
+  }
 }
 
 /**
@@ -477,13 +686,22 @@ export async function executeSingleStudentPromotion(
       userUpdates.rollNumber = targetRoll;
       userUpdates.rollNo = targetRoll;
       userUpdates.academicStatus = 'ACTIVE';
+      userUpdates.billingHold = false;
+      if (normalizeClass(targetClass).toLowerCase() !== normalizeClass(candidate.currentClass).toLowerCase()) {
+        userUpdates.monthlyFee = deleteField();
+        userUpdates.examFee = deleteField();
+        userUpdates.computerFee = deleteField();
+      }
     } else if (candidate.proposedOutcome === 'TRANSFERRED') {
       userUpdates.academicStatus = 'TRANSFERRED';
+      userUpdates.billingHold = true;
     } else if (candidate.proposedOutcome === 'GRADUATED') {
       userUpdates.class = 'Graduated';
       userUpdates.academicStatus = 'GRADUATED';
+      userUpdates.billingHold = true;
     } else if (candidate.proposedOutcome === 'INACTIVE') {
       userUpdates.academicStatus = 'INACTIVE';
+      userUpdates.billingHold = true;
     }
 
     tx.update(userRef, userUpdates);
@@ -555,6 +773,9 @@ export async function executePromotionBatch(
   if (!res.ok) {
     throw new Error(payload?.error || `Promotion request failed (HTTP ${res.status}).`);
   }
+
+  // 3. Synchronize promoted/jumped/transferred students' fee profiles with their new class fee structure
+  await syncPromotedStudentFeeProfiles(candidates);
 
   return {
     totalSelected: Number(payload.totalSelected || candidates.length),

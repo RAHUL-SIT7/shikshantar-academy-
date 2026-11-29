@@ -616,10 +616,28 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setSessionId(currentSid);
 
       try {
-        const userSnap = await Promise.race([
-          getDoc(doc(db, 'users', fbUser.uid)),
-          new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Profile lookup timeout')), 15000))
-        ]);
+        const fetchUserSnap = () =>
+          Promise.race([
+            getDoc(doc(db, 'users', fbUser.uid)),
+            new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Profile lookup timeout')), 15000))
+          ]);
+        let userSnap;
+        try {
+          userSnap = await fetchUserSnap();
+        } catch (firstLookupErr: any) {
+          const msg = String(firstLookupErr?.message || '');
+          const code = String(firstLookupErr?.code || '');
+          if (
+            !isCancelledRef.current &&
+            (code === 'unavailable' || msg.includes('offline') || msg.includes('unavailable') || msg.includes('timeout'))
+          ) {
+            await new Promise((r) => setTimeout(r, 700));
+            if (isCancelledRef.current) return;
+            userSnap = await fetchUserSnap();
+          } else {
+            throw firstLookupErr;
+          }
+        }
         if (isCancelledRef.current) return;
 
         const resolved = resolveAuthoritativeState(fbUser, userSnap.exists() ? userSnap.data() : null);

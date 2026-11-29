@@ -8,6 +8,7 @@
 process.env.USE_FIREBASE_EMULATOR = 'true';
 process.env.FIRESTORE_EMULATOR_HOST = '127.0.0.1:8085';
 process.env.FIREBASE_AUTH_EMULATOR_HOST = '127.0.0.1:9098';
+process.env.GCLOUD_PROJECT = 'demo-shikshantar-test';
 process.env.SKIP_SERVER_START = 'true';
 
 import assert from 'node:assert/strict';
@@ -16,7 +17,7 @@ import admin from 'firebase-admin';
 import { createApp, getAdminDb } from '../server';
 import { getSmtpTransportConfig, resolveResultNotificationRecipientEmail } from '../api/_lib/auth';
 
-const PROJECT_ID = 'project-4b410c97-a152-49e7-940';
+const PROJECT_ID = 'demo-shikshantar-test';
 const AUTH_EMU_URL = 'http://127.0.0.1:9098';
 const FIRESTORE_EMU_URL = 'http://127.0.0.1:8085';
 
@@ -79,13 +80,13 @@ async function main() {
       assert.equal(res.source, 'guardian');
     });
 
-    await testCase('EMAIL_POLICY', 'Falls back to student registered email when guardianEmail is missing', () => {
+    await testCase('EMAIL_POLICY', 'Strictly enforces guardian-only email policy (never falls back to student login email)', () => {
       const res = resolveResultNotificationRecipientEmail({
         guardianEmail: '',
         email: 'registered.student@gmail.com'
       });
-      assert.equal(res.email, 'registered.student@gmail.com');
-      assert.equal(res.source, 'student');
+      assert.equal(res.email, '');
+      assert.equal(res.source, '');
     });
 
     await testCase('EMAIL_POLICY', 'Rejects placeholder/non-routable domains cleanly', () => {
@@ -250,14 +251,56 @@ async function main() {
       assert.equal(initJson.resumed, false);
       assert.equal(initJson.teacherNotificationsSent, 1);
 
+      const createdExamId = String(initJson.exam?.id || initJson.examId || '');
+      assert.ok(createdExamId.length > 0, `Missing examId in response: ${JSON.stringify(initJson)}`);
+
       const subjNotifs = await db.collection('notifications').where('recipientUid', '==', subjTeacher8AUid).get();
       assert.equal(subjNotifs.size, 1);
-      const nData = subjNotifs.docs[0].data();
-      assert.equal(nData.type, 'MARKS_SUBMISSION_OPEN');
-      assert.equal(nData.link, '/admin?tab=prep');
+      const nDoc = subjNotifs.docs[0];
+      const nData = nDoc.data();
+      assert.equal(nData.type, 'RESULT_PREP_REQUIRED');
+      assert.equal(nData.eventType, 'RESULT_PREP_REQUIRED');
+      assert.equal(nData.recipientUid, subjTeacher8AUid);
+      assert.equal(nData.recipientRole, 'teacher');
+      assert.equal(nData.classId, '8');
+      assert.equal(nData.sectionId, 'A');
+      assert.equal(nData.examId, createdExamId);
+      assert.equal(nData.preparationCycle, 1);
+      assert.equal(nData.link, `/admin?tab=prep&examId=${encodeURIComponent(createdExamId)}`);
       assert.equal(nData.read, false);
+      assert.equal(nData.readAt, null);
       assert.equal(nData.emailStatus, 'DEFERRED_BY_POLICY');
       assert.ok(nData.message.includes('Mathematics'));
+      assert.ok(Array.isArray(nData.metadata?.subjects) && nData.metadata.subjects.includes('Mathematics'));
+
+      // Verify read/unread persistence and zero duplicates on repeat initialization call
+      const readAtIso = new Date().toISOString();
+      await nDoc.ref.update({ read: true, readAt: readAtIso });
+      const reReadSnap = await nDoc.ref.get();
+      assert.equal(reReadSnap.data()?.read, true);
+      assert.equal(reReadSnap.data()?.readAt, readAtIso);
+
+      const repeatInitRes = await fetch(`${baseUrl}/api/exams/initialize-or-resume`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${classTeacherToken}`
+        },
+        body: JSON.stringify({
+          operationId: 'op_init_first_8a_2083_repeat',
+          category: 'TERMINAL',
+          terminalExamType: 'FIRST_TERMINAL',
+          canonicalClassId: 'Class 8',
+          canonicalSectionId: 'A',
+          canonicalAcademicYearId: '2083',
+          subjectConfigs: [
+            { subjectKey: 'Mathematics', subjectName: 'Mathematics', enabled: true, hasTh: true, thFullMarks: 75, thPassMarks: 27, hasPr: true, prFullMarks: 25, prPassMarks: 9 }
+          ]
+        })
+      });
+      assert.equal(repeatInitRes.status, 200);
+      const afterRepeatNotifs = await db.collection('notifications').where('recipientUid', '==', subjTeacher8AUid).get();
+      assert.equal(afterRepeatNotifs.size, 1, 'Repeat initialization in same cycle must NOT create duplicate notifications');
 
       // Initiator, inactive teacher, and Grade 7 teacher must NOT be notified
       const selfNotifs = await db.collection('notifications').where('recipientUid', '==', classTeacher8AUid).get();
@@ -409,7 +452,8 @@ async function main() {
       assert.equal(s1Notifs!.size, 1);
       assert.equal(s2Notifs!.size, 1);
       assert.equal(s1Notifs!.docs[0].data().recipientEmailSource, 'guardian');
-      assert.equal(s2Notifs!.docs[0].data().recipientEmailSource, 'student');
+      assert.equal(s2Notifs!.docs[0].data().recipientEmailSource, null);
+      assert.equal(s2Notifs!.docs[0].data().emailStatus, 'NO_GUARDIAN_EMAIL');
       assert.equal(s1Notifs!.docs[0].data().link, '/result');
 
       const s7Notifs = await db.collection('notifications').where('recipientUid', '==', studentClass7Uid).get();
@@ -499,14 +543,17 @@ async function main() {
 
     // 8. Primary Admin Draft Exam Cleanup RBAC & Published Protection
     await testCase('DELETE_DRAFT', 'Rejects secondary admin (403) and published exams (409), allows Primary Admin to delete unpublished drafts + audit log', async () => {
-      const secAdminUid = await createTestUser('secadmin@shikshantar.edu.np', 'SecAdminPass123!', {
+      const secAdminUid = 'sec_admin_1';
+      const secAdminToken = await createAuthUserAndToken(secAdminUid, 'secadmin@shikshantar.edu.np', 'Secondary Admin');
+      await db.collection('users').doc(secAdminUid).set({
+        uid: secAdminUid,
         fullName: 'Secondary Admin',
+        email: 'secadmin@shikshantar.edu.np',
         role: 'admin',
         adminTier: 'secondary',
         status: 'ACTIVE',
         active: true
       });
-      const secAdminToken = await signInAndGetIdToken('secadmin@shikshantar.edu.np', 'SecAdminPass123!');
       assert.ok(secAdminUid);
 
       const draftExamId = 'DUMMY_DRAFT_8_A_2083';

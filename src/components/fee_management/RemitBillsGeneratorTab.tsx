@@ -29,10 +29,13 @@ import {
   Users,
   XCircle,
   ArrowRight,
-  Wallet
+  Wallet,
+  Mail,
+  Send
 } from 'lucide-react';
 import { formatBSDate, getBSYearMonthDate } from '../../lib/nepaliDate';
 import { formatRemitBillItems } from '../../lib/remitBillUtils';
+import { escapeHtml } from '../../lib/htmlSanitize';
 const logoImage = "/logo.png";
 import {
   NEPALI_MONTH_SEQUENCE,
@@ -812,6 +815,74 @@ export default function RemitBillsGeneratorTab({
     setPeriodMonths(months);
   };
 
+  const [isSendingBillEmails, setIsSendingBillEmails] = useState(false);
+  const [sendingSingleBillEmailId, setSendingSingleBillEmailId] = useState<string | null>(null);
+  const [autoSendEmailOnGenerate, setAutoSendEmailOnGenerate] = useState(true);
+
+  const dispatchBillNotificationEmails = async (
+    targetBills: Array<{
+      id?: string;
+      billNo?: string;
+      studentId: string;
+      studentName: string;
+      studentRoll?: string;
+      class: string;
+      billingPeriod: string;
+      totalAmount: number;
+      paidAmount?: number;
+      itemizedCharges?: StudentChargeItem[];
+    }>,
+    mode: 'bill_generated' | 'fee_reminder' = 'bill_generated'
+  ) => {
+    if (!targetBills || targetBills.length === 0) return { sentCount: 0, skippedNoEmailCount: 0 };
+    const idToken = await auth.currentUser?.getIdToken();
+    const items = targetBills.map((b) => {
+      const stu = students.find(
+        (s) =>
+          s.id === b.studentId ||
+          String(s.studentId || '').toUpperCase().replace(/[^A-Z0-9]/g, '') ===
+            String(b.studentId || '').toUpperCase().replace(/[^A-Z0-9]/g, '') ||
+          (s.name === b.studentName && String(s.class) === String(b.class))
+      );
+      const dueAmt = Math.max(0, Number(b.totalAmount || 0) - Number(b.paidAmount || 0));
+      return {
+        studentUid: stu?.id || b.studentId,
+        studentId: String(stu?.permanentStudentId || stu?.studentId || b.studentId || '')
+          .toUpperCase()
+          .replace(/[^A-Z0-9]/g, ''),
+        studentName: b.studentName || stu?.name || 'Student',
+        className: b.class || stu?.class || '',
+        rollNumber: b.studentRoll || stu?.rollNumber || '',
+        guardianName: stu?.guardianName || 'आदरणीय अभिभावकज्यू',
+        guardianEmail: stu?.guardianEmail || stu?.parentEmail || stu?.email || '',
+        guardianPhone: stu?.guardianPhone || '',
+        billNo: b.billNo || b.id || '',
+        billingPeriod: b.billingPeriod || '',
+        totalAmount: Number(b.totalAmount || 0),
+        dueAmount: dueAmt > 0 ? dueAmt : Number(b.totalAmount || 0),
+        itemizedCharges: b.itemizedCharges || [],
+      };
+    });
+
+    const res = await fetch('/api/fees/send-bill-reminders', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+      },
+      body: JSON.stringify({
+        mode,
+        portalUrl: window.location.origin,
+        items,
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.success) {
+      throw new Error(data.error || 'Failed to dispatch bilingual fee bill emails.');
+    }
+    return data;
+  };
+
   const handleStartMonthChange = (m: string) => {
     setStartMonth(m);
     if (!m) {
@@ -1276,13 +1347,19 @@ export default function RemitBillsGeneratorTab({
             lastGeneratedBillPayload = {
               id: result.billId,
               studentId: result.studentId,
+              studentName: student.name || student.fullName || 'Student',
+              studentRoll: student.rollNumber || '',
+              class: student.class || selectedClass,
+              totalAmount: result.totalAmount,
               amount: result.totalAmount,
+              billNo: result.billNo || result.billId,
               billId: result.billNo || result.billId,
               billingPeriod: result.coveredMonths.length === 1
                 ? `${result.coveredMonths[0]} (1 Month)`
                 : `${result.coveredMonths[0]} to ${result.coveredMonths[result.coveredMonths.length - 1]} (${result.coveredMonths.length} Months)`,
               itemizedCharges: result.itemizedCharges
             };
+            (plan as any).__generatedBillPayload = lastGeneratedBillPayload;
           } else if (result.skipped) {
             skippedCount++;
           }
@@ -1300,6 +1377,23 @@ export default function RemitBillsGeneratorTab({
         if (skippedCount > 0) {
           notice += ` Auto-skipped ${skippedCount} student(s) who were already 100% billed for this duration.`;
         }
+
+        if (autoSendEmailOnGenerate) {
+          try {
+            const generatedPayloads = validPreparedPlans
+              .map((p: any) => p.__generatedBillPayload)
+              .filter(Boolean);
+            if (generatedPayloads.length > 0) {
+              const emailRes = await dispatchBillNotificationEmails(generatedPayloads, 'bill_generated');
+              if (emailRes.sentCount > 0) {
+                notice += ` Dispatched ${emailRes.sentCount} Bilingual Nepali/English Bill Email(s) to parents!`;
+              }
+            }
+          } catch (mailErr: any) {
+            console.warn('Auto email dispatch after bill generation warning:', mailErr);
+          }
+        }
+
         setSuccessMsg(notice);
         // Reset custom lists, reissueContext & subtab
         setCustomChargesList([]);
@@ -2018,10 +2112,10 @@ export default function RemitBillsGeneratorTab({
     formattedCharges.forEach(item => {
       itemRows += `
         <tr>
-          <td style="padding: 10px; border-bottom: 1px solid #f3f4f6; color: #1f2937; font-weight: bold;">${item.name}</td>
-          <td class="text-right font-mono" style="padding: 10px; border-bottom: 1px solid #f3f4f6; color: #4b5563;">${item.rateStr}</td>
-          <td class="text-center" style="padding: 10px; border-bottom: 1px solid #f3f4f6; color: #1f2937; font-weight: bold;">${item.durationStr}</td>
-          <td class="text-right font-mono" style="padding: 10px; border-bottom: 1px solid #f3f4f6; color: #1f2937; font-weight: bold;">${item.totalStr}</td>
+          <td style="padding: 10px; border-bottom: 1px solid #f3f4f6; color: #1f2937; font-weight: bold;">${escapeHtml(item.name)}</td>
+          <td class="text-right font-mono" style="padding: 10px; border-bottom: 1px solid #f3f4f6; color: #4b5563;">${escapeHtml(item.rateStr)}</td>
+          <td class="text-center" style="padding: 10px; border-bottom: 1px solid #f3f4f6; color: #1f2937; font-weight: bold;">${escapeHtml(item.durationStr)}</td>
+          <td class="text-right font-mono" style="padding: 10px; border-bottom: 1px solid #f3f4f6; color: #1f2937; font-weight: bold;">${escapeHtml(item.totalStr)}</td>
         </tr>
       `;
     });
@@ -2032,7 +2126,7 @@ export default function RemitBillsGeneratorTab({
       <!DOCTYPE html>
       <html>
       <head>
-        <title>Remit Bill - ${bill.billNo}</title>
+        <title>Remit Bill - ${escapeHtml(bill.billNo)}</title>
         <style>
           @media print {
             body { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
@@ -2083,10 +2177,10 @@ export default function RemitBillsGeneratorTab({
               </div>
             </div>
             <div class="text-right">
-              <h3 style="font-family: monospace; font-size: 16px; font-weight: 800; color: #1B4F72; margin: 0 0 5px 0;">${bill.billNo}</h3>
-              <p style="font-size: 11px; color: #6b7280; margin: 2px 0;">Issue Date: ${bill.createdAt} (BS)</p>
+              <h3 style="font-family: monospace; font-size: 16px; font-weight: 800; color: #1B4F72; margin: 0 0 5px 0;">${escapeHtml(bill.billNo)}</h3>
+              <p style="font-size: 11px; color: #6b7280; margin: 2px 0;">Issue Date: ${escapeHtml(bill.createdAt)} (BS)</p>
               <p style="font-size: 11px; color: #6b7280; margin: 2px 0;">Due Date: Within 15 Days</p>
-              <p style="font-size: 11px; color: #6b7280; margin: 2px 0;">Status: <span style="font-weight: 800; color: ${isPaid ? '#10b981' : '#f59e0b'}; text-transform: uppercase;">${bill.status}</span></p>
+              <p style="font-size: 11px; color: #6b7280; margin: 2px 0;">Status: <span style="font-weight: 800; color: ${isPaid ? '#10b981' : '#f59e0b'}; text-transform: uppercase;">${escapeHtml(bill.status)}</span></p>
             </div>
           </div>
 
@@ -2094,17 +2188,17 @@ export default function RemitBillsGeneratorTab({
           <div class="bill-info-grid">
             <div class="info-item">
               <span>Charged to Pupil</span>
-              <strong>${bill.studentName}</strong>
-              <div style="font-size: 11px; color: #6b7280; margin-top: 2px;">ID / Roll No: ${bill.studentRoll || 'N/A'}</div>
+              <strong>${escapeHtml(bill.studentName)}</strong>
+              <div style="font-size: 11px; color: #6b7280; margin-top: 2px;">ID / Roll No: ${escapeHtml(bill.studentRoll || 'N/A')}</div>
             </div>
             <div class="info-item">
               <span>Class & Period Details</span>
-              <strong>Grade: Class ${bill.class}</strong>
-              <div style="font-size: 11px; color: #5b21b6; font-weight: bold; margin-top: 2px;">Billing Period: ${bill.billingPeriod}</div>
+              <strong>Grade: Class ${escapeHtml(bill.class)}</strong>
+              <div style="font-size: 11px; color: #5b21b6; font-weight: bold; margin-top: 2px;">Billing Period: ${escapeHtml(bill.billingPeriod)}</div>
             </div>
             <div class="info-item" style="grid-column: span 2; border-top: 1px solid #e5e7eb; padding-top: 8px; margin-top: 4px;">
               <span>Guardian Info (Dues Depositor)</span>
-              <strong>${resolvedG}</strong>
+              <strong>${escapeHtml(resolvedG)}</strong>
             </div>
           </div>
 
@@ -2204,17 +2298,20 @@ export default function RemitBillsGeneratorTab({
     setSuccessMsg(`Successfully prepared and downloaded the single PDF bundle containing ${classBills.length} student remit bills${targetClass === 'all' ? ' across all classes' : ` for Class ${targetClass}`}!`);
   };
 
-  // Filters bills list
+  // Filters bills list (case-insensitive & dash-tolerant for STU000001 / stu000001 / STU-000001)
   const filteredBills = remitBills.filter(b => {
     if (filterClass !== 'all' && b.class !== filterClass) return false;
     if (filterStatus !== 'all' && b.status !== filterStatus) return false;
     if (!matchesMonthFilter(b.billingPeriod, filterStartMonth, filterEndMonth)) return false;
     if (searchTerm.trim() !== '') {
-      const s = searchTerm.toLowerCase();
+      const s = searchTerm.trim().toLowerCase();
+      const sClean = s.toUpperCase().replace(/[^A-Z0-9]/g, '');
+      const stu = students.find(st => st.id === b.studentId);
+      const stuPermId = String(stu?.permanentStudentId || stu?.studentId || b.studentId || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
       const matchName = (b.studentName || '').toLowerCase().includes(s);
-      const matchNo = (b.billNo || '').toLowerCase().includes(s);
+      const matchNo = (b.billNo || '').toLowerCase().includes(s) || String(b.billNo || '').toUpperCase().replace(/[^A-Z0-9]/g, '').includes(sClean);
       const matchRoll = (b.studentRoll || '').toLowerCase().includes(s);
-      const matchId = (b.studentId || '').toLowerCase().includes(s);
+      const matchId = (b.studentId || '').toLowerCase().includes(s) || (sClean.length >= 2 && stuPermId.includes(sClean));
       const matchTx = (b.transactionId || '').toLowerCase().includes(s);
       return matchName || matchNo || matchRoll || matchId || matchTx;
     }
@@ -2505,15 +2602,68 @@ export default function RemitBillsGeneratorTab({
                 )}
 
                 {filteredBills.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => downloadClassPdfBundle(filterClass, false)}
-                    className="px-4 py-2.5 text-xs bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-bold transition-all cursor-pointer flex items-center gap-1.5 shrink-0 shadow-xs active:scale-95"
-                    title="Download all of the filtered generated remit bills as a single multi-page PDF"
-                  >
-                    <FileText className="w-3.5 h-3.5" />
-                    <span>Download PDF Bundle ({filteredBills.length} Bill{filteredBills.length !== 1 ? 's' : ''})</span>
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      disabled={isSendingBillEmails}
+                      onClick={async () => {
+                        const eligibleBills = filteredBills.filter(
+                          (b) => b.status !== 'void' && b.status !== 'cancelled'
+                        );
+                        if (eligibleBills.length === 0) {
+                          setErrorMsg('No active bills in current filter to email.');
+                          return;
+                        }
+                        setIsSendingBillEmails(true);
+                        setErrorMsg('');
+                        setSuccessMsg('');
+                        try {
+                          const res = await dispatchBillNotificationEmails(
+                            eligibleBills,
+                            'bill_generated'
+                          );
+                          setSuccessMsg(
+                            `Successfully sent ${res.sentCount} Bilingual Nepali + English Fee Bill Email(s) to parents (${res.totalStudentsCovered || eligibleBills.length} student bills covered${
+                              res.skippedNoEmailCount > 0
+                                ? `, ${res.skippedNoEmailCount} skipped without parent email`
+                                : ''
+                            })!`
+                          );
+                        } catch (err: any) {
+                          setErrorMsg(err.message || 'Failed to send bulk bill emails.');
+                        } finally {
+                          setIsSendingBillEmails(false);
+                        }
+                      }}
+                      className="px-4 py-2.5 text-xs bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl font-bold transition-all cursor-pointer flex items-center gap-1.5 shrink-0 shadow-xs active:scale-95 disabled:opacity-50"
+                      title="Send Bilingual Nepali + English Fee Bill Emails in bulk to all parents in the current filter"
+                    >
+                      {isSendingBillEmails ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Send className="w-3.5 h-3.5" />
+                      )}
+                      <span>
+                        {isSendingBillEmails
+                          ? 'Sending Bill Emails...'
+                          : `Bulk Email Bills in Nepali (${
+                              filteredBills.filter(
+                                (b) => b.status !== 'void' && b.status !== 'cancelled'
+                              ).length
+                            })`}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => downloadClassPdfBundle(filterClass, false)}
+                      className="px-4 py-2.5 text-xs bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-bold transition-all cursor-pointer flex items-center gap-1.5 shrink-0 shadow-xs active:scale-95"
+                      title="Download all of the filtered generated remit bills as a single multi-page PDF"
+                    >
+                      <FileText className="w-3.5 h-3.5" />
+                      <span>Download PDF Bundle ({filteredBills.length} Bill{filteredBills.length !== 1 ? 's' : ''})</span>
+                    </button>
+                  </>
                 )}
               </div>
             </div>
@@ -2667,6 +2817,46 @@ export default function RemitBillsGeneratorTab({
                           )}
                         </td>
                         <td className="py-4 px-6 text-right space-x-2 whitespace-nowrap">
+                          {bill.status !== 'void' && bill.status !== 'cancelled' && (
+                            <button
+                              type="button"
+                              disabled={sendingSingleBillEmailId === bill.id}
+                              onClick={async () => {
+                                setSendingSingleBillEmailId(bill.id);
+                                setErrorMsg('');
+                                setSuccessMsg('');
+                                try {
+                                  const res = await dispatchBillNotificationEmails(
+                                    [bill],
+                                    bill.status === 'paid' ? 'bill_generated' : 'bill_generated'
+                                  );
+                                  if (res.sentCount > 0) {
+                                    setSuccessMsg(
+                                      `Bilingual Nepali + English Fee Bill Email sent to parent for ${bill.studentName} (${bill.billNo})!`
+                                    );
+                                  } else {
+                                    setErrorMsg(
+                                      `Could not send email for ${bill.studentName}: Parent/Guardian email address is not recorded in User Management.`
+                                    );
+                                  }
+                                } catch (err: any) {
+                                  setErrorMsg(err.message || 'Failed to send bill email.');
+                                } finally {
+                                  setSendingSingleBillEmailId(null);
+                                }
+                              }}
+                              className="p-2 text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-lg transition-all inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                              title="Send Bilingual Nepali + English Fee Bill Email with Portal Link to Parent"
+                            >
+                              {sendingSingleBillEmailId === bill.id ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <Mail className="w-3.5 h-3.5" />
+                              )}
+                              <span className="text-[9px] font-bold uppercase pr-1">Email Bill</span>
+                            </button>
+                          )}
+
                           <button
                             onClick={() => setPrintingBill(bill)}
                             className="p-2 text-slate-500 bg-slate-100 hover:bg-slate-200 rounded-lg transition-all inline-flex items-center gap-1 cursor-pointer"
@@ -2940,6 +3130,44 @@ export default function RemitBillsGeneratorTab({
                     {m} Month{m > 1 ? 's' : ''} {m === 3 ? '(Remit Standard)' : ''}
                   </button>
                 ))}
+              </div>
+
+              {/* 1-Click 3-Month Terminal Examination Remit Presets (Nepali School Standard) */}
+              <div className="pt-1.5">
+                <span className="text-[9px] font-black text-blue-800 uppercase tracking-widest pl-1 block mb-1.5">
+                  3-Month Terminal Exam Billing Presets (Auto-Selects 3 Months + Exam Fee)
+                </span>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {[
+                    { label: '1st Terminal (Baisakh – Ashadh)', start: 'Baisakh', end: 'Ashadh' },
+                    { label: '2nd Terminal (Shrawan – Ashwin)', start: 'Shrawan', end: 'Ashwin' },
+                    { label: '3rd Terminal (Kartik – Poush)', start: 'Kartik', end: 'Poush' },
+                    { label: 'Final Terminal (Magh – Chaitra)', start: 'Magh', end: 'Chaitra' },
+                  ].map((term) => {
+                    const isActivePreset = periodMonths === 3 && startMonth === term.start;
+                    return (
+                      <button
+                        key={term.start}
+                        type="button"
+                        onClick={() => {
+                          setPeriodMonths(3);
+                          handleStartMonthChange(term.start);
+                          setIncludeExam(true);
+                        }}
+                        className={`py-2 px-3 border rounded-xl text-left text-[11px] font-black transition-all cursor-pointer flex items-center justify-between ${
+                          isActivePreset
+                            ? 'border-blue-600 bg-blue-600 text-white shadow-xs'
+                            : 'border-blue-200 bg-blue-50/50 hover:bg-blue-100/70 text-blue-900'
+                        }`}
+                      >
+                        <span>{term.label}</span>
+                        <span className={`text-[9px] font-mono px-1.5 py-0.5 rounded ${isActivePreset ? 'bg-white/20 text-white' : 'bg-white text-blue-700 border border-blue-200'}`}>
+                          3M
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
 
               <div className="grid grid-cols-2 gap-4 pt-2">
@@ -3543,40 +3771,53 @@ export default function RemitBillsGeneratorTab({
               </div>
             </div>
 
-            <div className="pt-4 border-t border-slate-100 flex items-center justify-end gap-3">
-              {authorizedOverrideInfo && (
-                <div className="flex items-center gap-1.5 px-3 py-1.5 bg-amber-100 text-amber-900 rounded-xl text-xs font-bold border border-amber-300">
-                  <ShieldAlert className="w-4 h-4 text-amber-700" />
-                  <span>Override Active: {authorizedOverrideInfo.reason}</span>
-                  <button
-                    type="button"
-                    onClick={() => setAuthorizedOverrideInfo(null)}
-                    className="ml-1 text-amber-700 hover:text-amber-950 font-black cursor-pointer"
-                  >
-                    ×
-                  </button>
-                </div>
-              )}
-              <button
-                type="button"
-                disabled={
-                  generating || 
-                  verifyingFirestore ||
-                  (generationMode === 'student' && !selectedStudentId) || 
-                  (!authorizedOverrideInfo && !billingPlan.isGenerationAllowed)
-                }
-                onClick={handleGenerateBills}
-                className="px-6 py-3 rounded-xl bg-[#1B4F72] hover:bg-[#133c57] text-white font-bold text-xs uppercase tracking-wider transition-all disabled:opacity-50 active:scale-[0.98] cursor-pointer inline-flex items-center gap-1.5 shadow-md shadow-slate-200"
-              >
-                {generating || verifyingFirestore ? <Loader2 className="w-4 h-4 animate-spin" /> : null}
-                {generating
-                  ? 'Issuing Drafts...'
-                  : verifyingFirestore
-                  ? 'Verifying in Firestore...'
-                  : authorizedOverrideInfo
-                  ? `Authorized Override: Issue Bills (${targetStudentsForGen.length} Students)`
-                  : billingPlan.buttonLabel}
-              </button>
+            <div className="pt-4 border-t border-slate-100 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+              <label className="inline-flex items-center gap-2.5 text-xs font-bold text-indigo-900 bg-indigo-50/80 border border-indigo-200/80 px-3.5 py-2.5 rounded-xl cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={autoSendEmailOnGenerate}
+                  onChange={(e) => setAutoSendEmailOnGenerate(e.target.checked)}
+                  className="w-4 h-4 rounded border-indigo-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
+                />
+                <Mail className="w-4 h-4 text-indigo-600 shrink-0" />
+                <span>Auto-send Bilingual Nepali + English Bill Email to all parents in bulk</span>
+              </label>
+
+              <div className="flex items-center justify-end gap-3 self-end sm:self-auto">
+                {authorizedOverrideInfo && (
+                  <div className="flex items-center gap-1.5 px-3 py-1.5 bg-amber-100 text-amber-900 rounded-xl text-xs font-bold border border-amber-300">
+                    <ShieldAlert className="w-4 h-4 text-amber-700" />
+                    <span>Override Active: {authorizedOverrideInfo.reason}</span>
+                    <button
+                      type="button"
+                      onClick={() => setAuthorizedOverrideInfo(null)}
+                      className="ml-1 text-amber-700 hover:text-amber-950 font-black cursor-pointer"
+                    >
+                      ×
+                    </button>
+                  </div>
+                )}
+                <button
+                  type="button"
+                  disabled={
+                    generating || 
+                    verifyingFirestore || 
+                    (generationMode === 'student' && !selectedStudentId) || 
+                    (!authorizedOverrideInfo && !billingPlan.isGenerationAllowed)
+                  }
+                  onClick={handleGenerateBills}
+                  className="px-6 py-3 rounded-xl bg-[#1B4F72] hover:bg-[#133c57] text-white font-bold text-xs uppercase tracking-wider transition-all disabled:opacity-50 active:scale-[0.98] cursor-pointer inline-flex items-center gap-1.5 shadow-md shadow-slate-200"
+                >
+                  {generating || verifyingFirestore ? <Loader2 className="w-4 h-4 animate-spin" /> : null}
+                  {generating
+                    ? 'Issuing Drafts...'
+                    : verifyingFirestore
+                    ? 'Verifying in Firestore...'
+                    : authorizedOverrideInfo
+                    ? `Authorized Override: Issue Bills (${targetStudentsForGen.length} Students)`
+                    : billingPlan.buttonLabel}
+                </button>
+              </div>
             </div>
           </div>
 

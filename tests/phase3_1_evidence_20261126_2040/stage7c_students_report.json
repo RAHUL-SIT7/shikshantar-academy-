@@ -1,0 +1,103 @@
+{
+  "stage": "stage7c_students",
+  "timestamp": "2026-11-27T04:51:55.917Z",
+  "total": 14,
+  "passed": 14,
+  "failed": 0,
+  "forbiddenNetworkHits": [],
+  "consoleErrors": [
+    "[student1 console.error] The script has an unsupported MIME type ('text/html').",
+    "[student1 console.error] The script has an unsupported MIME type ('text/html').",
+    "[student1 console.error] The script has an unsupported MIME type ('text/html').",
+    "[student1 console.error] The script has an unsupported MIME type ('text/html').",
+    "[student2 console.error] The script has an unsupported MIME type ('text/html').",
+    "[student2 console.error] The script has an unsupported MIME type ('text/html').",
+    "[student2 console.error] The script has an unsupported MIME type ('text/html')."
+  ],
+  "checks": [
+    {
+      "id": "7C-01-S1-LOGIN",
+      "description": "Student 1 authenticates through actual /login UI against Firebase Auth Emulator",
+      "passed": true,
+      "detail": "path=/"
+    },
+    {
+      "id": "7C-02-S1-DASHBOARD-AND-RESULT-LOAD",
+      "description": "Student 1 dashboard and result page load cleanly with authenticated student profile",
+      "passed": true,
+      "detail": "dashLoaded=true, resultPageLoaded=true"
+    },
+    {
+      "id": "7C-03-S1-OWN-PUBLISHED-RESULTS",
+      "description": "Student 1 can view their own published Second Terminal (272/300, 90.7%, GPA 3.87, PASSED) and First Terminal results",
+      "passed": true,
+      "detail": "examOptions=[\"All Exam Types\",\"First Terminal Examination\",\"Second Terminal Examination\"], seesMarksAndPassed=true"
+    },
+    {
+      "id": "7C-05-S1-CANNOT-ACCESS-DRAFT-RESULTS",
+      "description": "Student 1 cannot access draft or unpublished results (Third Terminal Examination excluded from UI and API)",
+      "passed": true,
+      "detail": "draftInUi=false, draftInApi=false, returnedExams=[\"FIRST_TERMINAL_10_A_2083\",\"SECOND_TERMINAL_10_A_2083\"]"
+    },
+    {
+      "id": "7C-13-STUDENT-BTN-NAVY-GOLD-AND-FOCUS",
+      "description": "Student Download Report Card button transitions Navy (#0F2744) -> Warm Gold hover (#EAB308) -> Darker Gold pressed (#CA8A04 + scale 0.98) and renders warm gold :focus-visible outline (#D97706)",
+      "passed": true,
+      "detail": "default=rgb(15, 39, 68)/rgb(255, 255, 255), hover=rgb(234, 179, 8)/rgb(15, 23, 42), active=rgb(202, 138, 4)/matrix(0.98, 0, 0, 0.98, 0, 0), focus=2px solid rgb(217, 119, 6) (focused=true)"
+    },
+    {
+      "id": "7C-04-S1-CANNOT-SEE-S2-RESULTS",
+      "description": "Student 1 cannot see Student 2 results in UI (even via ?studentId= URL tamper) and API rejects cross-student queries with 403",
+      "passed": true,
+      "detail": "uiExposesS2=false, apiByUid=403, apiByStudentId=403"
+    },
+    {
+      "id": "7C-06-S1-NO-ADMIN-OR-TEACHER-CONTROLS",
+      "description": "Student 1 cannot access Admin/Teacher UI controls, /admin route redirects away even after localStorage tamper, and Teacher/Admin APIs reject with 403",
+      "passed": true,
+      "detail": "adminSearch=false, classBtns=false, adminRedirectPath=/, teacherDashApi=403, saveMarksApi=403, publishApi=403"
+    },
+    {
+      "id": "7C-07-S2-LOGIN",
+      "description": "Student 2 authenticates through actual /login UI against Firebase Auth Emulator",
+      "passed": true,
+      "detail": "path=/"
+    },
+    {
+      "id": "7C-08-S2-OWN-PUBLISHED-NG-RESULT",
+      "description": "Student 2 sees their own published NG result (Bina Test Adhikari, Grade NG, Mathematics requiring improvement, NG / FAIL)",
+      "passed": true,
+      "detail": "seesOwnNg=true"
+    },
+    {
+      "id": "7C-09-S2-NG-GPA-AND-PERCENTAGE-DASH",
+      "description": "Student 2 NG result displays GPA as \"-\" and Percentage as \"-\" (does not display an overall percentage)",
+      "passed": true,
+      "detail": "cards={\"total\":\"192/300\",\"percentage\":\"-\",\"grade\":\"NG\",\"gpa\":\"-\"}"
+    },
+    {
+      "id": "7C-10-S2-CANNOT-ACCESS-S1-RESULTS",
+      "description": "Student 2 cannot access Student 1 results via UI URL tampering or API (?studentId= returns 403)",
+      "passed": true,
+      "detail": "uiExposesS1=false, apiContainsS1=false, apiByUid=403, apiByStudentId=403"
+    },
+    {
+      "id": "7C-11-HISTORICAL-RESULT-OWNERSHIP",
+      "description": "Historical published result (First Terminal Examination, Rank #1) is accessible to rightful owner Student 1 and inaccessible to Student 2",
+      "passed": true,
+      "detail": "s1SeesOwnHistorical=true, s2HasS1HistoricalExam=false, s2CrossQueryStatus=403"
+    },
+    {
+      "id": "7C-12-STUDENT-NOTIFICATION-BELL-SCOPING",
+      "description": "Student 1 and Student 2 notification bells display only their own published-result notifications and zero cross-student, Teacher, or Admin notifications",
+      "passed": true,
+      "detail": "s1(visible=true,own=true,leak=false), s2(visible=true,own=true,leak=false)"
+    },
+    {
+      "id": "7C-14-ZERO-ASSERTIONS-UNAUTHORIZED-API-OR-PROD-NET",
+      "description": "Zero unauthorized API access allowed (all 7 cross-student/role probes returned 403), zero Firestore INTERNAL ASSERTION errors, and zero production network requests",
+      "passed": true,
+      "detail": "allUnauthBlocked=true, assertionErrors=0, forbiddenHits=0"
+    }
+  ]
+}

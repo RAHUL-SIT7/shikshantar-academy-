@@ -44,7 +44,9 @@ service cloud.firestore {
     function isBootstrapOwner() {
       return isSignedIn() &&
         request.auth.token != null &&
+        ('email' in request.auth.token) &&
         request.auth.token.email == 'rahulsah4534@gmail.com' &&
+        ('email_verified' in request.auth.token) &&
         request.auth.token.email_verified == true;
     }
 
@@ -98,7 +100,7 @@ service cloud.firestore {
 
     function normalizeClass(cls) {
       return cls is string
-        ? (cls.size() > 6 && cls.lower().matches('^class\\s+.*') ? cls.substring(6).trim() : cls.trim())
+        ? (cls.size() > 6 && cls.lower().matches('^class\\s+.*') ? cls[6:cls.size()].trim() : cls.trim())
         : '';
     }
 
@@ -137,22 +139,26 @@ service cloud.firestore {
       return hasUserDoc() && checkClassTeacher(data);
     }
 
-    function isAuthorizedSubjectTeacherData(u, data) {
-      let normClass = (data != null && ('class' in data) && data.class is string) ? normalizeClass(data.class) : '';
+    function hasMatchingSubjectAssignmentKey(keys, data) {
+      let normClass = normalizeClass(data.class);
       let compactClass = normClass.replace('\\s+', '');
-      let normSec = (data != null && ('section' in data) && data.section is string && data.section != '') ? data.section : 'A';
-      let recYear = data != null ? extractRecordYear(data) : '';
-      let subjKey = (data != null && ('subjectKey' in data) && data.subjectKey is string) ? data.subjectKey : '';
-      let exactKey = normClass + '_' + subjKey + '_' + normSec + '_' + recYear;
-      let allSecKey = normClass + '_' + subjKey + '_All_' + recYear;
-      let compactExactKey = compactClass + '_' + subjKey + '_' + normSec + '_' + recYear;
-      let compactAllSecKey = compactClass + '_' + subjKey + '_All_' + recYear;
+      let normSec = (('section' in data) && data.section is string && data.section != '') ? data.section : 'A';
+      let recYear = extractRecordYear(data);
+      let subjKey = data.subjectKey;
+      return normClass != '' && recYear != '' && keys.hasAny([
+        normClass + '_' + subjKey + '_' + normSec + '_' + recYear,
+        normClass + '_' + subjKey + '_All_' + recYear,
+        compactClass + '_' + subjKey + '_' + normSec + '_' + recYear,
+        compactClass + '_' + subjKey + '_All_' + recYear
+      ]);
+    }
+
+    function isAuthorizedSubjectTeacherData(u, data) {
       return data != null &&
-        subjKey != '' &&
-        normClass != '' &&
-        recYear != '' &&
         ('assignmentKeys' in u) && u.assignmentKeys is list &&
-        u.assignmentKeys.hasAny([exactKey, allSecKey, compactExactKey, compactAllSecKey]);
+        ('class' in data) && data.class is string &&
+        ('subjectKey' in data) && data.subjectKey is string && data.subjectKey != '' &&
+        hasMatchingSubjectAssignmentKey(u.assignmentKeys, data);
     }
 
     function checkTeacherForClass(data) {
@@ -182,20 +188,22 @@ service cloud.firestore {
     }
 
     function isValidSubjectMapping(data) {
-      return (
-        (isValidStandardSubjectMapping(data.subjectKey, data.subject) &&
-         (!('customSubjectId' in data) || data.customSubjectId == null || data.customSubjectId == '')) ||
-        (('customSubjectId' in data) && data.customSubjectId != '' &&
-         exists(/databases/$(database)/documents/custom_subjects/$(data.customSubjectId)) &&
-         get(/databases/$(database)/documents/custom_subjects/$(data.customSubjectId)).data.status == 'ACTIVE' &&
-         get(/databases/$(database)/documents/custom_subjects/$(data.customSubjectId)).data.name == data.subject &&
-         (get(/databases/$(database)/documents/custom_subjects/$(data.customSubjectId)).data.targetClass == 'All' ||
-          matchesClass(get(/databases/$(database)/documents/custom_subjects/$(data.customSubjectId)).data.targetClass, data.class)) &&
-         data.thFull == get(/databases/$(database)/documents/custom_subjects/$(data.customSubjectId)).data.thFullMarks &&
-         data.prFull == get(/databases/$(database)/documents/custom_subjects/$(data.customSubjectId)).data.prFullMarks &&
-         data.thPass == get(/databases/$(database)/documents/custom_subjects/$(data.customSubjectId)).data.thPassMarks &&
-         data.prPass == get(/databases/$(database)/documents/custom_subjects/$(data.customSubjectId)).data.prPassMarks)
-      );
+      let hasCustom = ('customSubjectId' in data) && data.customSubjectId is string && data.customSubjectId != '';
+      return (!hasCustom && isValidStandardSubjectMapping(data.subjectKey, data.subject)) ||
+        (hasCustom && isValidCustomSubjectMapping(data, data.customSubjectId));
+    }
+
+    function isValidCustomSubjectMapping(data, customId) {
+      let csRef = /databases/$(database)/documents/custom_subjects/$(customId);
+      let cs = get(csRef).data;
+      return exists(csRef) &&
+        cs.status == 'ACTIVE' &&
+        cs.name == data.subject &&
+        (cs.targetClass == 'All' || matchesClass(cs.targetClass, data.class)) &&
+        data.thFull == cs.thFullMarks &&
+        data.prFull == cs.prFullMarks &&
+        data.thPass == cs.thPassMarks &&
+        data.prPass == cs.prPassMarks;
     }
 
     function isValidMarksComponent(marks, fullMarks) {
@@ -233,21 +241,23 @@ service cloud.firestore {
     }
 
     function isParentExamPublished(examId) {
-      return exists(/databases/$(database)/documents/exams/$(examId)) &&
-        get(/databases/$(database)/documents/exams/$(examId)).data.published == true &&
-        get(/databases/$(database)/documents/exams/$(examId)).data.status == 'PUBLISHED';
+      let exRef = /databases/$(database)/documents/exams/$(examId);
+      let ex = get(exRef).data;
+      return exists(exRef) && ex.published == true && ex.status == 'PUBLISHED';
     }
 
     function isParentExamDraftOrReview(examId) {
-      return exists(/databases/$(database)/documents/exams/$(examId)) &&
-        get(/databases/$(database)/documents/exams/$(examId)).data.published == false &&
-        get(/databases/$(database)/documents/exams/$(examId)).data.status in ['NOT STARTED', 'IN PROGRESS', 'DRAFT', 'READY FOR REVIEW', 'READY_FOR_REVIEW'];
+      let exRef = /databases/$(database)/documents/exams/$(examId);
+      let ex = get(exRef).data;
+      return exists(exRef) &&
+        ex.published == false &&
+        ex.status in ['NOT STARTED', 'IN PROGRESS', 'DRAFT', 'READY FOR REVIEW', 'READY_FOR_REVIEW'];
     }
 
     function isParentExamApprovedForPublish(examId) {
-      return exists(/databases/$(database)/documents/exams/$(examId)) &&
-        get(/databases/$(database)/documents/exams/$(examId)).data.published == false &&
-        get(/databases/$(database)/documents/exams/$(examId)).data.status == 'APPROVED';
+      let exRef = /databases/$(database)/documents/exams/$(examId);
+      let ex = get(exRef).data;
+      return exists(exRef) && ex.published == false && ex.status == 'APPROVED';
     }
 
     function matchesParentExamMetadata(data) {
@@ -255,6 +265,91 @@ service cloud.firestore {
       return matchesClass(data.class, p.class) &&
         data.section == p.section &&
         data.academicYear == p.academicYear;
+    }
+
+    function isDraftOrReviewExamStatus(status) {
+      return status in ['NOT STARTED', 'IN PROGRESS', 'DRAFT', 'READY FOR REVIEW', 'READY_FOR_REVIEW'];
+    }
+
+    function canUserManageExamResult(ex, d, u) {
+      return isUserDocActive(u) && ('role' in u) && (
+        (d.published == false && isDraftOrReviewExamStatus(ex.status) && (
+          u.role in ['admin', 'ADMIN', 'Admin'] ||
+          (u.role in ['teacher', 'TEACHER', 'Teacher', 'class_teacher', 'CLASS_TEACHER'] && (
+            isAuthorizedClassTeacherData(u, d) || isAuthorizedSubjectTeacherData(u, d)
+          ))
+        )) ||
+        (d.published == true && ex.status == 'APPROVED' && u.role in ['admin', 'ADMIN', 'Admin'])
+      );
+    }
+
+    function canManageExamResultWriteWithExam(ex, d) {
+      return ex.published == false && (
+        (isBootstrapOwner() && (
+          (d.published == false && isDraftOrReviewExamStatus(ex.status)) ||
+          (d.published == true && ex.status == 'APPROVED')
+        )) ||
+        (hasUserDoc() && canUserManageExamResult(ex, d, getUserData()))
+      );
+    }
+
+    function canManageExamResultWrite(d) {
+      let exRef = /databases/$(database)/documents/exams/$(d.examId);
+      return exists(exRef) && canManageExamResultWriteWithExam(get(exRef).data, d);
+    }
+
+    function canCreateResultWithExam(d, ex) {
+      return matchesClass(d.class, ex.class) &&
+        d.section == ex.section &&
+        d.academicYear == ex.academicYear &&
+        isValidSubjectMapping(d) &&
+        isValidResultPayload(d) &&
+        canManageExamResultWriteWithExam(ex, d);
+    }
+
+    function canUpdateResultDoc(d, r) {
+      return r.published != true &&
+        d.examId == r.examId &&
+        d.studentUid == r.studentUid &&
+        d.subjectKey == r.subjectKey &&
+        d.subject == r.subject &&
+        (!('customSubjectId' in r) ? !('customSubjectId' in d) : (('customSubjectId' in d) && d.customSubjectId == r.customSubjectId)) &&
+        d.thFull == r.thFull &&
+        d.prFull == r.prFull &&
+        d.thPass == r.thPass &&
+        d.prPass == r.prPass &&
+        d.fullMarks == r.fullMarks &&
+        matchesClass(d.class, r.class) &&
+        d.section == r.section &&
+        d.academicYear == r.academicYear &&
+        isValidResultPayload(d) &&
+        canManageExamResultWrite(d);
+    }
+
+    function canUserManageSummary(ex, d, u) {
+      return isUserDocActive(u) && ('role' in u) && (
+        (d.published == false && isDraftOrReviewExamStatus(ex.status) && (
+          u.role in ['admin', 'ADMIN', 'Admin'] ||
+          (u.role in ['teacher', 'TEACHER', 'Teacher', 'class_teacher', 'CLASS_TEACHER'] &&
+            isAuthorizedClassTeacherData(u, d))
+        )) ||
+        (d.published == true && ex.status == 'APPROVED' && u.role in ['admin', 'ADMIN', 'Admin'])
+      );
+    }
+
+    function canManageSummaryWriteWithExam(ex, d) {
+      return ex.published == false && (
+        (isBootstrapOwner() && (
+          (d.published == false && isDraftOrReviewExamStatus(ex.status)) ||
+          (d.published == true && ex.status == 'APPROVED')
+        )) ||
+        (hasUserDoc() && canUserManageSummary(ex, d, getUserData()))
+      );
+    }
+
+    function canManageSummaryWrite(d) {
+      let exRef = /databases/$(database)/documents/exams/$(d.examId);
+      return exists(exRef) && canManageSummaryWriteWithExam(get(exRef).data, d);
     }
 
     // ==========================================
@@ -284,7 +379,21 @@ service cloud.firestore {
           !('fees' in request.resource.data) &&
           !('scholarship' in request.resource.data) &&
           !('scholarshipStatus' in request.resource.data) &&
-          !('scholarshipAmount' in request.resource.data)
+          !('scholarshipAmount' in request.resource.data) &&
+          !('familyId' in request.resource.data) &&
+          !('linkedSiblingUids' in request.resource.data) &&
+          !('primarySiblingStudentId' in request.resource.data) &&
+          !('isPrimarySibling' in request.resource.data) &&
+          !('children' in request.resource.data) &&
+          !('permanentStudentId' in request.resource.data) &&
+          !('permanentTeacherId' in request.resource.data) &&
+          !('permanentAdminId' in request.resource.data) &&
+          !('adminIssuedPassword' in request.resource.data) &&
+          !('passwordIssuedAt' in request.resource.data) &&
+          !('passwordSetByAdminAt' in request.resource.data) &&
+          !('passwordSetByAdminUid' in request.resource.data) &&
+          !('billingHold' in request.resource.data) &&
+          !('academicStatus' in request.resource.data)
         ) ||
         (
           isAdmin() &&
@@ -310,7 +419,12 @@ service cloud.firestore {
             'assignmentKeys', 'teachingAssignments',
             'primaryClassTeacher', 'primaryClassTeacherYear', 'primaryClassTeacherSection',
             'advanceBalance', 'previousYearDue', 'monthlyFee', 'fees',
-            'scholarship', 'scholarshipStatus', 'scholarshipAmount'
+            'scholarship', 'scholarshipStatus', 'scholarshipAmount',
+            'familyId', 'linkedSiblingUids', 'primarySiblingStudentId', 'isPrimarySibling', 'children',
+            'permanentStudentId', 'permanentTeacherId', 'permanentAdminId',
+            'studentId', 'teacherId', 'adminId', 'staffId', 'authEmail',
+            'adminIssuedPassword', 'passwordIssuedAt', 'passwordSetByAdminAt', 'passwordSetByAdminUid',
+            'billingHold', 'academicStatus'
           ]) &&
           !(resource.data.deviceVerificationEnforced == true && request.resource.data.deviceVerificationEnforced != true)
         )
@@ -410,6 +524,7 @@ service cloud.firestore {
         (!('workflowMode' in request.resource.data) || request.resource.data.workflowMode in ['STANDALONE', 'CONNECTED']);
 
       allow update: if (
+        resource != null &&
         resource.data.status != 'PUBLISHED' && resource.data.published != true &&
         request.resource.data.id == resource.data.id &&
         matchesClass(request.resource.data.class, resource.data.class) &&
@@ -463,7 +578,7 @@ service cloud.firestore {
     }
 
     match /results/{resultId} {
-      allow read: if isSignedIn() && isActiveUserDoc() && (
+      allow get: if isSignedIn() && isActiveUserDoc() && (
         isAdmin() ||
         (resource != null && isAuthorizedTeacherForClass(resource.data)) ||
         (
@@ -473,42 +588,21 @@ service cloud.firestore {
           isStudentOwner(resource.data.studentUid)
         )
       );
-      allow create: if (
+      allow list: if isSignedIn() && isActiveUserDoc() && (
+        isAdmin() ||
+        (resource != null && isAuthorizedTeacherForClass(resource.data)) ||
+        (resource != null && resource.data.published == true && isStudentOwner(resource.data.studentUid))
+      );
+      allow create: if isSignedIn() &&
         resultId == request.resource.data.examId + '_' + request.resource.data.studentUid + '_' + request.resource.data.subjectKey &&
         exists(/databases/$(database)/documents/exams/$(request.resource.data.examId)) &&
-        matchesParentExamMetadata(request.resource.data) &&
-        isValidSubjectMapping(request.resource.data) &&
-        isValidResultPayload(request.resource.data) &&
-        (
-          (request.resource.data.published == false && isParentExamDraftOrReview(request.resource.data.examId) && (isAdmin() || isAuthorizedTeacherForClass(request.resource.data))) ||
-          (request.resource.data.published == true && isParentExamApprovedForPublish(request.resource.data.examId) && isAdmin())
-        )
-      );
-      allow update: if (
-        resource.data.published != true &&
-        request.resource.data.examId == resource.data.examId &&
-        request.resource.data.studentUid == resource.data.studentUid &&
-        request.resource.data.subjectKey == resource.data.subjectKey &&
-        request.resource.data.thFull == resource.data.thFull &&
-        request.resource.data.prFull == resource.data.prFull &&
-        request.resource.data.thPass == resource.data.thPass &&
-        request.resource.data.prPass == resource.data.prPass &&
-        request.resource.data.fullMarks == resource.data.fullMarks &&
-        matchesClass(request.resource.data.class, resource.data.class) &&
-        request.resource.data.section == resource.data.section &&
-        request.resource.data.academicYear == resource.data.academicYear &&
-        isValidSubjectMapping(request.resource.data) &&
-        isValidResultPayload(request.resource.data) &&
-        (
-          (request.resource.data.published == false && isParentExamDraftOrReview(request.resource.data.examId) && (isAdmin() || isAuthorizedTeacherForClass(request.resource.data))) ||
-          (request.resource.data.published == true && isParentExamApprovedForPublish(request.resource.data.examId) && isAdmin())
-        )
-      );
+        canCreateResultWithExam(request.resource.data, get(/databases/$(database)/documents/exams/$(request.resource.data.examId)).data);
+      allow update: if isSignedIn() && resource != null && canUpdateResultDoc(request.resource.data, resource.data);
       allow delete: if isAdmin() && resource.data.published != true;
     }
 
     match /resultSummary/{summaryId} {
-      allow read: if isSignedIn() && isActiveUserDoc() && (
+      allow get: if isSignedIn() && isActiveUserDoc() && (
         isAdmin() ||
         (resource != null && isAuthorizedTeacherForClass(resource.data)) ||
         (
@@ -518,7 +612,12 @@ service cloud.firestore {
           isStudentOwner(resource.data.studentUid)
         )
       );
-      allow create: if (
+      allow list: if isSignedIn() && isActiveUserDoc() && (
+        isAdmin() ||
+        (resource != null && isAuthorizedTeacherForClass(resource.data)) ||
+        (resource != null && resource.data.published == true && isStudentOwner(resource.data.studentUid))
+      );
+      allow create: if isSignedIn() && (
         summaryId == request.resource.data.examId + '_' + request.resource.data.studentUid &&
         exists(/databases/$(database)/documents/exams/$(request.resource.data.examId)) &&
         matchesParentExamMetadata(request.resource.data) &&
@@ -526,12 +625,9 @@ service cloud.firestore {
         request.resource.data.totalMarks is number && request.resource.data.totalMarks >= 0 &&
         request.resource.data.percentage is number && request.resource.data.percentage >= 0 && request.resource.data.percentage <= 100 &&
         (request.resource.data.gpa == null || (request.resource.data.gpa is number && request.resource.data.gpa >= 0 && request.resource.data.gpa <= 4.0)) &&
-        (
-          (request.resource.data.published == false && isParentExamDraftOrReview(request.resource.data.examId) && (isAdmin() || isAuthorizedClassTeacher(request.resource.data))) ||
-          (request.resource.data.published == true && isParentExamApprovedForPublish(request.resource.data.examId) && isAdmin())
-        )
+        canManageSummaryWrite(request.resource.data)
       );
-      allow update: if (
+      allow update: if isSignedIn() && resource != null && (
         resource.data.published != true &&
         summaryId == request.resource.data.examId + '_' + request.resource.data.studentUid &&
         request.resource.data.examId == resource.data.examId &&
@@ -542,10 +638,7 @@ service cloud.firestore {
         request.resource.data.totalMarks is number && request.resource.data.totalMarks >= 0 &&
         request.resource.data.percentage is number && request.resource.data.percentage >= 0 && request.resource.data.percentage <= 100 &&
         (request.resource.data.gpa == null || (request.resource.data.gpa is number && request.resource.data.gpa >= 0 && request.resource.data.gpa <= 4.0)) &&
-        (
-          (request.resource.data.published == false && isParentExamDraftOrReview(request.resource.data.examId) && (isAdmin() || isAuthorizedClassTeacher(request.resource.data))) ||
-          (request.resource.data.published == true && isParentExamApprovedForPublish(request.resource.data.examId) && isAdmin())
-        )
+        canManageSummaryWrite(request.resource.data)
       );
       allow delete: if isAdmin() && resource.data.published != true;
     }
@@ -559,7 +652,7 @@ service cloud.firestore {
       allow create, update, delete: if isAdmin();
 
       match /records/{recordId} {
-        allow read: if isSignedIn() && isActiveUserDoc() && (
+        allow get: if isSignedIn() && isActiveUserDoc() && (
           isAdmin() ||
           (resource != null && isAuthorizedTeacherForClass(resource.data)) ||
           (
@@ -569,7 +662,12 @@ service cloud.firestore {
             isStudentOwner(studentUid)
           )
         );
-        allow create: if (
+        allow list: if isSignedIn() && isActiveUserDoc() && (
+          isAdmin() ||
+          (resource != null && isAuthorizedTeacherForClass(resource.data)) ||
+          (resource != null && resource.data.published == true && isStudentOwner(studentUid))
+        );
+        allow create: if isSignedIn() && (
           recordId == request.resource.data.examId + '_' + studentUid + '_' + request.resource.data.subjectKey &&
           request.resource.data.studentUid == studentUid &&
           exists(/databases/$(database)/documents/exams/$(request.resource.data.examId)) &&
@@ -581,7 +679,7 @@ service cloud.firestore {
             (request.resource.data.published == true && isParentExamApprovedForPublish(request.resource.data.examId) && isAdmin())
           )
         );
-        allow update: if (
+        allow update: if isSignedIn() && (
           resource.data.published != true &&
           recordId == request.resource.data.examId + '_' + studentUid + '_' + request.resource.data.subjectKey &&
           request.resource.data.studentUid == studentUid &&
@@ -728,7 +826,8 @@ service cloud.firestore {
     }
 
     match /salary_structures/{structureId} {
-      allow read, write: if isAdmin();
+      allow read: if isAdmin() || (isTeacher() && request.auth.uid == structureId);
+      allow write: if isAdmin();
     }
 
     match /salary_records/{recordId} {

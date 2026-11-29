@@ -1,0 +1,332 @@
+{
+  "timestamp": "2026-11-26T19:13:28.860Z",
+  "projectId": "demo-shikshantar-test",
+  "total": 42,
+  "passed": 42,
+  "failed": 0,
+  "personas": {
+    "admin": {
+      "uid": "JWX4XRs2FPDDk5gzgLtu9Cu6LLtF",
+      "email": "admin.e2e@shikshantar.edu.np"
+    },
+    "classTeacher": {
+      "uid": "XwtCSJB4Z8w4s79yVgEto9CiXRkZ",
+      "email": "classteacher.e2e@shikshantar.edu.np"
+    },
+    "subjectTeacher": {
+      "uid": "Fsg0a5oZmf8mV71IOJpfQCWaa4aY",
+      "email": "subjectteacher.e2e@shikshantar.edu.np"
+    },
+    "student1": {
+      "uid": "99NlRCKHomVAbYqMLfRVTcqM7LEn",
+      "email": "student1.e2e@shikshantar.edu.np",
+      "studentId": "E2E-2083-10A01"
+    },
+    "student2": {
+      "uid": "1BcnVuMRI04r1lesK5ltEWT35cnm",
+      "email": "student2.e2e@shikshantar.edu.np",
+      "studentId": "E2E-2083-10A02"
+    }
+  },
+  "exams": {
+    "historicalExamId": "first_terminal_examination_10_a_2083",
+    "workflowExamId": "SECOND_TERMINAL_10_A_2083",
+    "draftExamId": "THIRD_TERMINAL_10_A_2083"
+  },
+  "checks": [
+    {
+      "stage": "STAGE-1",
+      "id": "S1-EMULATOR-RESET",
+      "description": "Reset isolated Firestore & Auth Emulators cleanly",
+      "passed": true,
+      "detail": "firestore=200, auth=200, project=demo-shikshantar-test"
+    },
+    {
+      "stage": "STAGE-6",
+      "id": "S6-INIT-EXAM",
+      "description": "Admin initializes Second Terminal Examination (Class 10 A, 2083)",
+      "passed": true,
+      "detail": "status=200, examId=SECOND_TERMINAL_10_A_2083"
+    },
+    {
+      "stage": "STAGE-4",
+      "id": "S4-UNAUTH-API-DENIED",
+      "description": "Unauthenticated direct API call to /api/results/save-marks is rejected",
+      "passed": true,
+      "detail": "status=401, error=Unauthorized: Missing or malformed Authorization header. Expected 'Bearer <token>'."
+    },
+    {
+      "stage": "STAGE-4",
+      "id": "S4-STUDENT-WRITE-DENIED",
+      "description": "Student direct API call to /api/results/save-marks is rejected",
+      "passed": true,
+      "detail": "status=403, error=Forbidden: Only Administrators and authorized Teachers can save marks."
+    },
+    {
+      "stage": "STAGE-4",
+      "id": "S4-SUBJECT-TEACHER-UNASSIGNED-DENIED",
+      "description": "Subject Teacher (Mathematics) blocked from saving unassigned subject (Science)",
+      "passed": true,
+      "detail": "status=403, error=Forbidden: You are not authorized to save marks for this class, section, academic year, and subject."
+    },
+    {
+      "stage": "STAGE-4",
+      "id": "S4-CLASS-TEACHER-UNASSIGNED-CLASS-DENIED",
+      "description": "Class Teacher (10-A) blocked from saving marks for unassigned Class 9",
+      "passed": true,
+      "detail": "status=403, error=Forbidden: You are not authorized to save marks for this class, section, academic year, and subject."
+    },
+    {
+      "stage": "STAGE-6",
+      "id": "S6-MATH-DRAFT-SAVE",
+      "description": "Subject Teacher saves Mathematics DRAFT marks (Student 1 pass, Student 2 TH=20/75 NG)",
+      "passed": true,
+      "detail": "status=200, saved=2, error="
+    },
+    {
+      "stage": "STAGE-6",
+      "id": "S6-SCI-DRAFT-SAVE",
+      "description": "Class Teacher saves Science DRAFT marks (Student 2 gets 94/100)",
+      "passed": true,
+      "detail": "status=200, error="
+    },
+    {
+      "stage": "STAGE-4",
+      "id": "S4-RULES-STU-OWN-PUBLISHED",
+      "description": "Firestore Rules allow Student 1 to read own PUBLISHED summary",
+      "passed": true,
+      "detail": "allowed=true"
+    },
+    {
+      "stage": "STAGE-4",
+      "id": "S4-RULES-STU-UNPUBLISHED-DENIED",
+      "description": "Firestore Rules block Student 1 from reading own UNPUBLISHED draft marks",
+      "passed": true,
+      "detail": "denied=true"
+    },
+    {
+      "stage": "STAGE-4",
+      "id": "S4-RULES-STU-OTHER-STUDENT-DENIED",
+      "description": "Firestore Rules block Student 1 from reading Student 2 published summary",
+      "passed": true,
+      "detail": "denied=true"
+    },
+    {
+      "stage": "STAGE-4",
+      "id": "S4-RULES-FORGE-NOTIF-DENIED",
+      "description": "Firestore Rules block client forging notifications",
+      "passed": true,
+      "detail": "denied=true"
+    },
+    {
+      "stage": "STAGE-4",
+      "id": "S4-INVALID-TOKEN-DENIED",
+      "description": "Malformed/invalid Bearer token on /api/results/save-marks is rejected (401)",
+      "passed": true,
+      "detail": "status=401, error=Unauthorized: Invalid, expired, or malformed authentication token."
+    },
+    {
+      "stage": "STAGE-4",
+      "id": "S4-EXPIRED-FORGED-TOKEN-DENIED",
+      "description": "Expired/forged JWT Bearer token on /api/results/publish is rejected (401)",
+      "passed": true,
+      "detail": "status=401, error=Unauthorized: Invalid, expired, or malformed authentication token."
+    },
+    {
+      "stage": "STAGE-4",
+      "id": "S4-RULES-PUBLISHED-IMMUTABLE",
+      "description": "Firestore Rules block direct client update to PUBLISHED resultSummary",
+      "passed": true,
+      "detail": "denied=true"
+    },
+    {
+      "stage": "STAGE-4",
+      "id": "S4-RULES-PUBLISHED-RESULTS-DOC-IMMUTABLE",
+      "description": "Firestore Rules block direct client update to PUBLISHED results doc",
+      "passed": true,
+      "detail": "denied=true"
+    },
+    {
+      "stage": "STAGE-4",
+      "id": "S4-RULES-AUDIT-LOGS-IMMUTABLE-ADMIN",
+      "description": "Firestore Rules block direct client creation/modification of audit_logs even as Admin",
+      "passed": true,
+      "detail": "denied=true"
+    },
+    {
+      "stage": "STAGE-4",
+      "id": "S4-RULES-LEDGER-AUDIT-IMMUTABLE",
+      "description": "Firestore Rules block direct client creation/modification of ledger_audit_logs",
+      "passed": true,
+      "detail": "denied=true"
+    },
+    {
+      "stage": "STAGE-4",
+      "id": "S4-C7-RULES-LIST-FAIL-CLOSED",
+      "description": "Firestore Rules C7 fail-closed: client list queries on results & resultSummary are denied",
+      "passed": true,
+      "detail": "resultsDenied=true, summaryDenied=true"
+    },
+    {
+      "stage": "STAGE-4",
+      "id": "S4-RULES-ST-DIRECT-UNASSIGNED-DENIED",
+      "description": "Firestore Rules block Subject Teacher direct write to unassigned Science doc",
+      "passed": true,
+      "detail": "denied=true"
+    },
+    {
+      "stage": "STAGE-4",
+      "id": "S4-C7-RULES-DRAFT-UPDATE-CEL-OK",
+      "description": "Firestore Rules C7: authorized Class Teacher draft update evaluates cleanly under 1000 CEL expression limit",
+      "passed": true,
+      "detail": "allowed=true"
+    },
+    {
+      "stage": "STAGE-6",
+      "id": "S6-INVALID-APPROVE-FROM-DRAFT",
+      "description": "Invalid transition: Approve Exam rejected while subjects are still DRAFT",
+      "passed": true,
+      "detail": "status=400, error=Examination must be in READY_FOR_REVIEW status before approval (current status: DRAFT). Ensure all subjects are submitted."
+    },
+    {
+      "stage": "STAGE-6",
+      "id": "S6-INVALID-PUBLISH-BEFORE-APPROVE",
+      "description": "Invalid transition: Publish rejected before exam is APPROVED",
+      "passed": true,
+      "detail": "status=400, error=Exam must be explicitly APPROVED by Admin before publication (current status: DRAFT). Approval and Publication are separate actions."
+    },
+    {
+      "stage": "STAGE-6",
+      "id": "S6-SUBMIT-MATH",
+      "description": "Subject Teacher submits Mathematics (DRAFT -> SUBMITTED)",
+      "passed": true,
+      "detail": "status=200, subjectStatus=SUBMITTED, error="
+    },
+    {
+      "stage": "STAGE-6",
+      "id": "S6-SUBMIT-SCI",
+      "description": "Class Teacher submits Science (DRAFT -> SUBMITTED)",
+      "passed": true,
+      "detail": "status=200, subjectStatus=SUBMITTED, examStatus=READY_FOR_REVIEW"
+    },
+    {
+      "stage": "STAGE-4",
+      "id": "S4-CLASS-TEACHER-APPROVE-DENIED",
+      "description": "Class Teacher blocked from approving exam",
+      "passed": true,
+      "detail": "status=403"
+    },
+    {
+      "stage": "STAGE-4",
+      "id": "S4-SUBJECT-TEACHER-PUBLISH-DENIED",
+      "description": "Subject Teacher blocked from publishing exam",
+      "passed": true,
+      "detail": "status=403"
+    },
+    {
+      "stage": "STAGE-6",
+      "id": "S6-CORRECTION-REQUESTED",
+      "description": "Admin requests correction on Mathematics (SUBMITTED -> CORRECTION_REQUESTED)",
+      "passed": true,
+      "detail": "status=200, subjectStatus=CORRECTION_REQUESTED, error="
+    },
+    {
+      "stage": "STAGE-6",
+      "id": "S6-CORRECTION-RESAVE",
+      "description": "Subject Teacher updates Mathematics after correction request",
+      "passed": true,
+      "detail": "status=200"
+    },
+    {
+      "stage": "STAGE-6",
+      "id": "S6-RESUBMIT-MATH",
+      "description": "Subject Teacher resubmits Mathematics (CORRECTION_REQUESTED -> RESUBMITTED)",
+      "passed": true,
+      "detail": "status=200, subjectStatus=RESUBMITTED"
+    },
+    {
+      "stage": "STAGE-6",
+      "id": "S6-ADMIN-APPROVE-EXAM",
+      "description": "Admin approves subjects & approves exam (READY_FOR_REVIEW -> APPROVED)",
+      "passed": true,
+      "detail": "math=200, sci=200, exam=200 (APPROVED), err="
+    },
+    {
+      "stage": "STAGE-6",
+      "id": "S6-ADMIN-PUBLISH",
+      "description": "Admin publishes approved exam (APPROVED -> PUBLISHED)",
+      "passed": true,
+      "detail": "status=200, error="
+    },
+    {
+      "stage": "STAGE-6",
+      "id": "S6-PASS-SUMMARY-VERIFIED",
+      "description": "Published PASS student summary has valid GPA, percentage, personalizedRemark, templateSnapshot, and NO new rank",
+      "passed": true,
+      "detail": "status=PASSED, gpa=3.8, pct=88, rank=null, hasSnap=true, remarkLen=41"
+    },
+    {
+      "stage": "STAGE-6",
+      "id": "S6-NG-SUMMARY-VERIFIED",
+      "description": "Published NG student (failed 1 TH component despite 94/100 in Science) has status=NG, gpa=null, failedSubjects=[Mathematics]",
+      "passed": true,
+      "detail": "status=NG, gpa=null, pct=null, failedSubjects=[\"Mathematics\"]"
+    },
+    {
+      "stage": "STAGE-6",
+      "id": "S6-PUBLISHED-IMMUTABLE-API",
+      "description": "Editing marks on PUBLISHED exam via API is rejected (immutability enforced)",
+      "passed": true,
+      "detail": "status=400, error=Cannot update published exam. Published results are immutable."
+    },
+    {
+      "stage": "STAGE-6",
+      "id": "S6-NO-DUPLICATE-PUBLISH-OR-NOTIF",
+      "description": "Duplicate publication is rejected (409) and creates ZERO duplicate notifications",
+      "passed": true,
+      "detail": "dupStatus=409, notifBefore=2, notifAfter=2"
+    },
+    {
+      "stage": "STAGE-4",
+      "id": "S4-CLASS-TEACHER-UNPUBLISH-DENIED",
+      "description": "Class Teacher blocked from unpublishing exam",
+      "passed": true,
+      "detail": "status=403"
+    },
+    {
+      "stage": "STAGE-6",
+      "id": "S6-UNPUBLISH-SHORT-REASON-REJECTED",
+      "description": "Admin unpublish with <10 char reason is rejected",
+      "passed": true,
+      "detail": "status=400"
+    },
+    {
+      "stage": "STAGE-6",
+      "id": "S6-UNPUBLISH-WITH-REASON-OK",
+      "description": "Admin unpublish with detailed audit reason succeeds and unlocks exam",
+      "passed": true,
+      "detail": "status=200, examStatus=DRAFT, published=false"
+    },
+    {
+      "stage": "STAGE-6",
+      "id": "S6-REPUBLISH-OK",
+      "description": "Full re-submit -> re-approve -> re-publish pipeline succeeds after audit unpublish",
+      "passed": true,
+      "detail": "status=200"
+    },
+    {
+      "stage": "STAGE-1",
+      "id": "S1-DRAFT-EXAM-SEEDED",
+      "description": "Seed isolated Third Terminal DRAFT exam for Stage 3 browser marks-entry/autosave tests",
+      "passed": true,
+      "detail": "examId=THIRD_TERMINAL_10_A_2083"
+    },
+    {
+      "stage": "STAGE-1",
+      "id": "S1-ZERO-EXTERNAL-EMAILS",
+      "description": "Confirm zero external emails dispatched during isolated emulator testing",
+      "passed": true,
+      "detail": "outboxTotal=1, sentExternal=0"
+    }
+  ]
+}

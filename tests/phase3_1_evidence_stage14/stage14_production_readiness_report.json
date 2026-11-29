@@ -1,0 +1,133 @@
+{
+  "stage": "Stage 14 — Production Readiness Audit & Isolated Deployment Rehearsal",
+  "auditTimestampUtc": "2026-11-27T21:17:48Z",
+  "releaseDecision": "CONDITIONALLY READY",
+  "productionDeployed": false,
+  "productionDataModified": false,
+  "productionRulesModified": false,
+  "acceptedSourceModified": false,
+  "baselineVerification": {
+    "status": "PASS",
+    "srcTreeSha256": "72046e2a4fe253adf5aa69c8f079f6fa5cd11cbe8c955951f7a9421358d0b423",
+    "lockedFiles": {
+      "server.ts": "ef787afcf19557461e8d9291ea8403f472a929df012214a395b61e8bfd67ef36",
+      "firestore.rules": "f477503ac52142d6d2f947faddf84e338d00e73af8f4fa4afd80a05f044f4579",
+      "package.json": "b4eeb460015fe1c2d253627b44167e5496293e3f5ce2ca14491935f98abcdebf",
+      "src/lib/nepalGradingEngine.ts": "1918bae6811edd84f5e9a87767b98dfb9d29f0232f7b610ee1d39ae0f527f4a8",
+      "src/lib/canonicalResultEvaluator.ts": "607bea7a575994cc0cff1646758d8b7b888e9bfd6a89ae62a386c632c36bb406",
+      "src/lib/resultPreparationEngine.ts": "363597321af27413a2793a2ea670993b2c00d4e4e4a16a7a65e6ae5f4e2fb185",
+      "src/lib/academicPromotionEngine.ts": "351857454f5d1cdebd841e3e571481c0f084cd793ddd20b26a71344309ae8192",
+      "src/lib/reportCardPdfGenerator.ts": "d595e4abc637267cc2b463e03c803155599b552691d7e23414f45306a56373ee",
+      "src/lib/notoDevanagariFonts.ts": "9a073904c8bd98cb3322fa846ec81f25f699fd844933ab8add4688bbdf216e48",
+      "src/components/admin/UploadTab.tsx": "cfa91a2e375e19cbdb49cf29e9456022a4f1c418708d65d07aefa09f0d2104ca"
+    }
+  },
+  "stage14ExecutionSummary": {
+    "totalChecks": 31,
+    "pass": 25,
+    "warn": 6,
+    "fail": 0,
+    "prodNetworkHits": 0,
+    "externalCommsAttempts": 0,
+    "executionEvidencePath": "tests/phase3_1_evidence_stage14/stage14_audit_execution.json"
+  },
+  "phase6RegressionSummary": {
+    "typeScriptCheck": "PASS (0 errors)",
+    "productionViteBuild": "PASS (5 JS chunks, 0 emulator hosts, 0 private keys)",
+    "stage12Regression": "45 / 45 PASS",
+    "stage13AdversarialRegression": "47 / 47 PASS",
+    "stage13aTargetedRegression": "8 / 8 PASS",
+    "stage14RegressionEvidencePaths": [
+      "tests/phase3_1_evidence_20261127T211454Z_stage13a/stage13a_remediation_report.json",
+      "tests/phase3_1_evidence_20261127T211610Z_stage12/stage12_result_acceptance_report.json"
+    ],
+    "preservedAcceptedBaselineEvidencePaths": [
+      "tests/phase3_1_evidence_20261127T194203Z_stage13a/FINAL_ACCEPTANCE_SUMMARY.md",
+      "tests/phase3_1_evidence_20261127T194203Z_stage13a/stage13a_remediation_report.json",
+      "tests/phase3_1_evidence_20261127T194312Z_stage12/stage12_result_acceptance_report.json"
+    ]
+  },
+  "phase2FirestoreSecurityAudit": {
+    "status": "PASS WITH WARNINGS",
+    "findings": [
+      {
+        "id": "SEC-L507-CEL",
+        "severity": "WARN",
+        "ruleLocation": "firestore.rules:507-547 (/exams/{examId} allow update)",
+        "observedBehavior": "Assigned class teacher DRAFT->READY FOR REVIEW succeeded. Unassigned teacher, assigned teacher attempting publish escalation, and student updates all failed closed (7 PERMISSION_DENIED) hitting Firestore's 1,000-CEL expression limit due to 5x isAdmin() and 1x isAuthorizedTeacherForClass() inside multi-branch OR trees.",
+        "risk": "Security fails closed today, but future additions to /exams rules or deeper assignment lookups risk hitting the 1,000-CEL limit on legitimate requests."
+      },
+      {
+        "id": "SEC-L607-NG",
+        "severity": "INFO / WARN",
+        "ruleLocation": "firestore.rules:601-624 (/resultSummary/{summaryId})",
+        "observedBehavior": "Client-SDK direct creates/updates require numeric percentage, rejecting NG writes (percentage: null). Production official publication writes NG summaries server-side via Admin SDK (/api/results/publish), bypassing client rules safely while client-SDK spoofing remains blocked for students and teachers."
+      },
+      {
+        "id": "SEC-ISOLATION",
+        "severity": "PASS",
+        "observedBehavior": "Cross-student results_secure reads and student /users role self-escalation are strictly denied."
+      }
+    ]
+  },
+  "phase3NepaliPdfAudit": {
+    "status": "PASS WITH KNOWN LIMITATION",
+    "findings": [
+      "Embedded NotoSansDevanagari-Regular and NotoSansDevanagari-Bold TTF via Identity-H + ToUnicode CMap eliminates WinAnsi character corruption across Devanagari vowels, numerals, conjunct strings, and mixed Nepali/English text.",
+      "English-only PDFs remain compact (22,370 bytes) using standard Type1 fonts with zero Devanagari TTF bloat.",
+      "Long mixed Nepali/English student names wrap cleanly onto 2 lines without colliding with Class/Section labels.",
+      "Visual PNG inspection (Ghostscript 150 DPI + Chromium PDF download stream verified) confirms legible output, while documenting jsPDF's known lack of OpenType GSUB/HarfBuzz shaping (pre-base i-matra renders after its base consonant and complex conjuncts display explicit halant forms rather than ligatures)."
+    ],
+    "visualArtifacts": [
+      "tests/phase3_1_evidence_stage14/screenshots/s14_pdf_vowels_p1.png",
+      "tests/phase3_1_evidence_stage14/screenshots/s14_pdf_conjuncts_p1.png",
+      "tests/phase3_1_evidence_stage14/screenshots/s14_pdf_mixed_ng_p1.png",
+      "tests/phase3_1_evidence_stage14/screenshots/s14_rehearse_student_portal.png",
+      "tests/phase3_1_evidence_stage14/screenshots/s14_rehearse_browser_pdf_p1.png",
+      "tests/phase3_1_evidence_stage14/screenshots/s14_rehearse_admin_prep.png"
+    ]
+  },
+  "phase4ProductionConfigAudit": {
+    "status": "PASS WITH PRE-DEPLOY CONDITIONS",
+    "preDeployMandatoryEnvVars": [
+      "FIREBASE_SERVICE_ACCOUNT_KEY",
+      "CAPTCHA_HMAC_SECRET",
+      "DEVICE_SECURITY_SECRET",
+      "TURNSTILE_SECRET_KEY",
+      "VERCEL_ENV=production"
+    ],
+    "findings": [
+      "Clean production Vite build verified (5 chunks, zero emulator hosts, zero private keys).",
+      "vercel.json enforces HSTS, X-Content-Type-Options: nosniff, X-Frame-Options: SAMEORIGIN, frame-ancestors 'self', and Cache-Control: no-store on /api/*.",
+      "CORS allowlists shikshantaracademy.edu.np, *.vercel.app, *.run.app, and localhost.",
+      "Email dispatch fails closed when SMTP/Resend keys are absent; Vercel serverless sets skipOutboxWorker=true.",
+      "Warning: Missing CAPTCHA_HMAC_SECRET falls back to ephemeral random bytes per instance (breaks cross-instance challenge verification); missing DEVICE_SECURITY_SECRET falls back deterministically to SHA-256 of public project/DB IDs.",
+      "Warning: No dedicated cloud-hosted staging Firebase project config exists yet; firebase-applet-config.json targets production project-4b410c97-a152-49e7-940 (DB ai-studio-2507c181-4e37-4730-b71a-25b639c27e22).",
+      "Warning: server.ts lacks a JSON GET /api/health endpoint (falls through to SPA HTML in static mode) and rateLimitMap is per-instance in-memory.",
+      "Warning: bun audit reported 2 critical, 14 high, 33 moderate, 9 low advisories (primarily jspdf@2.5.2, nodemailer@6.10.1, transitive dompurify, @grpc/grpc-js), recorded in tests/phase3_1_evidence_stage14/logs/bun_audit_summary.txt."
+    ]
+  },
+  "phase5RehearsalSummary": {
+    "status": "PASS (12 / 12 steps)",
+    "steps": [
+      "S14-REHEARSE-01: Clean staging Vite builds v1 & v2 isolated into /tmp/stage14_rehearsal",
+      "S14-REHEARSE-02: Isolated Firebase Auth/Firestore emulators verified; SMTP/Resend/Turnstile/outbox disabled",
+      "S14-REHEARSE-03: Server startup + /api/auth/public-config (200 JSON) + SPA / (200) + /api/health behavior documented",
+      "S14-REHEARSE-04: End-to-end Admin, Teacher, and Student browser + API authentication verified",
+      "S14-REHEARSE-05: Admin exam initialization & Result Preparation browser workflow verified",
+      "S14-REHEARSE-06: Assigned teacher marks entry & submission + unassigned teacher HTTP 403 block verified",
+      "S14-REHEARSE-07: Admin approval & publication + student cross-peer HTTP 403 block verified",
+      "S14-REHEARSE-08: Canonical GPA (A+, 3.80, 86%) and NG (overallStatus=NG, grade=NG, gpa=null, percentage=null) + templateSnapshot parity verified",
+      "S14-REHEARSE-09: Live browser Student Portal PDF download (2,084,004 bytes) & visual PNG render verified",
+      "S14-REHEARSE-10: Academic Promotion (2082->2083), retry idempotency, and duplicate Roll No. 1 conflict rejection verified",
+      "S14-REHEARSE-11: Full 26-collection/subcollection backup JSON -> simulated wipe -> restore verified at 100% SHA-256 parity",
+      "S14-REHEARSE-12: Application rollback rehearsal (v1 -> v2 -> rollback v1 + restart) passed Auth, Result retrieval, and Promotion parity"
+    ]
+  },
+  "conditionsBeforeProductionRollout": [
+    "Explicitly set FIREBASE_SERVICE_ACCOUNT_KEY, CAPTCHA_HMAC_SECRET, DEVICE_SECURITY_SECRET, TURNSTILE_SECRET_KEY, and VERCEL_ENV=production in the target deployment secret store before go-live.",
+    "Provision a dedicated cloud-hosted Firebase staging project if non-emulator cloud rehearsal is required prior to production cutover.",
+    "Accept documented unshaped Devanagari jsPDF rendering for initial release OR prioritize client-side HarfBuzz/HTML-to-PDF shaping in a separate post-lock branch.",
+    "Track post-lock remediation branch items separately: simplify firestore.rules L507 CEL evaluation count, add dedicated JSON GET /api/health route, review jspdf/nodemailer/dompurify dependency upgrades, and replace rateLimitMap with shared store if multi-instance strictness is required."
+  ]
+}

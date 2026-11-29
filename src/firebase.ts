@@ -9,7 +9,14 @@ import {
   getAuth,
   connectAuthEmulator
 } from 'firebase/auth';
-import { getFirestore, connectFirestoreEmulator } from 'firebase/firestore';
+import {
+  getFirestore,
+  initializeFirestore,
+  connectFirestoreEmulator,
+  doc,
+  getDocFromServer,
+  type Firestore
+} from 'firebase/firestore';
 import { getStorage } from 'firebase/storage';
 import firebaseConfigImport from '../firebase-applet-config.json';
 
@@ -17,9 +24,15 @@ const isBrowser = typeof window !== 'undefined';
 const isLocalhost = isBrowser && (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
 const isNodeEnv = !isBrowser && typeof process !== 'undefined' && Boolean(process.env);
 
-const emulatorFirestoreHost = (isNodeEnv || isLocalhost) ? (typeof process !== 'undefined' ? process.env?.FIRESTORE_EMULATOR_HOST : undefined) : undefined;
-const emulatorAuthHost = (isNodeEnv || isLocalhost) ? (typeof process !== 'undefined' ? process.env?.FIREBASE_AUTH_EMULATOR_HOST : undefined) : undefined;
-const emulatorProject = isNodeEnv && typeof process !== 'undefined' ? process.env?.GCLOUD_PROJECT : undefined;
+const viteEnv = ((import.meta as any).env || {}) as Record<string, string | undefined>;
+const emulatorFirestoreHost = (isNodeEnv || isLocalhost)
+  ? ((typeof process !== 'undefined' ? process.env?.FIRESTORE_EMULATOR_HOST : undefined) || (isLocalhost ? viteEnv.VITE_FIRESTORE_EMULATOR_HOST : undefined))
+  : undefined;
+const emulatorAuthHost = (isNodeEnv || isLocalhost)
+  ? ((typeof process !== 'undefined' ? process.env?.FIREBASE_AUTH_EMULATOR_HOST : undefined) || (isLocalhost ? viteEnv.VITE_FIREBASE_AUTH_EMULATOR_HOST : undefined))
+  : undefined;
+const emulatorProject = (isNodeEnv && typeof process !== 'undefined' ? process.env?.GCLOUD_PROJECT : undefined)
+  || (isLocalhost ? viteEnv.VITE_FIREBASE_EMULATOR_PROJECT_ID : undefined);
 
 const isEmulator = Boolean(emulatorFirestoreHost || emulatorAuthHost);
 const effectiveProjectId = isEmulator ? (emulatorProject || 'demo-shikshantar-test') : firebaseConfigImport.projectId;
@@ -66,8 +79,31 @@ export const auth = typeof window !== 'undefined'
     })
   : getAuth(app);
 
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+function createFirestoreInstance(): Firestore {
+  if (isBrowser && !isEmulator) {
+    try {
+      return initializeFirestore(
+        app,
+        { experimentalForceLongPolling: true },
+        firebaseConfig.firestoreDatabaseId
+      );
+    } catch {
+      return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+    }
+  }
+  return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+}
+
+export const db = createFirestoreInstance();
 export const storage = getStorage(app);
+
+if (isBrowser && !isEmulator) {
+  getDocFromServer(doc(db, 'settings', 'global')).catch((err) => {
+    if (err instanceof Error && err.message.includes('the client is offline')) {
+      console.warn('Firestore connection check: client appears offline or network is restricted.');
+    }
+  });
+}
 
 if (isEmulator) {
   if (emulatorAuthHost) {

@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useEffect } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { ChevronRight, Home, ArrowLeft } from 'lucide-react';
 
@@ -36,16 +36,45 @@ const ROUTE_CONFIG: BreadcrumbRouteMap = {
   'login': { title: 'Portal Login' },
 };
 
+const NAV_STACK_STORAGE_KEY = 'shikshantar_inapp_nav_stack';
+
+function readNavStack(): string[] {
+  try {
+    const raw = sessionStorage.getItem(NAV_STACK_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x) => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeNavStack(stack: string[]): void {
+  try {
+    sessionStorage.setItem(NAV_STACK_STORAGE_KEY, JSON.stringify(stack.slice(-30)));
+  } catch {}
+}
+
 interface BreadcrumbsProps {
   className?: string;
   userRole?: string;
 }
 
-export default function Breadcrumbs({ className = '', userRole = 'student' }: BreadcrumbsProps) {
+export default function Breadcrumbs({ className = '' }: BreadcrumbsProps) {
   const location = useLocation();
   const navigate = useNavigate();
 
+  const currentFullUrl = `${location.pathname}${location.search}`;
   const isHome = location.pathname === '/' || location.pathname === '';
+
+  // Track reliable in-app route history stack so Back works even inside iframes or after replace:true
+  useEffect(() => {
+    const stack = readNavStack();
+    if (stack[stack.length - 1] !== currentFullUrl) {
+      stack.push(currentFullUrl);
+      writeNavStack(stack);
+    }
+  }, [currentFullUrl]);
 
   // Parse path segments and search query parameters (e.g. active tab or student search)
   const breadcrumbItems = useMemo(() => {
@@ -115,12 +144,34 @@ export default function Breadcrumbs({ className = '', userRole = 'student' }: Br
   }
 
   const handleBack = () => {
-    // If window.history is available and has history, navigate back; otherwise fallback to Home
-    if (window.history.length > 1) {
-      navigate(-1);
-    } else {
-      navigate('/');
+    // 1. Allow the active page to intercept Back if a modal, drawer, or sub-filter (like Admin/Add User in UserApprovals) is open
+    const interceptEvent = new CustomEvent('shikshantar:breadcrumb-back', { cancelable: true });
+    window.dispatchEvent(interceptEvent);
+    if (interceptEvent.defaultPrevented) {
+      return;
     }
+
+    // 2. Check our tracked in-app navigation stack first (immune to iframe window.history quirks and replace:true)
+    const stack = readNavStack();
+    while (stack.length > 0 && stack[stack.length - 1] === currentFullUrl) {
+      stack.pop();
+    }
+    const previousInAppUrl = stack.pop();
+    writeNavStack(stack);
+
+    if (previousInAppUrl && previousInAppUrl !== currentFullUrl) {
+      navigate(previousInAppUrl);
+      return;
+    }
+
+    // 3. Fallback to React Router history index if positive, otherwise parent breadcrumb or Home
+    const historyIdx = typeof window !== 'undefined' && window.history?.state?.idx;
+    if (typeof historyIdx === 'number' && historyIdx > 0) {
+      navigate(-1);
+      return;
+    }
+
+    navigate('/');
   };
 
   return (
@@ -133,10 +184,11 @@ export default function Breadcrumbs({ className = '', userRole = 'student' }: Br
         <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 text-gray-600 dark:text-gray-300 min-w-0">
           {/* Back Button */}
           <button
+            type="button"
             onClick={handleBack}
             className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-gray-100 dark:bg-slate-800 hover:bg-primary/10 hover:text-primary dark:hover:bg-primary/20 dark:hover:text-amber-400 text-gray-700 dark:text-gray-200 font-semibold transition-all duration-150 cursor-pointer mr-1 shrink-0 border border-gray-200/50 dark:border-slate-700/50 active:scale-95"
-            title="Go back to previous page"
-            aria-label="Go back to previous page"
+            title="Go back"
+            aria-label="Go back"
           >
             <ArrowLeft className="w-3.5 h-3.5" />
             <span className="font-bold text-[11px] sm:text-xs">Back</span>

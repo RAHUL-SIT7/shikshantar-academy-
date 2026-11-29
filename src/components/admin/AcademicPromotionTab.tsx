@@ -249,20 +249,57 @@ export function AcademicPromotionTab({
     );
   };
 
-  // Auto-sequence target rolls
+  // Auto-rank target rolls based on Exam Rank (3rd Terminal for Class 8 BLE, Final Exam for other classes)
+  const handleAutoRankRolls = () => {
+    setCandidates(prev => {
+      const sorted = [...prev].sort((a, b) => {
+        if (a.examRank !== undefined && b.examRank !== undefined && a.examRank !== b.examRank) {
+          return a.examRank - b.examRank;
+        }
+        if (a.examRank !== undefined && b.examRank === undefined) return -1;
+        if (a.examRank === undefined && b.examRank !== undefined) return 1;
+        const numA = parseInt(a.currentRoll, 10);
+        const numB = parseInt(b.currentRoll, 10);
+        if (!isNaN(numA) && !isNaN(numB) && numA !== numB) return numA - numB;
+        return a.studentName.localeCompare(b.studentName);
+      });
+
+      const groupCounters: Record<string, number> = {};
+      return sorted.map(c => {
+        if (!selectedUids.includes(c.studentUid)) return c;
+        if (c.proposedOutcome === 'TRANSFERRED' || c.proposedOutcome === 'GRADUATED' || c.proposedOutcome === 'INACTIVE') {
+          return { ...c, targetRoll: '' };
+        }
+        const key = `${c.targetClass}_${(c.targetSection || 'A').toUpperCase()}`;
+        groupCounters[key] = (groupCounters[key] || 0) + 1;
+        return { ...c, targetRoll: String(groupCounters[key]) };
+      });
+    });
+
+    const isClass8 = String(sourceClass).trim() === '8';
+    setStatus?.({
+      type: 'success',
+      message: isClass8
+        ? 'Class 8 (BLE): Target roll numbers auto-assigned (1, 2, 3...) by 3rd Terminal Exam Rank. You can manually edit any roll number.'
+        : 'Target roll numbers auto-assigned (1, 2, 3...) by Final Exam Rank. You can manually edit any roll number.'
+    });
+  };
+
+  // Auto-sequence target rolls in current table order
   const handleAutoSequenceRolls = () => {
-    let rollSeq = 1;
+    const groupCounters: Record<string, number> = {};
     setCandidates(prev =>
       prev.map(c => {
         if (!selectedUids.includes(c.studentUid)) return c;
         if (c.proposedOutcome === 'TRANSFERRED' || c.proposedOutcome === 'GRADUATED' || c.proposedOutcome === 'INACTIVE') {
           return { ...c, targetRoll: '' };
         }
-        const assigned = String(rollSeq++);
-        return { ...c, targetRoll: assigned };
+        const key = `${c.targetClass}_${(c.targetSection || 'A').toUpperCase()}`;
+        groupCounters[key] = (groupCounters[key] || 0) + 1;
+        return { ...c, targetRoll: String(groupCounters[key]) };
       })
     );
-    setStatus?.({ type: 'success', message: 'Target roll numbers sequenced numerically (1, 2, 3...).' });
+    setStatus?.({ type: 'success', message: 'Target roll numbers sequenced numerically (1, 2, 3...) per Target Class & Section.' });
   };
 
   // Select all / deselect all
@@ -504,6 +541,30 @@ export function AcademicPromotionTab({
           </div>
         )}
 
+        {/* Class-Specific Exam & Fee Sync Rule Banner */}
+        {String(sourceClass).trim() === '8' ? (
+          <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200 text-xs flex items-start gap-2.5">
+            <AlertCircle className="w-4 h-4 shrink-0 text-amber-600 mt-0.5" />
+            <div>
+              <span className="font-black">Class 8 (Basic Level Examination — BLE by Municipality):</span> Since Class 8 Final Exam is conducted by the Municipality, target roll numbers for Class 9 are auto-ordered by the school&apos;s <span className="font-bold underline">3rd Terminal Examination Rank</span> by default, and remain <span className="font-bold">100% manually editable</span> by Admin. Fee structure automatically updates to Class 9 upon promotion.
+            </div>
+          </div>
+        ) : String(sourceClass).trim() === '10' ? (
+          <div className="p-3.5 rounded-xl bg-indigo-50 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800 text-indigo-900 dark:text-indigo-200 text-xs flex items-start gap-2.5">
+            <GraduationCap className="w-4 h-4 shrink-0 text-indigo-600 mt-0.5" />
+            <div>
+              <span className="font-black">Class 10 (SEE — Conducted by NEB):</span> Final examination is conducted by the National Examinations Board (NEB). Students default to <span className="font-bold">GRADUATED (Passed Out / Alumni)</span> and are automatically excluded from future active monthly fee billing while preserving historical ledgers.
+            </div>
+          </div>
+        ) : (
+          <div className="p-3.5 rounded-xl bg-blue-50/70 dark:bg-blue-950/20 border border-blue-200/80 dark:border-blue-800/60 text-blue-900 dark:text-blue-200 text-xs flex items-start gap-2.5">
+            <ShieldCheck className="w-4 h-4 shrink-0 text-blue-600 mt-0.5" />
+            <div>
+              <span className="font-black">Auto-Rank Roll Assignment &amp; Automatic Fee Structure Sync:</span> Target roll numbers (<span className="font-mono font-bold">1, 2, 3...</span>) are auto-filled from <span className="font-bold">Final Exam Rank</span> (with manual override support). You can also perform a <span className="font-bold">Class Jump</span> (e.g., Class 3 → Class 5) per student, and Fee Management will automatically switch to the new class&apos;s fee structure.
+            </div>
+          </div>
+        )}
+
         {/* Action Button */}
         <div className="flex flex-wrap items-center justify-between gap-4 pt-2">
           <div className="text-xs text-slate-500 flex items-center gap-1.5">
@@ -590,7 +651,7 @@ export function AcademicPromotionTab({
               {rollValidation.conflicts[0].reason}
             </p>
             <p className="text-[11px] text-amber-700 dark:text-amber-400">
-              Adjust individual roll numbers or click &ldquo;Auto-Sequence Rolls&rdquo; before confirming promotion.
+              Adjust individual roll numbers or click &ldquo;Auto-Rank Rolls&rdquo; before confirming promotion.
             </p>
           </div>
         </div>
@@ -619,7 +680,9 @@ export function AcademicPromotionTab({
                 Eligible Students ({candidates.length}) • {summaryCounts.total} Selected
               </h3>
               <p className="text-xs text-slate-500 mt-0.5">
-                Review outcomes per student, then click &ldquo;Review &amp; Confirm&rdquo; to execute promotion.
+                {String(sourceClass).trim() === '8'
+                  ? 'Class 8 (BLE): Ordered by 3rd Terminal Exam Rank by default. Target Class & Target Roll are 100% manually editable.'
+                  : 'Ordered by Exam Rank by default. You can change any student’s Target Class (Class Jump), Outcome, or Target Roll.'}
               </p>
             </div>
 
@@ -628,23 +691,40 @@ export function AcademicPromotionTab({
               <button
                 type="button"
                 onClick={() => setAllOutcomes('PROMOTED')}
-                className="px-3 py-1.5 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 text-slate-700 dark:text-slate-200 rounded-lg text-xs font-bold transition-all"
+                className="px-3 py-1.5 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 text-slate-700 dark:text-slate-200 rounded-lg text-xs font-bold transition-all cursor-pointer"
               >
                 Set All Promoted
               </button>
               <button
                 type="button"
                 onClick={() => setAllOutcomes('RETAINED')}
-                className="px-3 py-1.5 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 text-slate-700 dark:text-slate-200 rounded-lg text-xs font-bold transition-all"
+                className="px-3 py-1.5 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 text-slate-700 dark:text-slate-200 rounded-lg text-xs font-bold transition-all cursor-pointer"
               >
                 Set All Retained
               </button>
               <button
                 type="button"
-                onClick={handleAutoSequenceRolls}
-                className="px-3 py-1.5 bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800 hover:bg-indigo-100 text-indigo-700 dark:text-indigo-300 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5"
+                onClick={handleAutoRankRolls}
+                className="px-3 py-1.5 bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 hover:bg-amber-100 text-amber-800 dark:text-amber-300 rounded-lg text-xs font-black transition-all flex items-center gap-1.5 cursor-pointer"
+                title={
+                  String(sourceClass).trim() === '8'
+                    ? 'Auto-assign Roll 1, 2, 3... based on 3rd Terminal Exam Rank (Class 8 BLE default)'
+                    : 'Auto-assign Roll 1, 2, 3... based on Final Exam Rank'
+                }
               >
-                <RotateCcw className="w-3.5 h-3.5" /> Auto-Sequence Rolls
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>
+                  {String(sourceClass).trim() === '8'
+                    ? 'Auto-Rank Rolls (3rd Term BLE)'
+                    : 'Auto-Rank Rolls (Exam Rank)'}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={handleAutoSequenceRolls}
+                className="px-3 py-1.5 bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800 hover:bg-indigo-100 text-indigo-700 dark:text-indigo-300 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer"
+              >
+                <span>Sequence 1, 2, 3...</span>
               </button>
               <button
                 type="button"
@@ -689,17 +769,24 @@ export function AcademicPromotionTab({
                       )}
                     </button>
                   </th>
-                  <th className="py-3 px-4">Permanent Student Identity</th>
-                  <th className="py-3 px-4">Current Context ({formatYearLabel(sourceYear)})</th>
+                  <th className="py-3 px-4">Permanent Student ID</th>
+                  <th className="py-3 px-4">Current Context &amp; Exam Rank ({formatYearLabel(sourceYear)})</th>
                   <th className="py-3 px-4">Governed Outcome</th>
-                  <th className="py-3 px-4">Target Class &amp; Section</th>
-                  <th className="py-3 px-4 w-28">Target Roll</th>
+                  <th className="py-3 px-4">Target Class &amp; Section (Supports Jump)</th>
+                  <th className="py-3 px-4 w-32">Target Roll (Editable)</th>
                   <th className="py-3 px-4">Enrollment Status</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                 {filteredCandidates.map(c => {
                   const isSelected = selectedUids.includes(c.studentUid);
+                  const expectedNextClass = getNextAcademicClass(c.currentClass).nextClass;
+                  const isClassJump =
+                    c.proposedOutcome === 'PROMOTED' &&
+                    c.targetClass !== 'Graduated' &&
+                    c.targetClass !== c.currentClass &&
+                    c.targetClass.toLowerCase() !== expectedNextClass.toLowerCase();
+
                   return (
                     <tr
                       key={c.studentUid}
@@ -734,19 +821,30 @@ export function AcademicPromotionTab({
                           {c.studentName}
                         </div>
                         <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 mt-0.5">
-                          ID: <span className="font-bold text-indigo-600 dark:text-indigo-400">{c.studentId}</span>
+                          STUDENT ID: <span className="font-bold text-indigo-600 dark:text-indigo-400">{c.studentId}</span>
                           {c.emisNumber && <span> • EMIS: {c.emisNumber}</span>}
                         </div>
                       </td>
 
-                      {/* Current Academic Context */}
+                      {/* Current Academic Context & Exam Rank */}
                       <td className="py-3 px-4">
                         <div className="font-bold text-slate-700 dark:text-slate-200">
                           Class {c.currentClass} (Sec {c.currentSection})
                         </div>
                         <div className="text-[10px] text-slate-500 font-mono">
-                          Roll No: {c.currentRoll || 'None'}
+                          Prev Roll No: {c.currentRoll || 'None'}
                         </div>
+                        {c.examRank ? (
+                          <div className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-100/80 dark:bg-amber-950/60 text-amber-900 dark:text-amber-300 border border-amber-300/70 text-[10px] font-black">
+                            <span>Rank #{c.examRank}</span>
+                            {c.examPercentage !== undefined && <span>• {c.examPercentage}%</span>}
+                            {c.examBasisLabel && <span className="font-semibold opacity-80">({c.examBasisLabel})</span>}
+                          </div>
+                        ) : (
+                          <div className="mt-1 text-[10px] text-slate-400 italic">
+                            {c.examBasisLabel ? `${c.examBasisLabel} — Manual Roll` : 'No Exam Summary — Manual Roll'}
+                          </div>
+                        )}
                       </td>
 
                       {/* Governed Outcome Selector */}
@@ -756,50 +854,89 @@ export function AcademicPromotionTab({
                           onChange={e => {
                             const newOutcome = e.target.value as PromotionOutcome;
                             let newTClass = c.targetClass;
-                            if (newOutcome === 'RETAINED') newTClass = c.currentClass;
-                            else if (newOutcome === 'GRADUATED') newTClass = 'Graduated';
-                            else if (newOutcome === 'PROMOTED') newTClass = targetClass;
+                            let newTRoll = c.targetRoll;
+                            if (newOutcome === 'RETAINED') {
+                              newTClass = c.currentClass;
+                            } else if (newOutcome === 'GRADUATED') {
+                              newTClass = 'Graduated';
+                              newTRoll = '';
+                            } else if (newOutcome === 'TRANSFERRED' || newOutcome === 'INACTIVE') {
+                              newTRoll = '';
+                            } else if (newOutcome === 'PROMOTED') {
+                              newTClass = targetClass;
+                              if (!newTRoll) newTRoll = c.examRank ? String(c.examRank) : c.currentRoll;
+                            }
                             updateCandidate(c.studentUid, {
                               proposedOutcome: newOutcome,
-                              targetClass: newTClass
+                              targetClass: newTClass,
+                              targetRoll: newTRoll
                             });
                           }}
                           className="bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1 text-xs font-bold text-slate-800 dark:text-slate-100"
                         >
-                          <option value="PROMOTED">PROMOTED (Next Class)</option>
+                          <option value="PROMOTED">PROMOTED (Next / Jump Class)</option>
                           <option value="RETAINED">RETAINED (Same Class)</option>
-                          <option value="TRANSFERRED">TRANSFERRED (Leaving)</option>
+                          <option value="TRANSFERRED">TRANSFERRED (TC / Leaving)</option>
                           <option value="GRADUATED">GRADUATED (Passed Out)</option>
                           <option value="INACTIVE">INACTIVE / LEFT</option>
                         </select>
                       </td>
 
-                      {/* Target Class & Section */}
+                      {/* Target Class & Section (Supports Class Jump) */}
                       <td className="py-3 px-4">
                         <div className="flex items-center gap-1.5">
-                          <input
-                            type="text"
+                          <select
                             value={c.targetClass}
-                            onChange={e => updateCandidate(c.studentUid, { targetClass: e.target.value })}
-                            className="w-24 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg px-2 py-1 text-xs font-bold"
-                          />
-                          <input
-                            type="text"
-                            value={c.targetSection}
-                            onChange={e => updateCandidate(c.studentUid, { targetSection: e.target.value.toUpperCase() })}
-                            className="w-12 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg px-2 py-1 text-xs font-bold uppercase text-center"
-                          />
+                            disabled={c.proposedOutcome === 'GRADUATED' || c.proposedOutcome === 'TRANSFERRED' || c.proposedOutcome === 'INACTIVE'}
+                            onChange={e => {
+                              const chosenClass = e.target.value;
+                              const nextOutcome: PromotionOutcome =
+                                chosenClass === 'Graduated'
+                                  ? 'GRADUATED'
+                                  : chosenClass === c.currentClass
+                                  ? 'RETAINED'
+                                  : 'PROMOTED';
+                              updateCandidate(c.studentUid, {
+                                targetClass: chosenClass,
+                                proposedOutcome: nextOutcome
+                              });
+                            }}
+                            className="w-28 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg px-2 py-1 text-xs font-bold text-slate-800 dark:text-slate-100 disabled:opacity-50"
+                          >
+                            {classOptions.map(cls => (
+                              <option key={cls} value={cls}>
+                                Class {cls}
+                              </option>
+                            ))}
+                            <option value="Graduated">Graduated</option>
+                          </select>
+                          <select
+                            value={c.targetSection || 'A'}
+                            disabled={c.proposedOutcome === 'GRADUATED' || c.proposedOutcome === 'TRANSFERRED' || c.proposedOutcome === 'INACTIVE'}
+                            onChange={e => updateCandidate(c.studentUid, { targetSection: e.target.value })}
+                            className="w-16 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg px-1.5 py-1 text-xs font-bold uppercase text-center disabled:opacity-50"
+                          >
+                            <option value="A">Sec A</option>
+                            <option value="B">Sec B</option>
+                            <option value="C">Sec C</option>
+                          </select>
                         </div>
+                        {isClassJump && (
+                          <div className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-purple-100 dark:bg-purple-950/60 text-purple-800 dark:text-purple-300 border border-purple-300/60 text-[10px] font-black">
+                            <span>Class Jump ({c.currentClass} → {c.targetClass}) • Fee Auto-Sync</span>
+                          </div>
+                        )}
                       </td>
 
-                      {/* Target Roll Number */}
+                      {/* Target Roll Number (100% Editable by Admin) */}
                       <td className="py-3 px-4">
                         <input
                           type="text"
                           value={c.targetRoll}
+                          disabled={c.proposedOutcome === 'GRADUATED' || c.proposedOutcome === 'TRANSFERRED' || c.proposedOutcome === 'INACTIVE'}
                           onChange={e => updateCandidate(c.studentUid, { targetRoll: e.target.value })}
-                          placeholder="Roll #"
-                          className="w-20 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg px-2 py-1 text-xs font-mono font-bold text-center"
+                          placeholder={c.proposedOutcome === 'PROMOTED' || c.proposedOutcome === 'RETAINED' ? 'Roll #' : 'N/A'}
+                          className="w-20 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg px-2 py-1 text-xs font-mono font-bold text-center disabled:opacity-40"
                         />
                       </td>
 

@@ -1,0 +1,437 @@
+{
+  "stage": "STAGE 12 — RESULT MANAGEMENT FINAL ACCEPTANCE & ACADEMIC PROMOTION SAFETY VERIFICATION",
+  "timestampUtc": "2026-11-28T05:20:06.588Z",
+  "evidenceDirectory": "tests/phase3_1_evidence_20261128T051918Z_stage12",
+  "finalDecision": "ACCEPTED FOR RESULT MODULE LOCK",
+  "moduleLockRecommended": true,
+  "baselineIntegrity": {
+    "preSourceTreeSha256": "e752507db1f829770d3af3e14109212653ddd57b2353558edfadeedcbe94b12e",
+    "postSourceTreeSha256": "e752507db1f829770d3af3e14109212653ddd57b2353558edfadeedcbe94b12e",
+    "sourceTreeUnmodified": true,
+    "preDistBundleSha256": "237f720bdfadd647a5358376996e17e1259e156775e402aba2f2bcf9aba68589",
+    "postDistBundleSha256": "237f720bdfadd647a5358376996e17e1259e156775e402aba2f2bcf9aba68589",
+    "distBundleUnmodified": true
+  },
+  "summary": {
+    "totalUniqueChecks": 45,
+    "passed": 45,
+    "failed": 0,
+    "blocked": 0,
+    "notTested": 0,
+    "firestoreInternalAssertionErrors": 0,
+    "productionNetworkHits": 0,
+    "externalCommsDispatched": 0
+  },
+  "checks": [
+    {
+      "id": "S12-ADMIN-01",
+      "section": "C: Admin Acceptance",
+      "title": "Initialize and manage examinations with idempotency and inactive-year lock",
+      "requirement": "Verify Admin can initialize Terminal examinations for active year 2083 BS, repeat operationId is idempotent, and initialization on inactive year 2082 BS is rejected with HTTP 403.",
+      "status": "PASS",
+      "details": "Initialized FIRST_TERMINAL_8_A_2083 (HTTP 200); duplicate operationId returned isRetry=true; inactive year 2082 rejected with HTTP 403 (ACADEMIC_YEAR_NOT_ACTIVE).",
+      "durationMs": 188
+    },
+    {
+      "id": "S12-ADMIN-02",
+      "section": "C: Admin Acceptance",
+      "title": "Configure academic year, class, section, and subjects with 35% Nepal CDC pass marks",
+      "requirement": "Verify Admin can create custom_subjects and update exam subject configuration while enforcing the 35% Nepal CDC pass threshold.",
+      "status": "PASS",
+      "details": "Created custom_subjects/8_Computer_Science (50/50 split, 17.5 PM); update-subject-config rejected invalid pass>full config (HTTP 400), saved canonical 35% config (HTTP 200, configVersion=2), and rejected stale expectedVersion (HTTP 409).",
+      "durationMs": 329
+    },
+    {
+      "id": "S12-ADMIN-03",
+      "section": "C: Admin Acceptance",
+      "title": "Access Result Preparation in real browser UI (/admin?tab=prep)",
+      "requirement": "Verify Admin can log in and open Result Preparation (/admin?tab=prep) in Chromium to inspect examination readiness.",
+      "status": "PASS",
+      "details": "Admin loaded /admin?tab=prep in Chromium and verified Result Preparation control workspace.",
+      "durationMs": 6320,
+      "evidenceRef": "screenshots/s12_01_admin_result_preparation.png"
+    },
+    {
+      "id": "S12-TCH-01",
+      "section": "D: Teacher Acceptance",
+      "title": "Scoped access for Class Teacher and Subject Teacher to assigned classes and subjects only",
+      "requirement": "Verify Class 8-A Teacher and 8-A Math Subject Teacher receive Class 8-A in progress-monitoring, while Unassigned 9-B Teacher receives 0 Class 8-A exams and HTTP 403 on Class 8-A authorized-roster.",
+      "status": "PASS",
+      "details": "Class 8-A Teacher and 8-A Math Teacher both saw FIRST_TERMINAL_8_A_2083 in progress-monitoring (HTTP 200); Unassigned 9-B Teacher received 0 Class 8-A exams in progress-monitoring and HTTP 403 on authorized-roster.",
+      "durationMs": 154
+    },
+    {
+      "id": "S12-TCH-02",
+      "section": "D: Teacher Acceptance",
+      "title": "Correct student roster appears for assigned class, section, and academic year",
+      "requirement": "Verify /api/exams/authorized-roster returns exactly the 3 active Class 8-A students (SA0001, SA0002, SA0003) and excludes Class 9/10/PG/deleted students.",
+      "status": "PASS",
+      "details": "Authorized Class 8-A roster returned exactly 3 active students (SA0001, SA0002, SA0003) sorted by roll number.",
+      "durationMs": 22
+    },
+    {
+      "id": "S12-TCH-05",
+      "section": "D: Teacher Acceptance",
+      "title": "Invalid marks are rejected (negative, > fullMarks, non-numeric, simultaneous numeric + AB)",
+      "requirement": "Verify /api/results/save-marks rejects negative marks (-5), overflow marks (80/75), and non-numeric strings with HTTP 400.",
+      "status": "PASS",
+      "details": "Negative mark (-5), overflow mark (80/75), and non-numeric string ('INVALID_TEXT') all rejected with HTTP 400.",
+      "durationMs": 168
+    },
+    {
+      "id": "S12-TCH-09",
+      "section": "D: Teacher Acceptance",
+      "title": "Unassigned classes, subjects, and students remain inaccessible across API and Firestore Rules",
+      "requirement": "Verify Subject Teacher (8-A Math) cannot save 8-A Science marks (HTTP 403), and Unassigned Teacher (9-B) cannot read/write 8-A results via API or Firestore Rules.",
+      "status": "PASS",
+      "details": "8-A Math Teacher blocked from saving 8-A Science (HTTP 403); 9-B Teacher blocked from 8-A save-marks (HTTP 403), 8-A roster (HTTP 403), and direct Firestore write (PERMISSION_DENIED).",
+      "durationMs": 103
+    },
+    {
+      "id": "S12-TCH-03",
+      "section": "D: Teacher Acceptance",
+      "title": "Marks can be entered, saved, and reloaded accurately by assigned Teachers",
+      "requirement": "Verify Subject Teacher (8-A Math) and Class Teacher (8-A Science) can enter, save, and reload marks for Class 8-A students.",
+      "status": "PASS",
+      "details": "Saved and reloaded Mathematics (TH=68, PR=23) and Science (TH=64, PR=22) marks via assigned teachers (HTTP 200).",
+      "durationMs": 389
+    },
+    {
+      "id": "S12-TCH-04",
+      "section": "D: Teacher Acceptance",
+      "title": "Numeric zero (0), Absent (\"AB\"), and missing (null) marks remain distinct",
+      "requirement": "Verify Student 3 Science stores thMarks=0 (numeric zero) and prMarks=\"AB\" (Absent) with isIncomplete=false, while Student 3 Mathematics remains missing.",
+      "status": "PASS",
+      "details": "Verified distinct storage: Student 3 Science has thMarks=0 (numeric 0) and prMarks='AB' (Absent, isIncomplete=false), while Student 3 Mathematics is absent/missing.",
+      "durationMs": 13
+    },
+    {
+      "id": "S12-ADMIN-06",
+      "section": "C: Admin Acceptance",
+      "title": "Admin sees incomplete and pending subjects and premature approval/publication is blocked",
+      "requirement": "Verify progress monitoring identifies pending/incomplete subjects (Student 3 missing Mathematics) and blocks submit-subject / approve-exam / publish when marks are missing.",
+      "status": "PASS",
+      "details": "Progress monitoring loaded pending states (HTTP 200); premature Mathematics submit blocked (HTTP 400); premature publish blocked (HTTP 400).",
+      "durationMs": 181
+    },
+    {
+      "id": "S12-ADMIN-04",
+      "section": "C: Admin Acceptance",
+      "title": "Admin can enter/complete marks and manage correction requests where authorized",
+      "requirement": "Verify Admin completes Student 3 Mathematics marks (numeric 0 TH, 10 PR) so all 3 students have complete mark records.",
+      "status": "PASS",
+      "details": "Admin saved Student 3 Mathematics marks (thMarks=0, prMarks=10 -> NG) via /api/results/save-marks (HTTP 200).",
+      "durationMs": 62
+    },
+    {
+      "id": "S12-TCH-07",
+      "section": "D: Teacher Acceptance",
+      "title": "Subject submission and multi-teacher notification workflow",
+      "requirement": "Verify submitting Mathematics alone does NOT notify Admin of CLASS_RESULT_READY, and submitting Science (completing all subjects) triggers exactly 1 CLASS_RESULT_READY notification.",
+      "status": "PASS",
+      "details": "Mathematics submission kept CLASS_RESULT_READY=0; Science submission completed all required subjects and dispatched 1 CLASS_RESULT_READY notification to Admin.",
+      "durationMs": 176
+    },
+    {
+      "id": "S12-TCH-08",
+      "section": "D: Teacher Acceptance",
+      "title": "Teachers cannot review, approve, publish, or unpublish results",
+      "requirement": "Verify Class Teacher and Subject Teacher receive HTTP 403 when attempting review-subject, approve-exam, publish, or unpublish.",
+      "status": "PASS",
+      "details": "All 4 privileged lifecycle endpoints (review-subject, approve-exam, publish, unpublish) rejected Teacher token with HTTP 403 Forbidden.",
+      "durationMs": 68
+    },
+    {
+      "id": "S12-ADMIN-05",
+      "section": "C: Admin Acceptance",
+      "title": "Admin reviews all required teacher submissions",
+      "requirement": "Verify Admin can review submitted subjects via /api/results/review-subject.",
+      "status": "PASS",
+      "details": "Admin reviewed both Mathematics and Science submissions (HTTP 200).",
+      "durationMs": 114
+    },
+    {
+      "id": "S12-TCH-06",
+      "section": "D: Teacher Acceptance",
+      "title": "Corrections follow the required authorization and audit process",
+      "requirement": "Verify Teacher cannot overwrite an Admin-approved/reviewed subject until Admin invokes /api/results/review-subject (REQUEST_CORRECTION), after which Teacher corrects, re-submits, and Admin re-reviews.",
+      "status": "PASS",
+      "details": "Post-approval teacher edit blocked (HTTP 403); Admin REQUEST_CORRECTION reopened Science (HTTP 200); Teacher saved correction (65 TH), re-submitted, and Admin re-reviewed (HTTP 200).",
+      "durationMs": 380
+    },
+    {
+      "id": "S12-ADMIN-07",
+      "section": "C: Admin Acceptance",
+      "title": "Approve only complete and valid results without auto-publishing",
+      "requirement": "Verify /api/results/approve-exam transitions exam to APPROVED while keeping published=false.",
+      "status": "PASS",
+      "details": "Exam approved (status='APPROVED', published=false); results remain unpublished until explicit Admin publication.",
+      "durationMs": 44
+    },
+    {
+      "id": "S12-STU-02",
+      "section": "E: Student Acceptance",
+      "title": "Draft and approved-but-unpublished results remain hidden from Students",
+      "requirement": "Verify Student 1 cannot see First Terminal 2083 results while exam status is APPROVED (unpublished) via API or direct Firestore read.",
+      "status": "PASS",
+      "details": "Unpublished 2083 exam hidden from /api/student/published-results (only 2082 published result visible) and direct Firestore read blocked with PERMISSION_DENIED.",
+      "durationMs": 55
+    },
+    {
+      "id": "S12-ADMIN-08",
+      "section": "C: Admin Acceptance",
+      "title": "Explicit Admin result publication and audit record generation",
+      "requirement": "Verify Admin explicitly publishes First Terminal 2083 via /api/results/publish, generating authoritative resultSummary, results_secure, and EXAM_PUBLISHED audit log.",
+      "status": "PASS",
+      "details": "Explicitly published FIRST_TERMINAL_8_A_2083 for all 3 Class 8-A students (HTTP 200, status='PUBLISHED').",
+      "durationMs": 225
+    },
+    {
+      "id": "S12-ADMIN-09",
+      "section": "C: Admin Acceptance",
+      "title": "Unpublish with mandatory reason (>= 10 chars) and re-publication lifecycle",
+      "requirement": "Verify /api/results/unpublish rejects short reasons (<10 chars) with HTTP 400, unpublishes with valid reason, logs EXAM_UNPUBLISHED, and allows re-approval & re-publication.",
+      "status": "PASS",
+      "details": "Short unpublish reason rejected (HTTP 400); valid unpublish succeeded (preparationCycle=2); re-approved and re-published cleanly (HTTP 200).",
+      "durationMs": 575
+    },
+    {
+      "id": "S12-ADMIN-10",
+      "section": "C: Admin Acceptance",
+      "title": "Admin can view historical results and current report cards",
+      "requirement": "Verify Admin can query published results for both 2082 BS (historical) and 2083 BS (current) via /api/student/published-results?studentId=SA0001.",
+      "status": "PASS",
+      "details": "Admin retrieved both 2082 BS historical report card (FINAL_TERMINAL_7_A_2082) and 2083 BS report card (FIRST_TERMINAL_8_A_2083) for SA0001.",
+      "durationMs": 24
+    },
+    {
+      "id": "S12-ADMIN-11",
+      "section": "C: Admin Acceptance",
+      "title": "Manage applicable result templates while preserving historical template snapshots",
+      "requirement": "Verify Admin activates v2.0 template via /api/templates/activate and historical 2082/2083 published snapshots retain their frozen templateSnapshot.",
+      "status": "PASS",
+      "details": "Activated v2.0 template (HTTP 200); 2082 snapshot ('EXCELLENCE IN EDUCATION (2082 SNAPSHOT)') and 2083 v1 snapshot ('EDUCATION FOR EXCELLENCE (2083 v1)') remained immutable.",
+      "durationMs": 36
+    },
+    {
+      "id": "S12-STU-01",
+      "section": "E: Student Acceptance",
+      "title": "Student can access only their own published results",
+      "requirement": "Verify Student 1 receives their own 2082 and 2083 published results, and Student 2 receives only their own 2083 published result.",
+      "status": "PASS",
+      "details": "Student 1 received 2 own published results (2082 & 2083); Student 2 received 1 own published result (2083).",
+      "durationMs": 75
+    },
+    {
+      "id": "S12-STU-03",
+      "section": "E: Student Acceptance",
+      "title": "Another student records cannot be accessed by changing URLs, IDs, or API parameters",
+      "requirement": "Verify Student 1 passing ?studentId=SA0002 or ?studentId=student-2-uid to /api/student/published-results receives HTTP 403, and direct Firestore getDoc on Student 2 resultSummary/results_secure is denied.",
+      "status": "PASS",
+      "details": "Parameter tampering (?studentId=SA0002 and ?studentId=student-2-uid) rejected with HTTP 403; direct Firestore reads on Student 2 resultSummary and results_secure blocked with PERMISSION_DENIED.",
+      "durationMs": 67
+    },
+    {
+      "id": "S12-STU-04",
+      "section": "E: Student Acceptance",
+      "title": "GPA, percentage, grades, and PASSED status are displayed accurately for Passing Student 1",
+      "requirement": "Verify Student 1 (Mathematics 91/100 A+ 4.0, Science 87/100 A 3.6 -> Overall GPA 3.80, 89.00%, Grade A, PASSED) renders accurately in /result UI and Firestore resultSummary.",
+      "status": "PASS",
+      "details": "Student 1 resultSummary verified (PASSED, GPA=3.8, percentage=89%, rank=null) and rendered in /result UI.",
+      "durationMs": 7053,
+      "evidenceRef": "screenshots/s12_02_student1_passed_result.png"
+    },
+    {
+      "id": "S12-STU-05",
+      "section": "E: Student Acceptance",
+      "title": "NG result displays GPA and percentage as \"-\" and lists failed subjects",
+      "requirement": "Verify Student 2 (Mathematics TH 18/75 < 26.25 -> NG) has gpa=null, percentage=null in resultSummary and renders GPA=\"-\" and Percentage=\"-\" in /result UI.",
+      "status": "PASS",
+      "details": "Student 2 NG result verified: resultStatus='NG', gpa=null ('-'), percentage=null ('-'), failedSubjects=['Mathematics'].",
+      "durationMs": 7211,
+      "evidenceRef": "screenshots/s12_03_student2_ng_result.png"
+    },
+    {
+      "id": "S12-STU-06",
+      "section": "E: Student Acceptance",
+      "title": "PDF report-card download and A4 structure verification",
+      "requirement": "Verify production buildReportCardPdf A4 PDF generation for both PASSED (Student 1) and NG (Student 2) results produces valid PDF binaries preserving templateSnapshot and policy-compliant GPA/percentage formatting.",
+      "status": "PASS",
+      "details": "Generated production A4 report card PDFs via buildReportCardPdf for SA0001 (24419 bytes, PASSED) and SA0002 (25441 bytes, NG).",
+      "durationMs": 59,
+      "evidenceRef": "pdfs/SA0001_2083_First_Terminal_PASSED.pdf"
+    },
+    {
+      "id": "S12-STU-07",
+      "section": "E: Student Acceptance",
+      "title": "Historical published report cards remain unchanged for Student",
+      "requirement": "Verify Student 1 can view their 2082 BS Class 7 Final Examination report card with Rank #1 and original 2082 templateSnapshot.",
+      "status": "PASS",
+      "details": "Student 1 2082 BS Class 7 historical report card preserved (Rank #1, schoolMotto='EXCELLENCE IN EDUCATION (2082 SNAPSHOT)').",
+      "durationMs": 20
+    },
+    {
+      "id": "S12-SEC-01",
+      "section": "G: Nepal CDC Grading Policy",
+      "title": "Canonical Nepal CDC 35% grading invariants (independent TH/PR, NG propagation, no invented ranks)",
+      "requirement": "Verify Student 1 (PASSED, GPA=3.8, rank=null), Student 2 (TH 18/75 < 35% -> NG, gpa=null, percentage=null), and Student 3 (TH=0, PR=\"AB\" -> NG, gpa=null, percentage=null) satisfy all CDC rules.",
+      "status": "PASS",
+      "details": "All Nepal CDC invariants verified: 35% independent TH/PR pass threshold, single-component NG propagation, suppressed GPA/percentage on NG, distinct 0/AB/missing, and zero fabricated ranks.",
+      "durationMs": 16
+    },
+    {
+      "id": "S12-PROMO-01",
+      "section": "F: Academic Promotion Safety",
+      "title": "Normal promotion across supported class transitions (Play Group -> Nursery, 8 -> 9, 10 -> Graduated)",
+      "requirement": "Verify /api/academic/execute-promotion supports canonical transitions across Play Group -> Nursery, Class 8 -> Class 9, and Class 10 -> Graduated.",
+      "status": "PASS",
+      "details": "Promoted Play Group -> Nursery (SA0005), Class 8 -> Class 9 (SA0001), and graduated Class 10 -> Graduated/Alumni (SA0006) for 2083 -> 2084 BS.",
+      "durationMs": 186
+    },
+    {
+      "id": "S12-PROMO-02",
+      "section": "F: Academic Promotion Safety",
+      "title": "Class 9 to Class 10 promotion (2083 BS -> 2084 BS)",
+      "requirement": "Verify Kushal Tiwari (SA0004) is promoted from Class 9 Section A Roll 1 (2083 BS) to Class 10 Section A Roll 1 (2084 BS).",
+      "status": "PASS",
+      "details": "Kushal Tiwari (SA0004) promoted from Class 9 (2083 BS) to Class 10 (2084 BS); target enrollment ENR-2084-000004 created.",
+      "durationMs": 80
+    },
+    {
+      "id": "S12-PROMO-03",
+      "section": "F: Academic Promotion Safety",
+      "title": "Academic year transition using Bikram Sambat years and invalid year rejection",
+      "requirement": "Verify Bikram Sambat years (2083 -> 2084) are canonicalized and identical years (2083 -> 2083) or invalid non-BS years are rejected with HTTP 400.",
+      "status": "PASS",
+      "details": "Same-year promotion (2083 -> 2083) and non-Bikram Sambat year ('INVALID_YEAR') both rejected with HTTP 400.",
+      "durationMs": 25
+    },
+    {
+      "id": "S12-PROMO-04",
+      "section": "F: Academic Promotion Safety",
+      "title": "Permanent student ID and EMIS number remain unchanged across promotions",
+      "requirement": "Verify SA0001 and SA0004 retain their exact permanentStudentId, studentId, and emisNumber on /users and all /student_enrollments documents.",
+      "status": "PASS",
+      "details": "Permanent student IDs (SA0001, SA0004) and EMIS numbers remained 100% immutable across /users and 2082/2083/2084 /student_enrollments.",
+      "durationMs": 18
+    },
+    {
+      "id": "S12-PROMO-05",
+      "section": "F: Academic Promotion Safety",
+      "title": "Historical enrollment records (2082 BS & 2083 BS source snapshot) remain unchanged",
+      "requirement": "Verify 2082 BS enrollments (ENR-2082-000001 & ENR-2082-000004) and 2083 BS source class/section/roll fields are preserved intact.",
+      "status": "PASS",
+      "details": "2082 BS historical enrollments (Class 7 for SA0001, Class 8 for SA0004) and 2083 BS source enrollments (Class 8 for SA0001, Class 9 for SA0004) preserved intact.",
+      "durationMs": 23
+    },
+    {
+      "id": "S12-PROMO-06",
+      "section": "F: Academic Promotion Safety",
+      "title": "Historical published results and report snapshots remain unchanged after student promotion",
+      "requirement": "Verify promoting SA0001 (8->9) and SA0004 (9->10) into 2084 BS does not alter their 2082 BS or 2083 BS published resultSummary, class, rollNumberSnapshot, GPA, rank, or templateSnapshot.",
+      "status": "PASS",
+      "details": "2082 BS and 2083 BS published resultSummary docs for SA0001 and SA0004 retained exact historical class, rollNumberSnapshot, GPA, rank, and templateSnapshot after promotion to 2084 BS.",
+      "durationMs": 20
+    },
+    {
+      "id": "S12-PROMO-07",
+      "section": "F: Academic Promotion Safety",
+      "title": "No duplicate target enrollment and duplicate target Roll No. conflict rejection",
+      "requirement": "Verify batch promotion with duplicate target Roll No. in the same target class/section is rejected with HTTP 400.",
+      "status": "PASS",
+      "details": "Duplicate target Roll No. \"5\" in Class 9 (Sec A) rejected pre-transaction with HTTP 400 (Duplicate target Roll No. \"5\" in Class 9 (Sec A) assigned to both \"Binisha Karki\" and \"Rohan Mandal\".).",
+      "durationMs": 21
+    },
+    {
+      "id": "S12-PROMO-08",
+      "section": "F: Academic Promotion Safety",
+      "title": "Repeated promotion requests are safely idempotent without corrupting sourceClass or creating duplicate enrollments",
+      "requirement": "Send a repeated promotion request (2083 -> 2084, Class 9 -> Class 10) for already-promoted student SA0004 and verify only 1 target enrollment exists AND sourceClass remains \"9\" (not overwritten with \"10\").",
+      "status": "PASS",
+      "details": "Repeated promotion request preserved single enrollment (ENR-2084-000004) and preserved sourceClass='9' (200).",
+      "durationMs": 57
+    },
+    {
+      "id": "S12-PROMO-09",
+      "section": "F: Academic Promotion Safety",
+      "title": "Invalid, missing, deleted, or non-student records are rejected",
+      "requirement": "Verify /api/academic/execute-promotion rejects missing studentUid, non-existent studentUid, deleted student account, and non-student (teacher) account.",
+      "status": "PASS",
+      "details": "All 4 invalid candidates (blank UID, non-existent UID, deleted student, and non-student teacher account) were rejected cleanly.",
+      "durationMs": 58
+    },
+    {
+      "id": "S12-PROMO-10",
+      "section": "F: Academic Promotion Safety",
+      "title": "Inactive or archived academic years are rejected during Academic Promotion",
+      "requirement": "Verify /api/academic/execute-promotion rejects promotion requests where sourceAcademicYear is INACTIVE/ARCHIVED (e.g. 2081 BS or 2082 BS) or backward (2083 -> 2082).",
+      "status": "PASS",
+      "details": "Inactive/archived source academic year (2081 -> 2082) and backward target year (2083 -> 2082) both rejected (HTTP 403 / 400).",
+      "durationMs": 25
+    },
+    {
+      "id": "S12-PROMO-11",
+      "section": "F: Academic Promotion Safety",
+      "title": "Concurrent promotion attempts do not create duplicate or inconsistent target enrollments",
+      "requirement": "Fire two simultaneous POST /api/academic/execute-promotion requests for student-concurrent-uid (SA0007, 2083 -> 2084) and verify only 1 target enrollment document is created in 2084 BS.",
+      "status": "PASS",
+      "details": "Concurrent promotion requests serialized cleanly and produced exactly 1 target enrollment (ENR-2084-000005) for SA0007 in 2084 BS.",
+      "durationMs": 2839
+    },
+    {
+      "id": "S12-PROMO-12",
+      "section": "F: Academic Promotion Safety",
+      "title": "Failure during promotion does not leave partial or contradictory enrollment data",
+      "requirement": "Verify a promotion candidate that fails mid-transaction (missing targetClass for PROMOTED outcome) rolls back completely without creating partial enrollment docs or mutating /users/{uid}.",
+      "status": "PASS",
+      "details": "Mid-transaction failure (missing targetClass for SA0003) rolled back atomically: 0 target enrollments created in 2084 BS and SA0003 user profile remained in Class 8 (2083 BS).",
+      "durationMs": 40
+    },
+    {
+      "id": "S12-PROMO-13",
+      "section": "F: Academic Promotion Safety",
+      "title": "Verify database state after reload and a fresh authenticated browser session",
+      "requirement": "Open a fresh browser context, log in as Admin to /admin?tab=promotion and as promoted Student SA0001 to /result, reload the page, and verify persistence.",
+      "status": "PASS",
+      "details": "Verified fresh authenticated sessions and page reloads for Admin (/admin?tab=promotion) and promoted Student SA0001 (/result displaying preserved historical report cards).",
+      "durationMs": 18777,
+      "evidenceRef": "screenshots/s12_04_admin_academic_promotion.png"
+    },
+    {
+      "id": "S12-SEC-02",
+      "section": "H: Firestore & API Security",
+      "title": "Stage 11 Firestore CEL fall-through warning investigation on match /exams/{examId} allow update (L507)",
+      "requirement": "Test all 4 disjunctive branches of match /exams/{examId} allow update via direct Firestore client SDK calls to determine exact CEL expression limits.",
+      "status": "PASS",
+      "details": "All 4 branches of match /exams/{examId} allow update evaluated under the 1,000-CEL limit for Admin & Assigned Teacher, and denied Unassigned Teacher.",
+      "durationMs": 266
+    },
+    {
+      "id": "S12-SEC-03",
+      "section": "H: Firestore & API Security",
+      "title": "Direct Firestore Rules authorization matrix across Admin, Assigned Teacher, Unassigned Teacher, and Student",
+      "requirement": "Verify direct Firestore reads/writes on /results, /resultSummary, /results_secure, and /student_enrollments enforce strict role and ownership boundaries.",
+      "status": "PASS",
+      "details": "Verified Firestore Rules matrix: Assigned Teacher read allowed; Unassigned Teacher read blocked; Student own-enrollment read allowed; cross-student enrollment read & student enrollment mutation blocked.",
+      "durationMs": 106
+    },
+    {
+      "id": "S12-SEC-04",
+      "section": "A & H: Scope & Obsolete Component Audit",
+      "title": "Obsolete UploadTab component retirement audit (Excel upload excluded by policy)",
+      "requirement": "Confirm UploadTab.tsx is unmounted in Admin.tsx (/admin?tab=upload redirects to hub) and Result Management has zero dependency on Excel upload.",
+      "status": "PASS",
+      "details": "Confirmed src/pages/Admin.tsx does not import or mount UploadTab.tsx and redirects ?tab=upload to 'hub'. Documented src/components/admin/UploadTab.tsx as obsolete for safe retirement.",
+      "durationMs": 1
+    },
+    {
+      "id": "S12-SEC-05",
+      "section": "H: Firestore & API Security",
+      "title": "Zero external email/SMS/WhatsApp dispatches, zero production Firebase hits, and zero assertion errors",
+      "requirement": "Verify zero requests were made to production Firebase, EmailJS, WhatsApp, or SMS endpoints during Stage 12 execution.",
+      "status": "PASS",
+      "details": "Verified 0 production Firebase network hits, 0 external email/SMS/WhatsApp dispatches, and 0 Firestore INTERNAL ASSERTION errors.",
+      "durationMs": 0
+    }
+  ]
+}

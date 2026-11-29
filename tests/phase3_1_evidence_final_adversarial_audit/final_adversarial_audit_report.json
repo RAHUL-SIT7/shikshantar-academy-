@@ -1,0 +1,113 @@
+{
+  "auditId": "final_comprehensive_adversarial_audit_20261128",
+  "executedAt": "2026-11-28T13:45:00.000Z",
+  "verdict": "CONDITIONALLY ACCEPTED",
+  "readiness": {
+    "codeCorrectness": "STRONG_WITH_2_HIGH_DEFECTS",
+    "stagingReadiness": "CONDITIONAL_PENDING_2_HIGH_FIXES",
+    "productionReadiness": "NOT_READY_PENDING_FIXES_AND_LIVE_CONFIG"
+  },
+  "baselineProtection": {
+    "manifestVerified": "tests/phase3_1_evidence_parent_digest_v2/final_freeze_integrity_manifest.json",
+    "frozenFilesChecked": 29,
+    "mismatches": 0,
+    "sourceFilesModified": 0,
+    "existingTestsModified": 0,
+    "firestoreRulesModified": false,
+    "packageJsonModified": false,
+    "productionDataTouched": false,
+    "realExternalEmailsSent": false,
+    "gitOperationsPerformed": false,
+    "deploymentPerformed": false
+  },
+  "phase1SuiteInventory": [
+    { "suite": "tests/phase3_1_parent_digest_v2.ts", "exitCode": 0, "durationMs": 83774, "pass": 34, "warn": 1, "fail": 0, "note": "DG-35 WARN (live prod provider boundary)" },
+    { "suite": "tests/phase3_1_stage8_notifications.ts (clean emulator)", "exitCode": 0, "pass": 26, "warn": 0, "fail": 0, "note": "26/26 PASS after clearing leftover 2082 year from prior run" },
+    { "suite": "tests/phase3_1_stage9_pdfs.ts", "exitCode": 0, "pass": 14, "warn": 0, "fail": 0, "note": "14/14 PASS" },
+    { "suite": "tests/phase3_1_stage12_result_lock_and_promotion_safety.ts", "exitCode": 0, "durationMs": 59324, "pass": 45, "warn": 0, "fail": 0, "note": "45/45 PASS" },
+    { "suite": "tests/phase3_1_parent_email_remediation.ts", "exitCode": 1, "durationMs": 8303, "pass": 6, "warn": 1, "fail": 3, "note": "Expected Nepali-first copy deltas on REM-02/05/07; REM-10 WARN" },
+    { "suite": "tests/phase3_1_stage13a_remediation_verification.ts", "exitCode": 1, "pass": 33, "warn": 0, "fail": 22, "note": "20 failures caused by 30 req/min rateLimiter(429) collision after S13-STRESS-01 burst; S13A-TARGET-08 flagged Digest V2 server.ts hash; S13A-TARGET-01..07 and nested Stage 12 (45/45) PASSED" },
+    { "suite": "test_academic_promotion.ts", "exitCode": 0, "durationMs": 1979, "pass": 57, "warn": 0, "fail": 0 },
+    { "suite": "tests/test_personalized_remark_engine.ts", "exitCode": 0, "durationMs": 2186, "pass": 58, "warn": 0, "fail": 0 },
+    { "suite": "test_custom_subject_management.ts", "exitCode": 0, "durationMs": 1908, "pass": 52, "warn": 0, "fail": 0 },
+    { "suite": "test_report_card_remediation.ts", "exitCode": 0, "durationMs": 1200, "pass": 18, "warn": 0, "fail": 0 },
+    { "suite": "tests/test_academic_year_concurrency.ts", "exitCode": 0, "durationMs": 1998, "pass": 17, "warn": 0, "fail": 0 },
+    { "suite": "tests/test_phase2_1_firestore_rules.ts", "exitCode": 0, "durationMs": 22522, "pass": 10, "warn": 0, "fail": 0 },
+    { "suite": "Legacy Pre-Stage-12 Unit Suites (5 files)", "exitCode": 1, "pass": 134, "warn": 0, "fail": 9, "note": "All 9 assertions reflect superseded pre-Stage-12 policies (Class Teacher publish, lowercase exam IDs, unapproved provisional ranks)" }
+  ],
+  "stressBenchmarks": {
+    "scale_10": { "students": 10, "classes": 2, "guardians": 5, "published": 10, "digests": 5, "duplicates": 0, "missing": 0, "durationMs": 724, "rssMb": 336 },
+    "scale_50": { "students": 50, "classes": 5, "guardians": 25, "published": 50, "digests": 25, "duplicates": 0, "missing": 0, "durationMs": 2257, "rssMb": 352 },
+    "scale_100": { "students": 100, "classes": 10, "guardians": 50, "published": 100, "digests": 50, "duplicates": 0, "missing": 0, "durationMs": 4438, "rssMb": 385 },
+    "scale_300": { "students": 300, "classes": 10, "guardians": 150, "published": 300, "digests": 150, "duplicates": 0, "missing": 0, "durationMs": 10664, "rssMb": 505 }
+  },
+  "prioritizedDefects": [
+    {
+      "id": "DEF-P4-TEACHER-NOTICE-IDOR",
+      "severity": "HIGH",
+      "category": "Security / Access Control",
+      "locations": ["server.ts:6631-6660", "server.ts:6848-6858"],
+      "summary": "Unassigned teachers can read any student's published results and publication notices/guardian names via GET /api/student/published-results?studentId= and GET /api/student/publication-notices?studentId=, bypassing firestore.rules class scoping.",
+      "reproducedLive": true,
+      "mustFixBeforeStaging": true
+    },
+    {
+      "id": "DEF-P3-SWEEP-RETRY-STRANDED",
+      "severity": "HIGH",
+      "category": "Reliability / Parent Digest V2",
+      "locations": ["api/_lib/parentDigestEngine.ts:1187-1202", "server.ts:10994-10999"],
+      "summary": "WAITING_FOR_SIBLINGS digests unblocked via scheduled sweep that hit a transient 503/timeout are written as status='FAILED' without retryable:true or nextRetryAt, leaving them permanently stranded across all future cron sweeps.",
+      "reproducedLive": true,
+      "mustFixBeforeStaging": true
+    },
+    {
+      "id": "DEF-P10-DEPLOY-DEPS-CRON",
+      "severity": "HIGH",
+      "category": "Production Deployment & Dependencies",
+      "locations": ["vercel.json", "api/index.ts", "package.json", "server.ts:2007", "server.ts:8759"],
+      "summary": "No cron schedule in vercel.json for /api/internal/process-outbox (required because api/index.ts sets skipOutboxWorker:true); bun audit flags 58 advisories (2 critical, 14 high, notably jspdf@2.5.2 and nodemailer@6.10.1); non-result Resend helpers hardcode api.resend.com.",
+      "reproducedLive": true,
+      "mustFixBeforeProduction": true
+    },
+    {
+      "id": "DEF-P7-HUB-SCALABILITY",
+      "severity": "MEDIUM",
+      "category": "Performance / Scalability",
+      "locations": ["server.ts:6197-6203", "api/_lib/parentDigestEngine.ts:628-638"],
+      "summary": "GET /api/results/publication-hub performs unbounded full-collection scans on results/exams/digests; parentDigestEngine iterates all student docs per guardian (O(G*S)).",
+      "reproducedLive": true
+    },
+    {
+      "id": "DEF-P4-PATH-TRAVERSAL-500",
+      "severity": "LOW",
+      "category": "Input Validation",
+      "locations": ["server.ts:5763", "server.ts:6027", "server.ts:6424", "server.ts:6633", "server.ts:6850"],
+      "summary": "Path-like IDs (../../users/adv_admin) and object values ({$gt:''}) return HTTP 500 from Firestore doc() instead of 400 Bad Request (no data exposure).",
+      "reproducedLive": true
+    },
+    {
+      "id": "DEF-P4-CORS-SUBDOMAIN-WILDCARD",
+      "severity": "LOW",
+      "category": "CORS Hardening",
+      "locations": ["api/_lib/auth.ts:145-146"],
+      "summary": "isAllowedOriginUrl permits arbitrary *.vercel.app and *.run.app origins instead of exact production hostnames.",
+      "reproducedLive": true
+    },
+    {
+      "id": "DEF-P2-STALE-PARTIAL-UIDS",
+      "severity": "LOW",
+      "category": "Data Hygiene",
+      "locations": ["server.ts:6480-6530"],
+      "summary": "Unpublishing a partialPublished Standalone exam resets published/partialPublished to false but does not clear exams.publishedStudentUids.",
+      "reproducedLive": true
+    },
+    {
+      "id": "DEF-P8-MOBILE-HEADER-AND-FLOATING-OVERLAP",
+      "severity": "LOW",
+      "category": "Responsive UI Polish",
+      "locations": ["screenshots/portal_ne_small_mobile_360x800.png", "screenshots/admin_bulk_small_mobile_360x800.png", "screenshots/portal_ne_desktop_1440x900.png"],
+      "summary": "At 360px mobile width, top navbar school title collides with BS date; floating Calculator overlaps mobile Admin tab link; floating Chat button overlaps desktop student GPA card. Zero horizontal overflow (0px) across all 5 viewports.",
+      "reproducedLive": true
+    }
+  ]
+}

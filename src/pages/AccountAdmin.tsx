@@ -91,59 +91,102 @@ export default function AccountAdmin() {
                  setRemitBillsData(currentRemitBills);
                  setAcademicYear(currentSettings.academicYear || '2083');
 
-                 const mergedStudents = currentStudents.map(s => {
-                     const studentFees = currentFees.filter(f => f.studentId === s.id);
-                     const studentRemitBills = currentRemitBills.filter(b => b.studentId === s.id || (b.studentName === (s.fullName || s.name) && b.class === s.class));
-                     const struct = currentStructs.find((st: any) => st.className === s.class);
-                     let baseFee = (s.monthlyFee !== undefined && s.monthlyFee !== null && s.monthlyFee !== "") ? Number(s.monthlyFee) : (struct?.tuition ? Number(String(struct.tuition).replace(/[^0-9.]/g, '')) : 1000);
-                     const originalTuition = baseFee;
-                     
-                     if (s.scholarshipStatus === 'Provided' && s.scholarshipAmount) {
-                         baseFee = Math.max(0, baseFee - Number(s.scholarshipAmount));
-                     }
+                 const normalizeClsKey = (val: any) =>
+                     String(val || '').replace(/^Class\s+/i, '').trim().toLowerCase();
 
-                     let extractedRoll = s.rollNumber || s.rollNo || '';
-                     if (!extractedRoll && s.studentId) {
-                         const match = s.studentId.match(/^SA\d+([A-Z]*\d*)*$/i);
-                         if (match) {
-                             const numPart = s.studentId.replace(/^SA/i, '');
-                             let clsStr = s.class || '';
-                             if (numPart.startsWith(clsStr)) {
-                                 extractedRoll = numPart.substring(clsStr.length);
-                             } else if (numPart.startsWith('0' + clsStr)) {
-                                 extractedRoll = numPart.substring(clsStr.length + 1);
-                             } else {
-                                 extractedRoll = numPart;
-                             }
-                         } else {
-                             extractedRoll = s.studentId;
+                 const mergedStudents = currentStudents
+                     .map(s => {
+                         const studentFees = currentFees.filter(f => f.studentId === s.id);
+                         const studentRemitBills = currentRemitBills.filter(
+                             b => b.studentId === s.id || (b.studentName === (s.fullName || s.name) && normalizeClsKey(b.class) === normalizeClsKey(s.class))
+                         );
+                         const struct = currentStructs.find(
+                             (st: any) => normalizeClsKey(st.className) === normalizeClsKey(s.class)
+                         );
+                         let baseFee =
+                             s.monthlyFee !== undefined && s.monthlyFee !== null && s.monthlyFee !== ''
+                                 ? Number(s.monthlyFee)
+                                 : struct?.tuition
+                                 ? Number(String(struct.tuition).replace(/[^0-9.]/g, ''))
+                                 : 1000;
+                         const originalTuition = baseFee;
+
+                         if (s.scholarshipStatus === 'Provided' && s.scholarshipAmount) {
+                             baseFee = Math.max(0, baseFee - Number(s.scholarshipAmount));
                          }
-                     }
 
-                     return {
-                         id: s.id,
-                         studentId: s.studentId,
-                         rollNumber: extractedRoll,
-                         name: s.fullName || s.name,
-                         class: s.class,
-                         monthlyFee: baseFee,
-                         originalTuition: originalTuition,
-                         scholarshipStatus: s.scholarshipStatus,
-                         scholarshipAmount: s.scholarshipAmount,
-                         examFee: (s.examFee !== undefined && s.examFee !== null && s.examFee !== "") ? Number(s.examFee) : (struct?.exam ? Number(String(struct.exam).replace(/[^0-9.]/g, '')) : 0),
-                         computerFee: (s.computerFee !== undefined && s.computerFee !== null && s.computerFee !== "") ? Number(s.computerFee) : (struct?.computer ? Number(String(struct.computer).replace(/[^0-9.]/g, '')) : 0),
-                         hasTransportation: s.hasTransportation || 'No',
-                         transportRoute: s.transportRoute || '',
-                         hasComputer: s.hasComputer || 'No',
-                         transportFee: Number(s.transportFee || 0),
-                         otherFee: Number(s.otherFee || 0),
-                         guardianName: s.guardianName || 'Unknown',
-                         guardianPhone: s.parentPhone || s.phone || '',
-                         createdAt: s.createdAt || null,
-                         fees: studentFees, // all fee records
-                         remitBills: studentRemitBills
-                     };
-                 });
+                         let extractedRoll = s.rollNumber || s.rollNo || '';
+                         if (!extractedRoll && s.studentId && !String(s.studentId).startsWith('STU-')) {
+                             const match = s.studentId.match(/^SA\d+([A-Z]*\d*)*$/i);
+                             if (match) {
+                                 const numPart = s.studentId.replace(/^SA/i, '');
+                                 let clsStr = s.class || '';
+                                 if (numPart.startsWith(clsStr)) {
+                                     extractedRoll = numPart.substring(clsStr.length);
+                                 } else if (numPart.startsWith('0' + clsStr)) {
+                                     extractedRoll = numPart.substring(clsStr.length + 1);
+                                 } else {
+                                     extractedRoll = numPart;
+                                 }
+                             } else {
+                                 extractedRoll = s.studentId;
+                             }
+                         }
+
+                         const acadStatus = String(s.academicStatus || s.status || 'ACTIVE').toUpperCase();
+
+                         return {
+                             id: s.id,
+                             studentId: s.permanentStudentId || s.studentId,
+                             permanentStudentId: s.permanentStudentId || s.studentId,
+                             rollNumber: extractedRoll,
+                             name: s.fullName || s.name,
+                             class: s.class,
+                             section: s.section || 'A',
+                             academicStatus: acadStatus,
+                             billingHold: Boolean(s.billingHold),
+                             monthlyFee: baseFee,
+                             originalTuition: originalTuition,
+                             scholarshipStatus: s.scholarshipStatus,
+                             scholarshipAmount: s.scholarshipAmount,
+                             examFee:
+                                 s.examFee !== undefined && s.examFee !== null && s.examFee !== ''
+                                     ? Number(s.examFee)
+                                     : struct?.exam
+                                     ? Number(String(struct.exam).replace(/[^0-9.]/g, ''))
+                                     : 0,
+                             computerFee:
+                                 s.computerFee !== undefined && s.computerFee !== null && s.computerFee !== ''
+                                     ? Number(s.computerFee)
+                                     : struct?.computer
+                                     ? Number(String(struct.computer).replace(/[^0-9.]/g, ''))
+                                     : 0,
+                             hasTransportation: s.hasTransportation || 'No',
+                             transportRoute: s.transportRoute || '',
+                             hasComputer: s.hasComputer || 'No',
+                             transportFee: Number(s.transportFee || 0),
+                             otherFee: Number(s.otherFee || 0),
+                             guardianName: s.guardianName || s.fatherName || s.motherName || 'Unknown',
+                             guardianPhone: s.parentPhone || s.phone || '',
+                             guardianEmail: s.guardianEmail || s.parentEmail || s.email || '',
+                             parentEmail: s.guardianEmail || s.parentEmail || s.email || '',
+                             email: s.email || s.guardianEmail || s.parentEmail || '',
+                             createdAt: s.createdAt || null,
+                             fees: studentFees, // all fee records
+                             remitBills: studentRemitBills
+                         };
+                     })
+                     .filter(st => {
+                         // If student is TRANSFERRED or GRADUATED, only include them if they still have pending/partial historical bills or due fees
+                         if (st.academicStatus === 'TRANSFERRED' || st.academicStatus === 'GRADUATED') {
+                             const hasUnpaidBills = st.remitBills.some(
+                                 (b: any) => b.status === 'pending' || b.status === 'partial'
+                             );
+                             const hasDueFees = st.fees.some((f: any) => f.status === 'due' && Number(f.dueAmount || 0) > 0);
+                             return hasUnpaidBills || hasDueFees;
+                         }
+                         return true;
+                     });
 
                  setStudentsData(mergedStudents);
 
@@ -385,15 +428,15 @@ export default function AccountAdmin() {
         </div>
 
         {/* Right side scholarship cards */}
-        <div className="md:col-span-12 lg:col-span-4 grid grid-cols-2 lg:flex lg:flex-col gap-5">
-            <div className="bg-white rounded-[2rem] p-7 flex-1 flex flex-col justify-center border border-gray-100 shadow-sm relative overflow-hidden group hover:shadow-md transition-shadow">
+        <div className="md:col-span-12 lg:col-span-4 grid grid-cols-1 sm:grid-cols-2 lg:flex lg:flex-col gap-5">
+            <div className="bg-white rounded-[2rem] p-5 sm:p-7 flex-1 flex flex-col justify-center border border-gray-100 shadow-sm relative overflow-hidden group hover:shadow-md transition-shadow">
                  <div className="absolute bottom-0 right-0 w-32 h-32 bg-purple-50 rounded-tl-full opacity-50 group-hover:scale-110 transition-transform duration-500"></div>
                  <GraduationCap className="w-8 h-8 text-purple-500 mb-4 relative z-10" />
                  <p className="text-xs font-bold text-gray-400 uppercase tracking-widest relative z-10">Scholarships Active</p>
                  <p className="text-2xl md:text-3xl font-black text-gray-900 mt-1 relative z-10">{scholarshipCount} <span className="text-lg text-gray-400 font-bold">Students</span></p>
             </div>
             
-            <div className="bg-white rounded-[2rem] p-7 flex-1 flex flex-col justify-center border border-gray-100 shadow-sm relative overflow-hidden group hover:shadow-md transition-shadow">
+            <div className="bg-white rounded-[2rem] p-5 sm:p-7 flex-1 flex flex-col justify-center border border-gray-100 shadow-sm relative overflow-hidden group hover:shadow-md transition-shadow">
                  <div className="absolute bottom-0 right-0 w-32 h-32 bg-blue-50 rounded-tl-full opacity-50 group-hover:scale-110 transition-transform duration-500"></div>
                  <Wallet className="w-8 h-8 text-blue-500 mb-4 relative z-10" />
                  <p className="text-xs font-bold text-gray-400 uppercase tracking-widest relative z-10">Monthly Waiver Total</p>
@@ -407,12 +450,13 @@ export default function AccountAdmin() {
          <div className="flex gap-2 min-w-max bg-gray-100/60 p-2 rounded-2xl border border-gray-200">
             {TABS.map(tab => (
                <button 
+                  type="button"
                   key={tab.id}
                   onClick={() => setActiveTab(tab.id)}
-                  className={`px-6 py-4 text-xs md:text-sm font-black uppercase tracking-widest transition-all rounded-xl focus:outline-none flex-1 text-center whitespace-nowrap shrink-0 ${ 
+                  className={`erp-btn erp-tab-btn px-5 py-3 text-xs md:text-sm font-black uppercase tracking-wider rounded-xl flex-1 text-center whitespace-nowrap shrink-0 ${ 
                       activeTab === tab.id 
-                        ? 'bg-white text-[var(--primary)] shadow-sm border-b-2 border-[var(--primary)]' 
-                        : 'text-gray-500 hover:text-gray-900 hover:bg-gray-200/50' 
+                        ? 'erp-btn-primary shadow-sm' 
+                        : 'erp-btn-ghost text-gray-600' 
                   }`}
                >
                   {tab.label}

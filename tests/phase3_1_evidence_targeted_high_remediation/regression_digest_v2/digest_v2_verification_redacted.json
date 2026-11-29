@@ -1,0 +1,250 @@
+{
+  "suite": "phase3_1_parent_digest_v2",
+  "executedAt": "2026-11-28T18:24:57.982Z",
+  "environment": {
+    "projectId": "demo-shikshantar-test",
+    "authEmulatorHost": "127.0.0.1:9098",
+    "firestoreEmulatorHost": "127.0.0.1:8085",
+    "productionDataTouched": false,
+    "realExternalEmailsSent": false
+  },
+  "counts": {
+    "total": 35,
+    "pass": 34,
+    "warn": 1,
+    "fail": 0
+  },
+  "results": [
+    {
+      "id": "DG-01",
+      "name": "1 parent, 1 child immediate completion",
+      "status": "PASS",
+      "details": "Dispatched 1 Nepali-first email immediately with official sender, bilingual subject, and zero private marks."
+    },
+    {
+      "id": "DG-02",
+      "name": "4-child staggered publication (Classes 3, 5, 7, then Draft Class 9)",
+      "status": "PASS",
+      "details": "0 emails after Classes 3/5/7 while Class 9 remained Draft; exactly 1 consolidated Nepali email containing all 4 children after Class 9 published.",
+      "evidence": {
+        "emailCountsAfterEachStep": {
+          "afterClass3": 0,
+          "afterClass5": 0,
+          "afterClass7": 0,
+          "afterClass9": 1
+        }
+      }
+    },
+    {
+      "id": "DG-04",
+      "name": "4 children across different classes mapped to one canonical cycle",
+      "status": "PASS",
+      "details": "Mapped EX_FT_3A_2082, EX_FT_5A_2082, EX_FT_7A_2082, EX_FT_9A_2082 to canonical cycle 2082_FIRST_TERMINAL."
+    },
+    {
+      "id": "DG-24",
+      "name": "Newly eligible student added after primary digest completion",
+      "status": "PASS",
+      "details": "Sent targeted SUPPLEMENTAL digest containing ONLY Kabir Shrestha; did NOT resend the earlier 4-child digest."
+    },
+    {
+      "id": "DG-23",
+      "name": "Republication after correction (Cycle 2+)",
+      "status": "PASS",
+      "details": "Sent targeted REPUBLISH Nepali digest for ONLY corrected child Priya Shrestha (Cycle 2); unchanged siblings untouched."
+    },
+    {
+      "id": "DG-22",
+      "name": "Unpublish after provider ACCEPTED preserves honest audit",
+      "status": "PASS",
+      "details": "Accepted digest records remain immutable with deliveryConfirmed: false and providerMessageId; never claims sent email can be recalled."
+    },
+    {
+      "id": "DG-03",
+      "name": "1 parent, 4 children bulk publish",
+      "status": "PASS",
+      "details": "Bulk publish of 4 classes dispatched 1 consolidated email for 4-child family."
+    },
+    {
+      "id": "DG-05",
+      "name": "2 children in same class",
+      "status": "PASS",
+      "details": "Esha & Firoz Thapa (both Class 3-A) consolidated into 1 email for family.b."
+    },
+    {
+      "id": "DG-06",
+      "name": "2 children with different guardian emails",
+      "status": "PASS",
+      "details": "Families A, B, and C each received isolated emails with zero cross-family mixing."
+    },
+    {
+      "id": "DG-26",
+      "name": "Guardian with children across multiple sections (5-A & 5-B)",
+      "status": "PASS",
+      "details": "Bikash (5-A) & Chitra (5-B) merged cleanly into Family A digest."
+    },
+    {
+      "id": "DG-13",
+      "name": "Duplicate publication request rejected with 0 duplicate emails",
+      "status": "PASS",
+      "details": "Returned 409 Conflict for duplicate publicationBatchId and sent 0 extra emails."
+    },
+    {
+      "id": "DG-14",
+      "name": "Concurrent bulk publication requests",
+      "status": "PASS",
+      "details": "Atomic transaction allowed exactly 1 winner and dispatched exactly 1 email (0 duplicates)."
+    },
+    {
+      "id": "DG-07",
+      "name": "Missing guardian email (no student login fallback)",
+      "status": "PASS",
+      "details": "Recorded NO_GUARDIAN_EMAIL and sent 0 emails (did NOT fall back to suman.login@gmail.com)."
+    },
+    {
+      "id": "DG-08",
+      "name": "Invalid & synthetic placeholder guardian email",
+      "status": "PASS",
+      "details": "Blocked malformed syntax and @shikshantar.edu.np placeholder with INVALID_GUARDIAN_EMAIL (0 emails)."
+    },
+    {
+      "id": "DG-09",
+      "name": "Draft result only triggers 0 emails",
+      "status": "PASS",
+      "details": "VAL_DRAFT_4A rejected as NOT_APPROVED; 0 emails sent."
+    },
+    {
+      "id": "DG-10",
+      "name": "Incomplete subject marks blocked",
+      "status": "PASS",
+      "details": "VAL_INC_5A blocked because required English subject was missing; 0 emails sent."
+    },
+    {
+      "id": "DG-11",
+      "name": "Failed validation (out-of-range/missing practical) blocked",
+      "status": "PASS",
+      "details": "VAL_BAD_6A blocked due to invalid marks (99/75 & missing practical); 0 emails sent."
+    },
+    {
+      "id": "DG-12",
+      "name": "Partial bulk validation failure",
+      "status": "PASS",
+      "details": "Published valid Class 3 and notified its guardian while accurately rejecting 3 invalid classes with exact reasons."
+    },
+    {
+      "id": "DG-15",
+      "name": "Provider timeout handling",
+      "status": "PASS",
+      "details": "Publication returned 200 immediately; outbox scheduled bounded retry after 250ms timeout."
+    },
+    {
+      "id": "DG-16",
+      "name": "Resend 503 transient failure",
+      "status": "PASS",
+      "details": "Resend 503 recorded as retryable FAILED with backoff."
+    },
+    {
+      "id": "DG-19",
+      "name": "Retry after temporary failure recovers with 0 duplicates",
+      "status": "PASS",
+      "details": "Recovered cleanly once provider returned 200; subsequent drain sent 0 duplicates."
+    },
+    {
+      "id": "DG-17",
+      "name": "SMTP 421 transient failure & recovery",
+      "status": "PASS",
+      "details": "SMTP 421 scheduled bounded retry and delivered 1 message upon recovery."
+    },
+    {
+      "id": "DG-18",
+      "name": "Permanent bounce (SMTP 550 & Resend 422)",
+      "status": "PASS",
+      "details": "Classified both SMTP 550 and Resend 422 as terminal BOUNCED with zero retry loops."
+    },
+    {
+      "id": "DG-20",
+      "name": "Worker crash during PROCESSING lease recovery",
+      "status": "PASS",
+      "details": "Expired PROCESSING lease recovered automatically via /api/internal/process-outbox and delivered 1 consolidated email."
+    },
+    {
+      "id": "DG-21",
+      "name": "Unpublish before dispatch halts email",
+      "status": "PASS",
+      "details": "Exam unpublished before retry completed cleanly halted dispatch with 0 emails sent."
+    },
+    {
+      "id": "DG-25",
+      "name": "Official withdrawal/transfer unblocks waiting digest cleanly",
+      "status": "PASS",
+      "details": "Waiting digest unblocked automatically via outbox drain after sibling marked TRANSFERRED; only Active Sibling included."
+    },
+    {
+      "id": "DG-27",
+      "name": "Share Mode draft & publication through common digest engine",
+      "status": "PASS",
+      "details": "Share Mode class respected draft state and coordinated with Standalone sibling via shared digest engine."
+    },
+    {
+      "id": "DG-28",
+      "name": "Standalone Mode draft + individual-student publish via common digest engine",
+      "status": "PASS",
+      "details": "Standalone Draft triggered 0 emails; /api/results/publish-student published completed student only, blocked unfinished classmate (400), and consolidated cross-mode family into 1 email."
+    },
+    {
+      "id": "DG-30",
+      "name": "Nepali Unicode & HTML escaping",
+      "status": "PASS",
+      "details": "Devanagari names preserved intact; <script> and onerror payloads strictly HTML-escaped in email HTML."
+    },
+    {
+      "id": "DG-34",
+      "name": "Large bulk publication exceeding inline timeout",
+      "status": "PASS",
+      "details": "HTTP response returned 200 immediately (outboxProcessedInline: false); background drain completed all 6 guardians with 0 duplicates."
+    },
+    {
+      "id": "DG-33",
+      "name": "Unauthorized access, cross-family isolation & Firestore rules",
+      "status": "PASS",
+      "details": "Unauthenticated returned 401; cross-family student request returned 403; Firestore rules blocked direct client access to guardian_email_digests and publication_batches (403)."
+    },
+    {
+      "id": "DG-29",
+      "name": "English translation parity & static zero-JS email link",
+      "status": "PASS",
+      "details": "Nepali default and English portal notice match 1:1 on student/class/exam/year with static /result?lang=en link and zero PII/JS."
+    },
+    {
+      "id": "DG-31",
+      "name": "Email logo rendering (images enabled & disabled)",
+      "status": "PASS",
+      "details": "Verified official /logo.png loads (naturalWidth > 0) when enabled and preserves Nepali alt text cleanly when images are blocked."
+    },
+    {
+      "id": "DG-32",
+      "name": "Responsive UI (390px, 768px, 1440px) & zero manual email button",
+      "status": "PASS",
+      "details": "Verified zero horizontal overflow across mobile, tablet, and desktop for Admin Bulk Publication Center and /result portal (Nepali default & English); zero manual Send Email button.",
+      "evidence": {
+        "overflowChecksPx": {
+          "portal_ne_desktop": 0,
+          "portal_en_desktop": 0,
+          "portal_ne_tablet": 0,
+          "portal_en_tablet": 0,
+          "portal_ne_mobile": 0,
+          "portal_en_mobile": 0,
+          "admin_bulk_desktop": 0,
+          "admin_bulk_tablet": 0,
+          "admin_bulk_mobile": 0
+        }
+      }
+    },
+    {
+      "id": "DG-35",
+      "name": "Secret hygiene & live production provider boundary",
+      "status": "WARN",
+      "details": "Zero secrets or guardian emails leaked in API payloads; live production Resend/SMTP credentials, DNS (SPF/DKIM/DMARC), and external inbox delivery remain unverified pending separate production approval."
+    }
+  ]
+}

@@ -1,0 +1,139 @@
+{
+  "reportType": "TARGETED_PARENT_RESULT_EMAIL_REMEDIATION",
+  "project": "Shikshantar Academy — Result Management",
+  "generatedAt": "2026-11-28T05:21:00Z",
+  "verdict": "CONDITIONAL PASS",
+  "verdictRationale": "All 9 code-level remediation checks (REM-01 through REM-09) and both regression suites (Stage 8: 26/26 PASS, Stage 12: 45/45 PASS) passed with 0 failures on isolated emulators + local Resend & SMTP test servers. Final verdict is CONDITIONAL PASS because live production email provider credentials (RESEND_API_KEY + verified shikshantaracademy.edu.np DNS or production SMTP), CRON_SECRET scheduling, and controlled real-inbox verification are external production configuration dependencies not yet provisioned.",
+  "safetyCompliance": {
+    "externalEmailsSent": 0,
+    "realParentsContacted": 0,
+    "productionFirebaseModified": false,
+    "firestoreRulesModified": false,
+    "packageJsonModified": false,
+    "resultUiGradingPdfPromotionModified": false,
+    "gitInitializedOrPushed": false,
+    "deployedToProduction": false,
+    "secretsExposed": false
+  },
+  "approvedRequirements": [
+    {
+      "id": "REQ-01",
+      "requirement": "Automatically notify registered parent/guardian email on successful Admin publication",
+      "status": "VERIFIED_ISOLATED",
+      "checks": ["REM-01", "REM-05", "REM-07"]
+    },
+    {
+      "id": "REQ-02",
+      "requirement": "Sender identity must be results@shikshantaracademy.edu.np",
+      "status": "VERIFIED",
+      "checks": ["REM-02"]
+    },
+    {
+      "id": "REQ-03",
+      "requirement": "Exact email subject: Examination Result Published",
+      "status": "VERIFIED",
+      "checks": ["REM-02"]
+    },
+    {
+      "id": "REQ-04",
+      "requirement": "Include student name, class, exam name, academic year, clear publication message, and secure login-protected result portal link",
+      "status": "VERIFIED",
+      "checks": ["REM-02"]
+    },
+    {
+      "id": "REQ-05",
+      "requirement": "Never include private marks, grades, or GPA directly in the email",
+      "status": "VERIFIED",
+      "checks": ["REM-02"]
+    },
+    {
+      "id": "REQ-06",
+      "requirement": "Never fall back to student login email when guardian email is missing",
+      "status": "VERIFIED",
+      "checks": ["REM-03"]
+    },
+    {
+      "id": "REQ-07",
+      "requirement": "Never allow request-body email addresses to override verified Firestore guardian records",
+      "status": "VERIFIED",
+      "checks": ["REM-08"]
+    }
+  ],
+  "auditFindingsAddressed": {
+    "CONFIG-01": {
+      "status": "FIXED_AND_VERIFIED_ISOLATED",
+      "summary": "Implemented Resend HTTPS API primary dispatch with SMTP fallback, locked official sender to results@shikshantaracademy.edu.np, and allowed @shikshantaracademy.edu.np while keeping legacy synthetic @shikshantar.edu.np/@shikshantar.local blocked."
+    },
+    "TEST-01": {
+      "status": "FIXED_AND_VERIFIED_ISOLATED",
+      "summary": "Added bounded inline outbox flush in POST /api/results/publish for Vercel serverless mode (skipOutboxWorker: true) plus authenticated GET/POST /api/internal/process-outbox for scheduled retry draining."
+    },
+    "TEST-03": {
+      "status": "FIXED_AND_VERIFIED_ISOLATED",
+      "summary": "Separated INVALID_GUARDIAN_EMAIL (with INVALID_FORMAT / PLACEHOLDER_DOMAIN diagnostics) from NO_GUARDIAN_EMAIL with zero dispatch attempts."
+    },
+    "TEST-05": {
+      "status": "FIXED_AND_VERIFIED_ISOLATED",
+      "summary": "Captured providerMessageId and providerResponse, distinguished ACCEPTED (deliveryConfirmed: false) from confirmed DELIVERED, classified permanent 550 as BOUNCED without retries, and implemented bounded exponential backoff retries for transient failures without duplicating already-accepted recipients."
+    },
+    "TEST-06": {
+      "status": "FIXED_AND_VERIFIED_ISOLATED",
+      "summary": "Scoped outboxEventId and idempotency keys by preparationCycle so Cycle 1 remains backward compatible, unpublish triggers 0 emails, and Cycle 2+ republish dispatches fresh updated-result notifications cleanly without duplicates."
+    },
+    "TEST-08": {
+      "status": "FIXED_AND_VERIFIED_ISOLATED",
+      "summary": "Unified plain-text and HTML template generation in api/_lib/auth.ts with clean guardian greeting and full HTML escaping of all dynamic fields."
+    },
+    "SEC-03": {
+      "status": "FIXED_AND_VERIFIED_ISOLATED",
+      "summary": "Hardened POST /api/results/send-publication-emails (both server.ts and api/_handlers/results/send-publication-emails.ts) to resolve active student records and guardian emails exclusively from Firestore and reject unverified students or draft exams."
+    }
+  },
+  "verificationResults": {
+    "remediationSuite": {
+      "script": "tests/phase3_1_parent_email_remediation.ts",
+      "evidence": "tests/phase3_1_evidence_parent_email_remediation/remediation_verification_redacted.json",
+      "total": 10,
+      "PASS": 9,
+      "WARN": 1,
+      "FAIL": 0,
+      "warningIds": ["REM-10"]
+    },
+    "stage8NotificationsRegression": {
+      "script": "tests/phase3_1_stage8_notifications.ts",
+      "evidence": "tests/phase3_1_evidence_parent_email_remediation/regression_stage8/stage8_notifications_report.json",
+      "total": 26,
+      "PASS": 26,
+      "FAIL": 0
+    },
+    "stage12ResultAndPromotionRegression": {
+      "script": "tests/phase3_1_stage12_result_lock_and_promotion_safety.ts",
+      "evidence": "tests/phase3_1_evidence_parent_email_remediation/regression_stage12/stage12_result_acceptance_report.json",
+      "total": 45,
+      "PASS": 45,
+      "FAIL": 0
+    },
+    "typescriptCheck": "PASS"
+  },
+  "fileIntegritySha256": {
+    "modifiedApprovedScope": {
+      "api/_lib/auth.ts": "45cc7e419a7d7bae4cc68474abf16c60014a158b9399de93bfbe184c9e95db23",
+      "server.ts": "d3ea7cca03e663cc212ba27f802dbbef9b212413691bfabf97c56f3b40f5a295",
+      "api/_handlers/results/send-publication-emails.ts": "1beaf79b5d160a5dca6b77aa4c09e9c20d1c41608121fcd844ced8d1ee25953c",
+      ".env.example": "731d41272036181f3471dcbbe1b81dfc21b61c639368c196bc7716b6a3d30d9b"
+    },
+    "lockedUntouchedFiles": {
+      "firestore.rules": "f477503ac52142d6d2f947faddf84e338d00e73af8f4fa4afd80a05f044f4579",
+      "package.json": "b4eeb460015fe1c2d253627b44167e5496293e3f5ce2ca14491935f98abcdebf",
+      "src/lib/reportCardPdfGenerator.ts": "d595e4abc637267cc2b463e03c803155599b552691d7e23414f45306a56373ee",
+      "src/lib/notoDevanagariFonts.ts": "9a073904c8bd98cb3322fa846ec81f25f699fd844933ab8add4688bbdf216e48",
+      "src_aggregate": "987b3551c4d13c840f7148ee0d56ba1e7c2e6c7926411b0a35fc23ded8e33c86"
+    }
+  },
+  "remainingExternalDependencies": [
+    "Provision production RESEND_API_KEY (recommended) or production SMTP credentials in server-side hosting secrets.",
+    "Verify SPF, DKIM, and DMARC DNS records for shikshantaracademy.edu.np authorizing results@shikshantaracademy.edu.np.",
+    "Configure CRON_SECRET and a scheduled cron job calling /api/internal/process-outbox with Bearer authorization.",
+    "Run one controlled live-inbox verification using a school-owned test email address after production configuration approval."
+  ]
+}

@@ -714,7 +714,7 @@ export function UploadTab({ EXAM_TYPES, allClasses, data, setStatus, userRole, a
         </label>
         
         <div className="mt-8 pt-4 border-t border-gray-200">
-           <button onClick={publishResults} disabled={!uploadClass || !uploadExamType} className={`w-full py-3 rounded-lg font-bold flex items-center justify-center gap-2 transition-colors ${(!uploadClass || !uploadExamType) ? 'bg-gray-200 text-gray-500 cursor-not-allowed' : 'bg-green-600 text-white hover:bg-green-700'}`}>
+           <button type="button" onClick={publishResults} disabled={!uploadClass || !uploadExamType} className="erp-btn erp-btn-success w-full py-3 rounded-lg font-bold gap-2">
               <CheckCircle2 className="w-5 h-5" /> Calculate Rank & Publish Results
            </button>
            <p className="text-xs text-gray-500 mt-2 text-center">Calculates ranks based on saved marks and publishes to students.</p>
@@ -723,7 +723,7 @@ export function UploadTab({ EXAM_TYPES, allClasses, data, setStatus, userRole, a
 
       <div className="flex-1 border-primary text-primary p-6 rounded-lg border border-gray-200">
           <h3 className="font-bold text-gray-800 mb-4 border-b pb-2 flex items-center gap-2"><FileEdit className="w-5 h-5"/> Upload Requirements</h3>
-          <button onClick={downloadTemplate} className="mb-4 bg-white border border-gray-300 text-gray-700 px-4 py-2 rounded-lg text-sm font-bold flex items-center gap-2 hover:bg-gray-100 transition-colors w-full justify-center">
+          <button type="button" onClick={downloadTemplate} className="erp-btn erp-btn-secondary mb-4 px-4 py-2 rounded-lg text-sm font-bold gap-2 w-full justify-center">
              <Download className="w-4 h-4" /> Download Sample Template for Class {uploadClass || 'Selection'}
           </button>
           <ul className="text-sm text-gray-600 space-y-2 list-disc pl-4 mb-4">
@@ -750,8 +750,8 @@ export function UploadTab({ EXAM_TYPES, allClasses, data, setStatus, userRole, a
                        )}
                      </div>
                      <div className="flex gap-2">
-                         <button onClick={() => setPreviewData(null)} className="px-4 py-2 rounded-lg bg-gray-100 font-bold text-gray-600 hover:bg-gray-200">Cancel</button>
-                         <button onClick={confirmAndSave} className="px-4 py-2 rounded-lg bg-primary text-white font-bold hover:bg-primary-dark flex items-center gap-2">
+                         <button type="button" onClick={() => setPreviewData(null)} className="erp-btn erp-btn-secondary px-4 py-2 rounded-lg font-bold text-xs">Cancel</button>
+                         <button type="button" onClick={confirmAndSave} className="erp-btn erp-btn-primary px-4 py-2 rounded-lg font-bold text-xs gap-2">
                              <CheckCircle2 className="w-4 h-4" /> Confirm & Save
                          </button>
                      </div>

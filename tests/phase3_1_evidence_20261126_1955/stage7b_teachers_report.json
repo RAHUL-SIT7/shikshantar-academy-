@@ -1,0 +1,104 @@
+{
+  "stage": "stage7b_teachers",
+  "timestamp": "2026-11-27T04:02:08.255Z",
+  "total": 14,
+  "passed": 14,
+  "failed": 0,
+  "forbiddenNetworkHits": [],
+  "consoleErrors": [
+    "[classteacher console.error] The script has an unsupported MIME type ('text/html').",
+    "[classteacher console.error] The script has an unsupported MIME type ('text/html').",
+    "[classteacher console.error] The script has an unsupported MIME type ('text/html').",
+    "[classteacher console.error] The script has an unsupported MIME type ('text/html').",
+    "[classteacher console.error] The script has an unsupported MIME type ('text/html').",
+    "[subjectteacher console.error] The script has an unsupported MIME type ('text/html').",
+    "[subjectteacher console.error] The script has an unsupported MIME type ('text/html').",
+    "[subjectteacher console.error] The script has an unsupported MIME type ('text/html')."
+  ],
+  "checks": [
+    {
+      "id": "7B-01-CT-LOGIN",
+      "description": "Class Teacher authenticates through real /login UI against Auth Emulator",
+      "passed": true,
+      "detail": "path=/"
+    },
+    {
+      "id": "7B-02-CT-DASHBOARD-AND-ROLE-SCOPE",
+      "description": "Class Teacher dashboard loads authorized workflows and hides all Admin-only controls",
+      "passed": true,
+      "detail": "loaded=true, adminControlsVisible={\"templateDesigner\":false,\"auditLogs\":false,\"academicYears\":false,\"publishBtn\":false}"
+    },
+    {
+      "id": "7B-03-CT-NOTIFICATION-BELL",
+      "description": "Class Teacher notification bell loads own Class 10-A Science notification and leaks zero Subject Teacher or Admin notifications",
+      "passed": true,
+      "detail": "bellVisible=true, hasOwn=true, leaksOther=false"
+    },
+    {
+      "id": "7B-04-CT-PREP-ASSIGNED-CLASS-ONLY",
+      "description": "Class Teacher Result Preparation shows assigned Class 10-A and excludes unauthorized Class 9 records",
+      "passed": true,
+      "detail": "seesClass10=true, seesUnauthClass9=false"
+    },
+    {
+      "id": "7B-05-TEACHER-BTN-NAVY-GOLD-STATES",
+      "description": "Representative Teacher action button transitions Navy default (#0F2744) -> Warm Gold hover (#EAB308 + dark ink) -> Darker Gold pressed (#CA8A04 + scale 0.98)",
+      "passed": true,
+      "detail": "btn=\"Result Workflows\", default=rgb(15, 39, 68)/rgb(255, 255, 255)(dur=0.17s), hover=rgb(234, 179, 8)/rgb(15, 23, 42), active=rgb(202, 138, 4)/matrix(0.98, 0, 0, 0.98, 0, 0)"
+    },
+    {
+      "id": "7B-06-CT-UNAUTHORIZED-CLASS-AND-SECTION-BLOCKED",
+      "description": "Class Teacher UI scopes to Class 10 only and server blocks Class 9-A write, Section 10-B English write, and Admin publish (403)",
+      "passed": true,
+      "detail": "classOpts=[\"-- Select Class --\",\"Class 10\"], unauthClass9=403, unauthSec10BEnglish=403, adminPublish=403"
+    },
+    {
+      "id": "7B-07-CT-ROLE-TAMPER-BLOCKED",
+      "description": "Tampering localStorage userRole to \"admin\" as Class Teacher does NOT unlock Admin Template Designer",
+      "passed": true,
+      "detail": "templateDesignerVisibleAfterTamper=false"
+    },
+    {
+      "id": "7B-08-ST-LOGIN",
+      "description": "Subject Teacher authenticates through real /login UI against Auth Emulator",
+      "passed": true,
+      "detail": "path=/"
+    },
+    {
+      "id": "7B-09-ST-DASHBOARD-AND-ADMIN-RESTRICTIONS",
+      "description": "Subject Teacher dashboard loads cleanly and restricts all Admin-only tabs and publish controls",
+      "passed": true,
+      "detail": "adminControlsVisible={\"templateDesigner\":false,\"auditLogs\":false,\"academicYears\":false,\"publishBtn\":false}"
+    },
+    {
+      "id": "7B-10-ST-NOTIFICATION-BELL",
+      "description": "Subject Teacher notification bell displays own Mathematics alert and zero Class Teacher or Admin alerts",
+      "passed": true,
+      "detail": "bellVisible=true, hasOwn=true, leaksOther=false"
+    },
+    {
+      "id": "7B-11-ST-SUBJECT-SCOPING-UI-AND-API",
+      "description": "Subject Teacher can edit assigned Mathematics only; unassigned Science/English hidden in UI and rejected 403 by server",
+      "passed": true,
+      "detail": "mathEditable=true, sciInputs=0, engInputs=0, unauthSciStatus=403, unauthClass9Status=403"
+    },
+    {
+      "id": "7B-12-TEACHER-BTN-FOCUS-VISIBLE",
+      "description": "Keyboard Tab focus-visible renders warm gold outline (#D97706) on Teacher action button",
+      "passed": true,
+      "detail": "focusOutline=\"Save Draft: 2px solid rgb(217, 119, 6)\""
+    },
+    {
+      "id": "7B-13-TEACHER-BTN-LOADING-DISABLED-AND-CLICK-PERSIST",
+      "description": "Subject Teacher Save Draft shows Saving... loading/disabled state (not-allowed, muted) and real click persists Mathematics marks (66) to Firestore",
+      "passed": true,
+      "detail": "loading={\"found\":true,\"disabled\":true,\"ariaBusy\":\"true\",\"text\":\"Saving...\",\"cursor\":\"not-allowed\",\"opacity\":0.55}, firestoreThMarks=66"
+    },
+    {
+      "id": "7B-14-ZERO-FIRESTORE-ASSERTIONS-AND-ISOLATION",
+      "description": "Zero Firestore INTERNAL ASSERTION (ca9/b815) errors and zero production Firebase/email traffic across both Teacher sessions",
+      "passed": true,
+      "detail": "assertionErrors=0, forbiddenHits=0"
+    }
+  ]
+}

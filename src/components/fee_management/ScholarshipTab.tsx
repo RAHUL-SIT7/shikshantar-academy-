@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Search, Edit2, Trash2, Plus, Info, ChevronLeft, ChevronRight } from 'lucide-react';
 import { doc, updateDoc, collection, query, where, getDocs } from 'firebase/firestore';
 import { db } from '../../firebase';
+import { showAppConfirm } from '../../lib/appDialog';
 
 export default function ScholarshipTab({ studentsData, onRefresh }: { studentsData: any[], onRefresh?: () => void }) {
   const [search, setSearch] = useState('');
@@ -160,7 +161,7 @@ export default function ScholarshipTab({ studentsData, onRefresh }: { studentsDa
   };
 
   const handleRemoveScholarship = async (student: any) => {
-     if (window.confirm(`Are you sure you want to remove the scholarship for ${student.name}?`)) {
+     if (await showAppConfirm(`Are you sure you want to remove the scholarship for ${student.name}?`)) {
         try {
            const studentRef = doc(db, 'users', student.id);
            await updateDoc(studentRef, {
