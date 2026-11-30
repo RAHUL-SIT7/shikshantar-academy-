@@ -8,9 +8,12 @@ import { useState, useEffect } from 'react';
 import { useAuth } from '../contexts/AuthContext';
 import { motion } from 'motion/react';
 import principalImg from '../assets/images/regenerated_image_1780334392921.jpg';
+import principalImgWebp from '../assets/images/regenerated_image_1780334392921.webp';
+import OptimizedImage from '../components/common/OptimizedImage';
 const logoImageSrc = "/logo.png";
 
 const logoImage = logoImageSrc || "/logo.png";
+const logoWebp = "/logo.webp";
 const logoFallback = "/logo.png";
 
 const containerVariants = {
@@ -207,16 +210,15 @@ export default function About() {
             >
               <div className="absolute inset-2.5 sm:inset-3 rounded-[2rem] sm:rounded-[2.4rem] border border-indigo-200/60 dark:border-indigo-800/40 pointer-events-none" />
               
-              <img 
-                src={logoImage} 
-                alt="Shikshantar Academy Emblem" 
+              <OptimizedImage
+                src={logoImage}
+                webpSrc={logoWebp}
+                fallbackSrc={logoFallback}
+                alt="Shikshantar Academy Emblem"
+                width={384}
+                height={384}
+                priority
                 className="relative z-10 w-full h-full object-contain filter drop-shadow-md select-none pointer-events-none"
-                onError={(e) => {
-                  const target = e.currentTarget;
-                  if (target.src !== logoFallback) {
-                    target.src = logoFallback;
-                  }
-                }}
               />
             </div>
           </div>
@@ -241,11 +243,14 @@ export default function About() {
               className="relative rounded-[2rem] p-1 bg-gradient-to-tr from-amber-500 via-indigo-600 to-blue-500 shadow-2xl"
             >
               <div className="w-64 h-76 sm:w-72 sm:h-84 overflow-hidden rounded-[1.8rem] bg-slate-100 dark:bg-slate-800 border-4 border-white dark:border-slate-900 relative">
-                <img 
-                  src={principalImg} 
-                  alt="Principal Pappu Kumar Jha" 
+                <OptimizedImage
+                  src={principalImg}
+                  webpSrc={principalImgWebp}
+                  alt="Principal Pappu Kumar Jha"
+                  width={288}
+                  height={336}
                   referrerPolicy="no-referrer"
-                  className="w-full h-full object-cover object-[center_86%] transition-transform duration-700 hover:scale-110" 
+                  className="w-full h-full object-cover object-[center_86%] transition-transform duration-700 hover:scale-110"
                 />
               </div>
             </motion.div>
@@ -505,7 +510,16 @@ export default function About() {
             {/* Glowing Mesh Circles */}
             <div className="absolute top-0 right-0 w-64 h-64 bg-indigo-500 rounded-full blur-[90px] -translate-y-1/2 translate-x-1/3 opacity-25 pointer-events-none transition-opacity duration-700 group-hover:opacity-35" />
             <div className="absolute -bottom-8 -right-8 opacity-5 transform rotate-[-20deg] scale-150 transition-transform duration-700 group-hover:scale-[1.6]">
-              <img src={logoImage} alt="" className="w-48 h-48 object-contain grayscale" />
+              <OptimizedImage
+                src={logoImage}
+                webpSrc={logoWebp}
+                fallbackSrc={logoFallback}
+                alt=""
+                width={192}
+                height={192}
+                aria-hidden="true"
+                className="w-48 h-48 object-contain grayscale"
+              />
             </div>
             
             <div className="relative z-10 flex flex-col h-full justify-between gap-8">

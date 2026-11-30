@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, Suspense } from 'react';
 import { createPortal } from 'react-dom';
 import { Link, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { formatBSDate, getBSYearMonthDate } from '../lib/nepaliDate';
@@ -16,6 +16,7 @@ import NoticePopup from './NoticePopup';
 import Breadcrumbs from './Breadcrumbs';
 import PublicHeader from './PublicHeader';
 import Footer from './Footer';
+import BrandedLoader from './common/BrandedLoader';
 import SEOHead from './common/SEOHead';
 import { safeDispatchEvent } from '../lib/safeEvents';
 const logoImageSrc = "/logo.png";
@@ -1870,9 +1871,9 @@ export default function Layout({
             />
           </div>
 
-          <div className="px-0 pb-24 sm:pb-5 w-full max-w-full min-w-0 flex-1 shrink-0 flex flex-col pt-3">
+          <div className={`px-0 pb-24 sm:pb-5 w-full max-w-full min-w-0 flex-1 shrink-0 flex flex-col ${location.pathname === '/' && !isAuthenticated ? 'pt-0 sm:pt-3' : 'pt-3'}`}>
             <Breadcrumbs userRole={userRole} />
-            <div className="w-full max-w-[1680px] mx-auto flex-1 px-3 sm:px-6 lg:px-8">
+            <div className={`w-full max-w-[1680px] mx-auto flex-1 ${location.pathname === '/' && !isAuthenticated ? 'px-0 sm:px-6 lg:px-8' : 'px-3 sm:px-6 lg:px-8'}`}>
               <motion.div
                 key={location.pathname}
                 initial={{ opacity: 0 }}
@@ -1880,7 +1881,11 @@ export default function Layout({
                 transition={{ duration: 0.18, ease: 'easeOut' }}
                 className="w-full min-h-full flex flex-col flex-1"
               >
-                <Outlet />
+                <Suspense
+                  fallback={<BrandedLoader fullScreen={false} message="Loading..." />}
+                >
+                  <Outlet />
+                </Suspense>
               </motion.div>
             </div>
           </div>

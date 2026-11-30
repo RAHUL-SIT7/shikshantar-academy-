@@ -183,16 +183,16 @@ export const FeeEstimator: React.FC = () => {
   const annualSavings = grossAnnualCost - netAnnualCost;
 
   return (
-    <section className="container mx-auto max-w-6xl my-12 px-4 sm:px-6">
-      <div className="relative bg-gradient-to-br from-slate-900 via-[#1B4F72] to-slate-950 rounded-3xl p-6 sm:p-10 text-white shadow-2xl border border-blue-900/40 overflow-hidden">
+    <section className="container mx-auto max-w-6xl my-6 sm:my-12 px-0 sm:px-6">
+      <div className="relative bg-gradient-to-br from-slate-900 via-[#1B4F72] to-slate-950 rounded-2xl sm:rounded-3xl p-4 sm:p-10 text-white shadow-2xl border border-blue-900/40 overflow-hidden">
         {/* Background Glowing Ambient Accents */}
         <div className="absolute -top-24 -right-24 w-96 h-96 bg-amber-500/10 rounded-full blur-3xl pointer-events-none" />
         <div className="absolute -bottom-24 -left-24 w-96 h-96 bg-blue-500/15 rounded-full blur-3xl pointer-events-none" />
 
         {/* Section Header */}
-        <div className="relative z-10 text-center max-w-3xl mx-auto space-y-3 mb-10">
-          <span className="inline-flex items-center gap-2 px-3.5 py-1 rounded-full bg-amber-400/15 text-amber-300 text-[11px] font-black uppercase tracking-widest border border-amber-400/20 shadow-sm font-poppins">
-            <Coins className="w-3.5 h-3.5 text-amber-400" /> Academic Session {feeData.academicYear} Fee Calculator
+        <div className="relative z-10 text-center max-w-3xl mx-auto space-y-2.5 sm:space-y-3 mb-6 sm:mb-10">
+          <span className="inline-flex items-center gap-2 px-3 sm:px-3.5 py-1 rounded-full bg-amber-400/15 text-amber-300 text-[10px] sm:text-[11px] font-black uppercase tracking-widest border border-amber-400/20 shadow-sm font-poppins">
+            <Coins className="w-3.5 h-3.5 text-amber-400 shrink-0" /> Academic Session {feeData.academicYear} Fee Calculator
           </span>
           <h2 className="text-2xl sm:text-4xl font-black font-display text-white tracking-tight leading-tight">
             Check School <span className="text-amber-400">Fees & Scholarships</span>
@@ -203,10 +203,10 @@ export const FeeEstimator: React.FC = () => {
         </div>
 
         {/* Main Grid: Controls vs Live Summary */}
-        <div className="relative z-10 grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
+        <div className="relative z-10 grid grid-cols-1 lg:grid-cols-12 gap-5 sm:gap-8 items-start">
           
           {/* Left Inputs Column (7 Cols) */}
-          <div className="lg:col-span-7 bg-white/5 backdrop-blur-md rounded-2xl p-5 sm:p-7 border border-white/10 space-y-6">
+          <div className="lg:col-span-7 bg-white/5 backdrop-blur-md rounded-xl sm:rounded-2xl p-3.5 sm:p-7 border border-white/10 space-y-5 sm:space-y-6">
             
             {/* Step 1: Grade Level Selection */}
             <div>
@@ -320,7 +320,7 @@ export const FeeEstimator: React.FC = () => {
 
           {/* Right Summary Column (5 Cols) */}
           <div className="lg:col-span-5 space-y-4">
-            <div className="bg-gradient-to-br from-amber-400 via-amber-500 to-amber-600 rounded-2xl p-6 text-slate-950 shadow-xl border border-amber-300/50 space-y-6">
+            <div className="bg-gradient-to-br from-amber-400 via-amber-500 to-amber-600 rounded-xl sm:rounded-2xl p-4 sm:p-6 text-slate-950 shadow-xl border border-amber-300/50 space-y-5 sm:space-y-6">
               
               <div className="flex justify-between items-start border-b border-slate-950/15 pb-4">
                 <div>

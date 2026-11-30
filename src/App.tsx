@@ -11,37 +11,43 @@ import Layout from "./components/Layout";
 import SessionTimeoutHandler from "./components/SessionTimeoutHandler";
 import DeviceVerificationGate from "./components/DeviceVerificationGate";
 import { AppDialogHost } from "./components/common/AppDialogHost";
-import Home from "./pages/Home";
-import About from "./pages/About";
-import Facilities from "./pages/Facilities";
-import Gallery from "./pages/Gallery";
-import AcademicCalendar from "./pages/AcademicCalendar";
-import Events from "./pages/Events";
-import NoticeBoard from "./pages/NoticeBoard";
-import ContactUs from "./pages/ContactUs";
-import FAQ from "./pages/FAQ";
-import Alumni from "./pages/Alumni";
-import Account from "./pages/Account";
-import AccountAdmin from "./pages/AccountAdmin";
-import Result from "./pages/Result";
-import Login from "./pages/Login";
-import Admin from "./pages/Admin";
-import Admission from "./pages/Admission";
-import AdminAdmissions from "./pages/AdminAdmissions";
-import UserApprovals from "./pages/UserApprovals";
-import Profile from "./pages/Profile";
-import Settings from "./pages/Settings";
-import TeacherSalary from "./pages/TeacherSalary";
-import SalaryAdmin from "./pages/SalaryAdmin";
-import IemisExport from "./pages/Iemis";
-import { Component, ReactNode, useState, useEffect } from "react";
+import BrandedLoader from "./components/common/BrandedLoader";
+import { lazyWithRetry } from "./lib/lazyWithRetry";
+import { Component, ReactNode, Suspense, useState, useEffect } from "react";
 import { db } from "./firebase";
 import {
   doc,
   onSnapshot,
 } from "firebase/firestore";
 
-import FeeStructure from "./pages/FeeStructure";
+const Home = lazyWithRetry(() => import("./pages/Home"), "Home");
+const About = lazyWithRetry(() => import("./pages/About"), "About");
+const Facilities = lazyWithRetry(() => import("./pages/Facilities"), "Facilities");
+const Gallery = lazyWithRetry(() => import("./pages/Gallery"), "Gallery");
+const AcademicCalendar = lazyWithRetry(() => import("./pages/AcademicCalendar"), "AcademicCalendar");
+const Events = lazyWithRetry(() => import("./pages/Events"), "Events");
+const NoticeBoard = lazyWithRetry(() => import("./pages/NoticeBoard"), "NoticeBoard");
+const ContactUs = lazyWithRetry(() => import("./pages/ContactUs"), "ContactUs");
+const FAQ = lazyWithRetry(() => import("./pages/FAQ"), "FAQ");
+const Alumni = lazyWithRetry(() => import("./pages/Alumni"), "Alumni");
+const FeeStructure = lazyWithRetry(() => import("./pages/FeeStructure"), "FeeStructure");
+const Admission = lazyWithRetry(() => import("./pages/Admission"), "Admission");
+const Login = lazyWithRetry(() => import("./pages/Login"), "Login");
+const Account = lazyWithRetry(() => import("./pages/Account"), "Account");
+const AccountAdmin = lazyWithRetry(() => import("./pages/AccountAdmin"), "AccountAdmin");
+const Result = lazyWithRetry(() => import("./pages/Result"), "Result");
+const Admin = lazyWithRetry(() => import("./pages/Admin"), "Admin");
+const AdminAdmissions = lazyWithRetry(() => import("./pages/AdminAdmissions"), "AdminAdmissions");
+const UserApprovals = lazyWithRetry(() => import("./pages/UserApprovals"), "UserApprovals");
+const Profile = lazyWithRetry(() => import("./pages/Profile"), "Profile");
+const Settings = lazyWithRetry(() => import("./pages/Settings"), "Settings");
+const TeacherSalary = lazyWithRetry(() => import("./pages/TeacherSalary"), "TeacherSalary");
+const SalaryAdmin = lazyWithRetry(() => import("./pages/SalaryAdmin"), "SalaryAdmin");
+const IemisExport = lazyWithRetry(() => import("./pages/Iemis"), "IemisExport");
+
+function RouteLoadingFallback() {
+  return <BrandedLoader fullScreen message="Loading..." />;
+}
 
 function ScrollToTop() {
   const { pathname } = useLocation();
@@ -314,35 +320,14 @@ function AppContent() {
 
   if (loading || (isAuthenticated && verifyingDeviceSession)) {
     return (
-      <div className="min-h-screen bg-[#F8FAFC] flex items-center justify-center px-6">
-        <div className="w-full max-w-xs flex flex-col items-center text-center">
-          <div className="w-16 h-16 rounded-2xl bg-white border border-slate-200/90 shadow-sm flex items-center justify-center p-2 mb-4">
-            <img
-              src="/logo.png"
-              alt="Shikshantar Academy"
-              referrerPolicy="no-referrer"
-              className="w-full h-full object-contain"
-              onError={(e) => {
-                (e.currentTarget as HTMLImageElement).style.display = 'none';
-              }}
-            />
-          </div>
-          <h1 className="font-display text-lg font-bold text-[#0A2540] tracking-tight">
-            Shikshantar Academy
-          </h1>
-          <p className="text-xs text-slate-500 mt-0.5">
-            Karjanha Municipality, Bastipur-05, Siraha
-          </p>
-          <div className="w-44 h-1 bg-slate-200 rounded-full overflow-hidden mt-6">
-            <div className="h-full w-1/3 bg-[#0A2540] rounded-full animate-indeterminate-progress" />
-          </div>
-          <p className="text-xs font-medium text-slate-500 mt-3">
-            {isAuthenticated && verifyingDeviceSession
-              ? 'Checking trusted device...'
-              : 'Loading portal...'}
-          </p>
-        </div>
-      </div>
+      <BrandedLoader
+        fullScreen
+        message={
+          isAuthenticated && verifyingDeviceSession
+            ? 'Checking trusted device...'
+            : 'Loading...'
+        }
+      />
     );
   }
 
@@ -420,6 +405,7 @@ function AppContent() {
       <Router>
         <ScrollToTop />
         <SessionTimeoutHandler isAuthenticated={isAuthenticated} />
+        <Suspense fallback={<RouteLoadingFallback />}>
         <Routes>
         <Route
           path="/login"
@@ -558,6 +544,7 @@ function AppContent() {
           <Route path="*" element={<Navigate to="/" />} />
         </Route>
       </Routes>
+      </Suspense>
     </Router>
    </NoticeProvider>
   );

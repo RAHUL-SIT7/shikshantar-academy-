@@ -420,7 +420,7 @@ export default function NoticeBoard() {
                  <div className="absolute top-0 right-0 w-64 h-64 bg-white/5 rounded-full blur-2xl pointer-events-none" />
                  <div className="relative z-10">
                     <span className="inline-flex items-center gap-1.5 px-3 py-1 mb-2.5 rounded-full bg-white/10 text-xs text-amber-300 font-bold uppercase tracking-wider">
-                       <Bell className="w-3.5 h-3.5 text-amber-300 animate-bounce" /> Announcement Hub
+                       <Bell className="w-3.5 h-3.5 text-amber-300" /> Announcement Hub
                     </span>
                     <h1 className="text-2xl md:text-3xl font-black tracking-tight">Notice Board {role === 'student' && studentClass ? `— ${studentClass}` : ''}</h1>
                     <p className="text-blue-100/80 text-sm mt-1 max-w-xl">Stay updated with official scholarly directives, events, and school notices.</p>

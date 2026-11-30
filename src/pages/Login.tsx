@@ -22,6 +22,7 @@ import {
 import { doc, getDoc } from 'firebase/firestore';
 import { motion } from 'motion/react';
 import TurnstileWidget from '../components/common/TurnstileWidget';
+import BrandedLoader from '../components/common/BrandedLoader';
 import { useAuth } from '../contexts/AuthContext';
 import { resolveLoginUsernameToAuthEmail } from '../lib/siblingFamilyAccountEngine';
 
@@ -36,8 +37,8 @@ function formatCountdown(totalSeconds: number): string {
 
 const BOOTSTRAP_OWNER_EMAIL = 'rahulsah4534@gmail.com';
 
-const logoUrl = "/logo.png";
-const logoFallback = "/logo.png";
+const logoUrl = "/logo-transparent.webp";
+const logoFallback = "/logo-transparent.png";
 
 const ensureSafePassword = (pwd: string) => {
   if (pwd.length < 6) {
@@ -63,6 +64,7 @@ export default function Login({ setIsAuthenticated }: { setIsAuthenticated?: (va
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
   const [loading, setLoading] = useState(false);
+  const [isSigningInRedirect, setIsSigningInRedirect] = useState(false);
   
   // Server-verified Cloudflare Turnstile token + reset keys
   const [turnstileToken, setTurnstileToken] = useState('');
@@ -401,10 +403,12 @@ export default function Login({ setIsAuthenticated }: { setIsAuthenticated?: (va
         localStorage.setItem('shikshantar_last_activity', Date.now().toString());
       } catch {}
 
+      setIsSigningInRedirect(true);
       await refreshProfile().catch(() => {});
       setIsAuthenticated?.(true);
       navigate('/');
     } catch (err: any) {
+      setIsSigningInRedirect(false);
       if (
         err.code === 'auth/wrong-password' || 
         err.code === 'auth/user-not-found' || 
@@ -542,74 +546,54 @@ export default function Login({ setIsAuthenticated }: { setIsAuthenticated?: (va
   };
 
   return (
-    <div className="min-h-screen w-full bg-[#06152b] text-slate-100 flex flex-col justify-center items-center relative overflow-x-hidden font-sans selection:bg-amber-500 selection:text-slate-900 py-8 px-4 sm:px-6">
-      {loading && view === 'login' && (
-        <div
-          role="status"
-          aria-live="polite"
-          className="fixed inset-0 z-50 bg-[#F8FAFC] flex items-center justify-center px-6"
-        >
-          <div className="w-full max-w-xs flex flex-col items-center text-center">
-            <div className="w-16 h-16 rounded-2xl bg-white border border-slate-200/90 shadow-sm flex items-center justify-center p-2 mb-4">
-              <img
-                src={logoUrl}
-                alt="Shikshantar Academy"
-                referrerPolicy="no-referrer"
-                className="w-full h-full object-contain"
-                onError={(e) => {
-                  const target = e.currentTarget;
-                  if (target.src !== logoFallback) {
-                    target.src = logoFallback;
-                  }
-                }}
-              />
-            </div>
-            <h1 className="font-display text-lg font-bold text-[#0A2540] tracking-tight">
-              Shikshantar Academy
-            </h1>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Karjanha Municipality, Bastipur-05, Siraha
-            </p>
-            <div className="w-44 h-1 bg-slate-200 rounded-full overflow-hidden mt-6">
-              <div className="h-full w-1/3 bg-[#0A2540] rounded-full animate-indeterminate-progress" />
-            </div>
-            <p className="text-xs font-medium text-slate-500 mt-3">
-              Signing in securely...
-            </p>
-          </div>
-        </div>
+    <div className="min-h-screen w-full bg-[#0f131c] text-slate-100 flex flex-col justify-center items-center relative overflow-x-hidden font-sans selection:bg-amber-500 selection:text-slate-900 py-8 px-4 sm:px-6">
+      {isSigningInRedirect && view === 'login' && (
+        <BrandedLoader fullScreen message="Signing in securely..." />
       )}
 
       {/* ========================================================================= */}
-      {/* LAYER 1: DEEP NAVY MATRIX BACKGROUND                                      */}
+      {/* LAYER 1: LUMINOUS STUDIO CORNER-GLOW INSTITUTIONAL BACKGROUND             */}
       {/* ========================================================================= */}
-      <div className="absolute inset-0 bg-gradient-to-br from-[#091f3d] via-[#06152b] to-[#020914] z-0 pointer-events-none" />
-      
-      {/* Dot Grid Pattern Overlay */}
-      <div 
-        className="absolute inset-0 z-0 opacity-25 pointer-events-none"
+      <div className="absolute inset-0 bg-gradient-to-br from-[#162033] via-[#101829] to-[#0b1120] z-0 pointer-events-none" />
+
+      {/* 4-Corner Soft Luminous Light Washes reflecting gently inward toward the crest */}
+      <div
+        className="absolute inset-0 z-0 pointer-events-none"
         style={{
-          backgroundImage: 'radial-gradient(rgba(255, 255, 255, 0.4) 1px, transparent 1px)',
-          backgroundSize: '24px 24px'
+          backgroundImage: [
+            'radial-gradient(ellipse 46% 48% at 0% 0%, rgba(37, 99, 235, 0.34) 0%, rgba(37, 99, 235, 0.09) 48%, transparent 78%)',
+            'radial-gradient(ellipse 46% 48% at 100% 0%, rgba(245, 158, 11, 0.26) 0%, rgba(245, 158, 11, 0.07) 48%, transparent 78%)',
+            'radial-gradient(ellipse 46% 48% at 0% 100%, rgba(185, 28, 28, 0.28) 0%, rgba(185, 28, 28, 0.08) 48%, transparent 78%)',
+            'radial-gradient(ellipse 46% 48% at 100% 100%, rgba(14, 165, 233, 0.30) 0%, rgba(14, 165, 233, 0.08) 48%, transparent 78%)',
+          ].join(', '),
+        }}
+      />
+      
+      {/* Subtle Dot Grid Pattern Overlay */}
+      <div 
+        className="absolute inset-0 z-0 opacity-[0.14] pointer-events-none"
+        style={{
+          backgroundImage: 'radial-gradient(rgba(255, 255, 255, 0.38) 1px, transparent 1px)',
+          backgroundSize: '26px 26px'
         }}
       />
 
-      {/* Ambient Lighting Spheres */}
-      <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[700px] h-[700px] rounded-full bg-blue-500/15 blur-[140px] pointer-events-none z-0" />
-      <div className="absolute top-1/3 left-1/2 -translate-x-1/2 w-[500px] h-[500px] rounded-full bg-amber-400/10 blur-[110px] pointer-events-none z-0" />
+      {/* Soft Center Crest Reflection Aura */}
+      <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[760px] h-[760px] rounded-full bg-red-900/16 blur-[150px] pointer-events-none z-0" />
+      <div className="absolute top-1/3 left-1/2 -translate-x-1/2 w-[540px] h-[540px] rounded-full bg-amber-400/12 blur-[120px] pointer-events-none z-0" />
 
       {/* ========================================================================= */}
       {/* LAYER 2: SHIKSHANTAR ACADEMY EMBLEM AS PROMINENT WATERMARK BACKGROUND      */}
       {/* ========================================================================= */}
       <div className="absolute inset-0 z-0 flex items-center justify-center pointer-events-none select-none overflow-hidden">
-        <div className="relative w-[700px] h-[700px] sm:w-[860px] sm:h-[860px] lg:w-[980px] lg:h-[980px] flex items-center justify-center">
+        <div className="relative w-[370px] h-[370px] sm:w-[700px] sm:h-[700px] lg:w-[860px] lg:h-[860px] flex items-center justify-center">
           {/* Subtle Ambient Halo behind Background Logo */}
-          <div className="absolute inset-6 rounded-full bg-gradient-to-tr from-blue-600/25 via-amber-400/20 to-sky-400/25 blur-2xl pointer-events-none" />
+          <div className="absolute inset-10 rounded-full bg-gradient-to-tr from-red-800/15 via-amber-400/10 to-slate-300/10 blur-3xl pointer-events-none" />
           
           <img 
             src={logoUrl} 
             alt="Shikshantar Academy Background Crest" 
-            className="w-full h-full object-contain filter contrast-110 saturate-110 drop-shadow-[0_0_90px_rgba(30,58,138,0.55)] opacity-[0.42]"
+            className="w-full h-full object-contain filter contrast-110 saturate-110 drop-shadow-[0_0_70px_rgba(0,0,0,0.55)] opacity-[0.55]"
             onError={(e) => {
               const target = e.currentTarget;
               if (target.src !== logoFallback) {
@@ -635,24 +619,31 @@ export default function Login({ setIsAuthenticated }: { setIsAuthenticated?: (va
           initial={{ opacity: 0, y: 15 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.45, ease: "easeOut" }}
-          className="relative w-full rounded-[34px] sm:rounded-[38px] p-[5px] sm:p-[6px] shadow-[0_30px_80px_rgba(0,0,0,0.7),0_0_60px_rgba(37,99,235,0.28)] overflow-hidden bg-[#040d1d] ring-1 ring-white/15"
+          className="relative w-full rounded-[34px] sm:rounded-[38px] p-[5px] sm:p-[6px] shadow-[0_30px_80px_rgba(0,0,0,0.65),0_0_60px_rgba(37,99,235,0.28)] overflow-hidden bg-transparent ring-1 ring-white/25"
         >
-          {/* Rotating High-Visibility Blue & Gold Outer Box Border Line */}
+          {/* Rotating High-Visibility Blue & Gold Outer Box Border Line (masked strictly to outer rim so center remains genuinely translucent) */}
           <div
-            className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[1150px] h-[1150px] animate-login-border-spin pointer-events-none z-0"
+            className="absolute inset-0 rounded-[34px] sm:rounded-[38px] p-[5px] sm:p-[6px] overflow-hidden pointer-events-none z-0"
+            style={{
+              WebkitMask: 'linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0)',
+              WebkitMaskComposite: 'xor',
+              maskComposite: 'exclude',
+            }}
             aria-hidden="true"
-          />
+          >
+            <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[1150px] h-[1150px] animate-login-border-spin" />
+          </div>
 
-          {/* Form Content */}
-          <div className="relative z-10 flex flex-col w-full rounded-[29px] sm:rounded-[32px] bg-white/95 backdrop-blur-2xl text-[#092b4c] p-7 sm:p-9 overflow-hidden shadow-inner">
+          {/* Form Content — Frosted Translucent Glass Surface */}
+          <div className="relative z-10 flex flex-col w-full rounded-[29px] sm:rounded-[32px] bg-white/56 backdrop-blur-[4px] text-[#061e40] p-5 sm:p-8 overflow-hidden shadow-[inset_0_1px_1px_rgba(255,255,255,0.85)] border border-white/60">
             
             {/* Header School Logo & Identity Row */}
-            <div className="flex items-center gap-4 mb-5">
-              <div className="w-20 h-20 sm:w-24 sm:h-24 rounded-2xl bg-white p-2 border-2 border-blue-600/90 ring-4 ring-sky-400/25 shadow-[0_8px_24px_rgba(29,78,216,0.22)] shrink-0 flex items-center justify-center">
+            <div className="flex items-center gap-3.5 sm:gap-4 mb-5">
+              <div className="w-20 h-20 sm:w-24 sm:h-24 shrink-0 flex items-center justify-center">
                 <img 
                   src={logoUrl} 
                   alt="Shikshantar Academy Crest" 
-                  className="w-full h-full object-contain filter contrast-105"
+                  className="w-full h-full object-contain filter contrast-105 drop-shadow-[0_6px_14px_rgba(15,23,42,0.24)]"
                   onError={(e) => {
                     const target = e.currentTarget;
                     if (target.src !== logoFallback) {
@@ -661,20 +652,22 @@ export default function Login({ setIsAuthenticated }: { setIsAuthenticated?: (va
                   }}
                 />
               </div>
-              <div className="flex flex-col">
-                <h1 className="text-lg sm:text-[21px] font-serif font-black tracking-wide leading-[1.15]">
-                  <span className="bg-gradient-to-r from-[#092b4c] via-[#1d4ed8] to-[#0284c7] bg-clip-text text-transparent drop-shadow-[0_1px_1px_rgba(29,78,216,0.18)]">
+              <div className="flex flex-col min-w-0 flex-1">
+                <h1 className="text-[19px] sm:text-[23px] font-serif font-black tracking-wide leading-[1.12] [text-shadow:0_1px_2px_rgba(255,255,255,0.95),0_0_12px_rgba(255,255,255,0.85)]">
+                  <span className="text-[#0c3278] block">
                     SHIKSHANTAR
                   </span>
-                  <br />
-                  <span className="bg-gradient-to-r from-[#b45309] via-[#eab308] to-[#ca8a04] bg-clip-text text-transparent drop-shadow-[0_1px_1px_rgba(9,43,76,0.22)]">
+                  <span className="text-[#991b1b] block">
                     ACADEMY
                   </span>
                 </h1>
-                <div className="h-1 w-24 rounded-full bg-gradient-to-r from-[#1d4ed8] via-[#38bdf8] to-[#facc15] my-1.5" />
-                <p className="text-sm sm:text-[15px] font-extrabold text-[#092b4c] tracking-tight flex items-center gap-1.5">
+                <p className="text-[11px] sm:text-xs font-serif italic font-semibold text-slate-800 tracking-wide mt-0.5 [text-shadow:0_1px_2px_rgba(255,255,255,0.9)]">
+                  A School For Inspiring Minds
+                </p>
+                <div className="h-[2.5px] w-24 rounded-full bg-gradient-to-r from-[#0c3278] via-[#991b1b] to-[#d97706] my-1.5 shadow-[0_1px_4px_rgba(255,255,255,0.75)]" />
+                <p className="text-sm sm:text-[15px] font-extrabold text-[#111827] tracking-tight flex items-center gap-1.5 [text-shadow:0_1px_2px_rgba(255,255,255,0.95)]">
                   <span>Welcome Back</span>
-                  <span className="text-base sm:text-lg leading-none" role="img" aria-label="Waving hand">👋</span>
+                  <span className="text-base sm:text-lg leading-none" role="img" aria-label="Namaste">🙏</span>
                 </p>
               </div>
             </div>
@@ -682,12 +675,12 @@ export default function Login({ setIsAuthenticated }: { setIsAuthenticated?: (va
             {/* Title Section */}
             <div className="mb-5 text-left">
               {view !== 'login' && (
-                <h2 className="text-2xl sm:text-[28px] font-serif font-black text-[#092b4c] tracking-tight leading-tight mb-1">
+                <h2 className="text-2xl sm:text-[28px] font-serif font-black text-[#061e40] tracking-tight leading-tight mb-1 [text-shadow:0_1px_2px_rgba(255,255,255,0.9)]">
                   {view === 'forgot' && 'Reset Password'}
                   {view === 'reset' && 'Create New Password'}
                 </h2>
               )}
-              <p className="text-xs sm:text-sm text-slate-500 font-normal">
+              <p className="text-xs sm:text-sm text-[#061e40] font-bold [text-shadow:0_1px_2px_rgba(255,255,255,0.9)]">
                 {view === 'login' && 'Sign in to access your academy portal securely'}
                 {view === 'forgot' && 'Enter your username or email to receive password reset instructions.'}
                 {view === 'reset' && 'Enter your new secure password below.'}
@@ -733,7 +726,7 @@ export default function Login({ setIsAuthenticated }: { setIsAuthenticated?: (va
                 
                 {/* USERNAME INPUT WITH REVOLVING MULTI-COLOR BORDER ON FOCUS */}
                 <div>
-                  <label className="block text-[11px] font-bold text-slate-700 tracking-wider mb-1.5 uppercase">
+                  <label className="block text-[11px] font-extrabold text-[#092b4c] tracking-wider mb-1.5 uppercase">
                     USERNAME
                   </label>
                   
@@ -747,13 +740,19 @@ export default function Login({ setIsAuthenticated }: { setIsAuthenticated?: (va
                         }}
                       />
                     ) : (
-                      <div className="absolute inset-0 border border-slate-300 rounded-2xl pointer-events-none" />
+                      <div className="absolute inset-0 border border-slate-500/45 rounded-2xl pointer-events-none" />
                     )}
 
-                    {/* Inner Input Card */}
-                    <div className="relative flex items-center bg-white rounded-[14px] overflow-hidden z-10">
-                      <div className="pl-4 pr-1 text-slate-400 flex items-center pointer-events-none">
-                        <User className={`w-4.5 h-4.5 transition-colors ${focusedField === 'username' ? 'text-blue-600' : 'text-slate-400'}`} />
+                    {/* Inner Input Card — translucent when idle, solid highlighted tint when active/filled */}
+                    <div
+                      className={`relative flex items-center rounded-[14px] overflow-hidden z-10 transition-colors duration-200 ${
+                        focusedField === 'username' || email.length > 0
+                          ? 'bg-[#eaf3ff]/95 shadow-inner'
+                          : 'bg-white/55 backdrop-blur-xs'
+                      }`}
+                    >
+                      <div className="pl-4 pr-1 flex items-center pointer-events-none">
+                        <User className={`w-4.5 h-4.5 transition-colors ${focusedField === 'username' || email.length > 0 ? 'text-[#1d4ed8]' : 'text-slate-600'}`} />
                       </div>
                       <input
                         ref={usernameInputRef}
@@ -763,7 +762,11 @@ export default function Login({ setIsAuthenticated }: { setIsAuthenticated?: (va
                         onFocus={() => setFocusedField('username')}
                         onBlur={() => setFocusedField(null)}
                         onChange={(e) => setEmail(e.target.value)}
-                        className="w-full py-3.5 pr-4 pl-2 text-sm text-slate-800 font-medium bg-transparent border-0 focus:outline-none placeholder:text-slate-400"
+                        className={`w-full py-3.5 pr-4 pl-2 text-sm bg-transparent border-0 focus:outline-none placeholder:text-slate-600/80 transition-colors ${
+                          focusedField === 'username' || email.length > 0
+                            ? 'text-[#0c2d6b] font-bold caret-[#1d4ed8]'
+                            : 'text-slate-900 font-semibold'
+                        }`}
                         placeholder="Enter User ID (e.g. STU000001) or Email"
                       />
                     </div>
@@ -772,7 +775,7 @@ export default function Login({ setIsAuthenticated }: { setIsAuthenticated?: (va
 
                 {/* PASSWORD INPUT WITH REVOLVING MULTI-COLOR BORDER & BOLD CHARACTERS */}
                 <div>
-                  <label className="block text-[11px] font-bold text-slate-700 tracking-wider mb-1.5 uppercase">
+                  <label className="block text-[11px] font-extrabold text-[#092b4c] tracking-wider mb-1.5 uppercase">
                     PASSWORD
                   </label>
                   
@@ -786,13 +789,19 @@ export default function Login({ setIsAuthenticated }: { setIsAuthenticated?: (va
                         }}
                       />
                     ) : (
-                      <div className="absolute inset-0 border border-slate-300 rounded-2xl pointer-events-none" />
+                      <div className="absolute inset-0 border border-slate-500/45 rounded-2xl pointer-events-none" />
                     )}
 
-                    {/* Inner Input Card */}
-                    <div className="relative flex items-center bg-white rounded-[14px] overflow-hidden z-10">
-                      <div className="pl-4 pr-1 text-slate-400 flex items-center pointer-events-none">
-                        <Lock className={`w-4.5 h-4.5 transition-colors ${focusedField === 'password' ? 'text-blue-600' : 'text-slate-400'}`} />
+                    {/* Inner Input Card — translucent when idle, solid highlighted tint when active/filled */}
+                    <div
+                      className={`relative flex items-center rounded-[14px] overflow-hidden z-10 transition-colors duration-200 ${
+                        focusedField === 'password' || password.length > 0
+                          ? 'bg-[#eaf3ff]/95 shadow-inner'
+                          : 'bg-white/55 backdrop-blur-xs'
+                      }`}
+                    >
+                      <div className="pl-4 pr-1 flex items-center pointer-events-none">
+                        <Lock className={`w-4.5 h-4.5 transition-colors ${focusedField === 'password' || password.length > 0 ? 'text-[#1d4ed8]' : 'text-slate-600'}`} />
                       </div>
                       <input
                         type={showPassword ? "text" : "password"}
@@ -801,17 +810,19 @@ export default function Login({ setIsAuthenticated }: { setIsAuthenticated?: (va
                         onFocus={() => setFocusedField('password')}
                         onBlur={() => setFocusedField(null)}
                         onChange={(e) => setPassword(e.target.value)}
-                        className={`w-full py-3.5 pr-11 pl-2 text-sm bg-transparent border-0 focus:outline-none placeholder:text-slate-400 ${
-                          password.length > 0 
-                            ? 'font-bold tracking-widest text-slate-900 text-base' 
-                            : 'font-medium text-slate-800 text-sm'
+                        className={`w-full py-3.5 pr-11 pl-2 bg-transparent border-0 focus:outline-none placeholder:text-slate-600/80 transition-colors ${
+                          password.length > 0
+                            ? 'font-extrabold tracking-widest text-[#0c2d6b] text-base caret-[#1d4ed8]'
+                            : focusedField === 'password'
+                              ? 'font-bold text-[#0c2d6b] text-sm caret-[#1d4ed8]'
+                              : 'font-semibold text-slate-900 text-sm'
                         }`}
                         placeholder="••••••••"
                       />
                       <button
                         type="button"
                         onClick={() => setShowPassword(!showPassword)}
-                        className="absolute right-3.5 text-slate-400 hover:text-slate-600 focus:outline-none p-1 transition-colors cursor-pointer"
+                        className="absolute right-3.5 text-slate-600 hover:text-[#1d4ed8] focus:outline-none p-1 transition-colors cursor-pointer"
                         title={showPassword ? "Hide password" : "Show password"}
                       >
                         {showPassword ? <EyeOff className="w-4.5 h-4.5" /> : <Eye className="w-4.5 h-4.5" />}
@@ -831,7 +842,7 @@ export default function Login({ setIsAuthenticated }: { setIsAuthenticated?: (va
                       setTurnstileToken('');
                       setForgotTurnstileResetKey(k => k + 1);
                     }}
-                    className="text-xs font-semibold text-[#1d70b8] hover:text-[#0c4b8e] hover:underline transition-colors cursor-pointer"
+                    className="text-xs font-extrabold text-[#0c4a9c] hover:text-[#06285a] hover:underline transition-colors cursor-pointer [text-shadow:0_1px_2px_rgba(255,255,255,0.9)]"
                   >
                     Forgot Password?
                   </button>
@@ -879,7 +890,7 @@ export default function Login({ setIsAuthenticated }: { setIsAuthenticated?: (va
             {view === 'forgot' && (
               <form onSubmit={handleForgotPassword} className="space-y-4">
                 <div>
-                  <label className="block text-[11px] font-bold text-slate-700 tracking-wider mb-1.5 uppercase">
+                  <label className="block text-[11px] font-extrabold text-[#092b4c] tracking-wider mb-1.5 uppercase">
                     USERNAME / EMAIL
                   </label>
                   <div className="relative rounded-2xl p-[2px] overflow-hidden transition-all duration-300">
@@ -891,11 +902,17 @@ export default function Login({ setIsAuthenticated }: { setIsAuthenticated?: (va
                         }}
                       />
                     ) : (
-                      <div className="absolute inset-0 border border-slate-300 rounded-2xl pointer-events-none" />
+                      <div className="absolute inset-0 border border-slate-500/45 rounded-2xl pointer-events-none" />
                     )}
-                    <div className="relative flex items-center bg-white rounded-[14px] overflow-hidden z-10">
-                      <div className="pl-4 pr-1 text-slate-400 flex items-center pointer-events-none">
-                        <Mail className="w-4.5 h-4.5" />
+                    <div
+                      className={`relative flex items-center rounded-[14px] overflow-hidden z-10 transition-colors duration-200 ${
+                        focusedField === 'forgot-email' || email.length > 0
+                          ? 'bg-[#eaf3ff]/95 shadow-inner'
+                          : 'bg-white/55 backdrop-blur-xs'
+                      }`}
+                    >
+                      <div className="pl-4 pr-1 flex items-center pointer-events-none">
+                        <Mail className={`w-4.5 h-4.5 transition-colors ${focusedField === 'forgot-email' || email.length > 0 ? 'text-[#1d4ed8]' : 'text-slate-600'}`} />
                       </div>
                       <input
                         type="text"
@@ -904,7 +921,11 @@ export default function Login({ setIsAuthenticated }: { setIsAuthenticated?: (va
                         onFocus={() => setFocusedField('forgot-email')}
                         onBlur={() => setFocusedField(null)}
                         onChange={(e) => setEmail(e.target.value)}
-                        className="w-full py-3.5 pr-4 pl-2 text-sm text-slate-800 font-medium bg-transparent border-0 focus:outline-none placeholder:text-slate-400"
+                        className={`w-full py-3.5 pr-4 pl-2 text-sm bg-transparent border-0 focus:outline-none placeholder:text-slate-600/80 transition-colors ${
+                          focusedField === 'forgot-email' || email.length > 0
+                            ? 'text-[#0c2d6b] font-bold caret-[#1d4ed8]'
+                            : 'text-slate-900 font-semibold'
+                        }`}
                         placeholder="Enter User ID (e.g. STU000001) or Email"
                       />
                     </div>
@@ -957,7 +978,7 @@ export default function Login({ setIsAuthenticated }: { setIsAuthenticated?: (va
             {view === 'reset' && (
               <form onSubmit={handleResetPassword} className="space-y-4">
                 <div>
-                  <label className="block text-[11px] font-bold text-slate-700 tracking-wider mb-1.5 uppercase">
+                  <label className="block text-[11px] font-extrabold text-[#092b4c] tracking-wider mb-1.5 uppercase">
                     NEW PASSWORD
                   </label>
                   <div className="relative rounded-2xl p-[2px] overflow-hidden transition-all duration-300">
@@ -969,11 +990,17 @@ export default function Login({ setIsAuthenticated }: { setIsAuthenticated?: (va
                         }}
                       />
                     ) : (
-                      <div className="absolute inset-0 border border-slate-300 rounded-2xl pointer-events-none" />
+                      <div className="absolute inset-0 border border-slate-500/45 rounded-2xl pointer-events-none" />
                     )}
-                    <div className="relative flex items-center bg-white rounded-[14px] overflow-hidden z-10">
-                      <div className="pl-4 pr-1 text-slate-400 flex items-center pointer-events-none">
-                        <Lock className="w-4.5 h-4.5" />
+                    <div
+                      className={`relative flex items-center rounded-[14px] overflow-hidden z-10 transition-colors duration-200 ${
+                        focusedField === 'new-pass' || password.length > 0
+                          ? 'bg-[#eaf3ff]/95 shadow-inner'
+                          : 'bg-white/55 backdrop-blur-xs'
+                      }`}
+                    >
+                      <div className="pl-4 pr-1 flex items-center pointer-events-none">
+                        <Lock className={`w-4.5 h-4.5 transition-colors ${focusedField === 'new-pass' || password.length > 0 ? 'text-[#1d4ed8]' : 'text-slate-600'}`} />
                       </div>
                       <input
                         type={showPassword ? "text" : "password"}
@@ -982,15 +1009,19 @@ export default function Login({ setIsAuthenticated }: { setIsAuthenticated?: (va
                         onFocus={() => setFocusedField('new-pass')}
                         onBlur={() => setFocusedField(null)}
                         onChange={(e) => setPassword(e.target.value)}
-                        className={`w-full py-3.5 pr-11 pl-2 text-sm bg-transparent border-0 focus:outline-none placeholder:text-slate-400 ${
-                          password.length > 0 ? 'font-bold tracking-widest text-slate-900 text-base' : 'font-medium text-slate-800'
+                        className={`w-full py-3.5 pr-11 pl-2 bg-transparent border-0 focus:outline-none placeholder:text-slate-600/80 transition-colors ${
+                          password.length > 0
+                            ? 'font-extrabold tracking-widest text-[#0c2d6b] text-base caret-[#1d4ed8]'
+                            : focusedField === 'new-pass'
+                              ? 'font-bold text-[#0c2d6b] text-sm caret-[#1d4ed8]'
+                              : 'font-semibold text-slate-900 text-sm'
                         }`}
                         placeholder="••••••••"
                       />
                       <button
                         type="button"
                         onClick={() => setShowPassword(!showPassword)}
-                        className="absolute right-3.5 text-slate-400 hover:text-slate-600 focus:outline-none p-1 cursor-pointer"
+                        className="absolute right-3.5 text-slate-600 hover:text-[#1d4ed8] focus:outline-none p-1 cursor-pointer"
                       >
                         {showPassword ? <EyeOff className="w-4.5 h-4.5" /> : <Eye className="w-4.5 h-4.5" />}
                       </button>
@@ -999,7 +1030,7 @@ export default function Login({ setIsAuthenticated }: { setIsAuthenticated?: (va
                 </div>
 
                 <div>
-                  <label className="block text-[11px] font-bold text-slate-700 tracking-wider mb-1.5 uppercase">
+                  <label className="block text-[11px] font-extrabold text-[#092b4c] tracking-wider mb-1.5 uppercase">
                     CONFIRM NEW PASSWORD
                   </label>
                   <div className="relative rounded-2xl p-[2px] overflow-hidden transition-all duration-300">
@@ -1011,11 +1042,17 @@ export default function Login({ setIsAuthenticated }: { setIsAuthenticated?: (va
                         }}
                       />
                     ) : (
-                      <div className="absolute inset-0 border border-slate-300 rounded-2xl pointer-events-none" />
+                      <div className="absolute inset-0 border border-slate-500/45 rounded-2xl pointer-events-none" />
                     )}
-                    <div className="relative flex items-center bg-white rounded-[14px] overflow-hidden z-10">
-                      <div className="pl-4 pr-1 text-slate-400 flex items-center pointer-events-none">
-                        <Lock className="w-4.5 h-4.5" />
+                    <div
+                      className={`relative flex items-center rounded-[14px] overflow-hidden z-10 transition-colors duration-200 ${
+                        focusedField === 'confirm-pass' || confirmPassword.length > 0
+                          ? 'bg-[#eaf3ff]/95 shadow-inner'
+                          : 'bg-white/55 backdrop-blur-xs'
+                      }`}
+                    >
+                      <div className="pl-4 pr-1 flex items-center pointer-events-none">
+                        <Lock className={`w-4.5 h-4.5 transition-colors ${focusedField === 'confirm-pass' || confirmPassword.length > 0 ? 'text-[#1d4ed8]' : 'text-slate-600'}`} />
                       </div>
                       <input
                         type={showConfirmPassword ? "text" : "password"}
@@ -1024,15 +1061,19 @@ export default function Login({ setIsAuthenticated }: { setIsAuthenticated?: (va
                         onFocus={() => setFocusedField('confirm-pass')}
                         onBlur={() => setFocusedField(null)}
                         onChange={(e) => setConfirmPassword(e.target.value)}
-                        className={`w-full py-3.5 pr-11 pl-2 text-sm bg-transparent border-0 focus:outline-none placeholder:text-slate-400 ${
-                          confirmPassword.length > 0 ? 'font-bold tracking-widest text-slate-900 text-base' : 'font-medium text-slate-800'
+                        className={`w-full py-3.5 pr-11 pl-2 bg-transparent border-0 focus:outline-none placeholder:text-slate-600/80 transition-colors ${
+                          confirmPassword.length > 0
+                            ? 'font-extrabold tracking-widest text-[#0c2d6b] text-base caret-[#1d4ed8]'
+                            : focusedField === 'confirm-pass'
+                              ? 'font-bold text-[#0c2d6b] text-sm caret-[#1d4ed8]'
+                              : 'font-semibold text-slate-900 text-sm'
                         }`}
                         placeholder="••••••••"
                       />
                       <button
                         type="button"
                         onClick={() => setShowConfirmPassword(!showConfirmPassword)}
-                        className="absolute right-3.5 text-slate-400 hover:text-slate-600 focus:outline-none p-1 cursor-pointer"
+                        className="absolute right-3.5 text-slate-600 hover:text-[#1d4ed8] focus:outline-none p-1 cursor-pointer"
                       >
                         {showConfirmPassword ? <EyeOff className="w-4.5 h-4.5" /> : <Eye className="w-4.5 h-4.5" />}
                       </button>

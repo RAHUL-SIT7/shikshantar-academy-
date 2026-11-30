@@ -67,36 +67,34 @@
     overflow-x: hidden;
   }
   
+  html,
+  body,
+  *,
+  *::before,
+  *::after {
+    scrollbar-width: none !important;
+    -ms-overflow-style: none !important;
+  }
+
+  html::-webkit-scrollbar,
+  body::-webkit-scrollbar,
+  *::-webkit-scrollbar {
+    display: none !important;
+    width: 0 !important;
+    height: 0 !important;
+    background: transparent !important;
+  }
+
   .custom-scrollbar {
     -webkit-overflow-scrolling: touch;
-    scrollbar-width: auto !important;
+    scrollbar-width: none !important;
+    -ms-overflow-style: none !important;
   }
   .custom-scrollbar::-webkit-scrollbar {
-    height: 8px !important;
-    width: 8px !important;
-    display: block !important;
-  }
-  .custom-scrollbar::-webkit-scrollbar-track {
-    background: #f1f5f9 !important;
-    border-radius: 9999px !important;
-  }
-  .custom-scrollbar::-webkit-scrollbar-thumb {
-    background: #cbd5e1 !important;
-    border-radius: 9999px !important;
-    border: 2px solid #f1f5f9 !important;
-  }
-  .custom-scrollbar::-webkit-scrollbar-thumb:hover {
-    background: #94a3b8 !important;
-  }
-  .dark .custom-scrollbar::-webkit-scrollbar-track {
-    background: #1e293b !important;
-  }
-  .dark .custom-scrollbar::-webkit-scrollbar-thumb {
-    background: #475569 !important;
-    border: 2px solid #1e293b !important;
-  }
-  .dark .custom-scrollbar::-webkit-scrollbar-thumb:hover {
-    background: #64748b !important;
+    display: none !important;
+    height: 0 !important;
+    width: 0 !important;
+    background: transparent !important;
   }
   h1, h2, h3, h4, h5, h6 {
     font-family: var(--font-heading);

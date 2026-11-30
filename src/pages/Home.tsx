@@ -2735,14 +2735,14 @@ export default function Home() {
       </Helmet>
 
       {/* 0. Mobile Top Excellence Banner: Rendered on small screens (< md) above Notice Update as requested */}
-      <div className="md:hidden w-full bg-gradient-to-r from-[#071D33] via-[#0d2a45] to-[#071D33] border-b border-[#F0A500]/30 px-3 py-1.5 flex items-center justify-between gap-2.5 shadow-md relative z-30 select-none">
-        <div className="flex items-center gap-2 min-w-0">
+      <div className="md:hidden w-full bg-gradient-to-r from-[#071D33] via-[#0d2a45] to-[#071D33] border-b border-[#F0A500]/30 px-3 py-2 flex items-center justify-between gap-2 shadow-md relative z-30 select-none">
+        <div className="flex items-center gap-2.5 min-w-0 flex-1">
           <div className="relative shrink-0">
             <div className="absolute inset-0 rounded-full bg-[#F0A500]/30 blur-xs scale-110 pointer-events-none" />
             <img 
               src="/assets/11_years_excellence_badge.png" 
               alt="11 Years of Excellence" 
-              className="w-10 h-10 object-contain relative z-10 drop-shadow-[0_2px_8px_rgba(240,165,0,0.5)] select-none"
+              className="w-11 h-11 object-contain relative z-10 drop-shadow-[0_2px_8px_rgba(240,165,0,0.5)] select-none"
               onError={(e) => {
                 const target = e.currentTarget;
                 if (!target.src.includes('image_3638013e.png')) {
@@ -2751,23 +2751,23 @@ export default function Home() {
               }}
             />
           </div>
-          <div className="min-w-0">
-            <div className="flex items-center gap-1.5 flex-wrap">
-              <span className="text-[11px] sm:text-xs font-black tracking-wider uppercase text-[#F0A500] font-display">
-                11 Years of Excellence
-              </span>
-              <span className="text-[9px] px-1.5 py-0.2 rounded bg-[#F0A500]/20 text-[#F0A500] border border-[#F0A500]/40 font-mono font-bold">
+          <div className="min-w-0 flex-1">
+            <div className="text-xs font-black tracking-wide uppercase text-[#F0A500] font-display leading-tight">
+              11 Years of Excellence
+            </div>
+            <div className="flex items-center gap-1.5 flex-wrap mt-0.5">
+              <span className="text-[9.5px] px-1.5 py-0.5 rounded bg-[#F0A500]/20 text-[#F0A500] border border-[#F0A500]/40 font-mono font-bold leading-none shrink-0">
                 2072–2083 B.S.
               </span>
+              <span className="text-[10px] text-slate-200 font-sans leading-tight">
+                A Decade+ of Academic Trust
+              </span>
             </div>
-            <p className="text-[10px] text-slate-300 truncate font-sans">
-              Shikshantar Academy • A Decade+ of Academic Trust
-            </p>
           </div>
         </div>
         <Link
           to="/about"
-          className="shrink-0 bg-[#F0A500] hover:bg-[#D4900A] text-slate-950 font-bold text-[10px] px-2.5 py-1 rounded-md transition-all shadow-sm active:scale-95 whitespace-nowrap"
+          className="shrink-0 bg-[#F0A500] hover:bg-[#D4900A] text-slate-950 font-bold text-[10.5px] px-2.5 py-1.5 rounded-md transition-all shadow-sm active:scale-95 whitespace-nowrap"
         >
           Our Story
         </Link>
@@ -2803,7 +2803,7 @@ export default function Home() {
 
       {/* 2. Hero Section - Professional Academic Institutional Showcase */}
       <section 
-        className="relative h-[660px] sm:h-[640px] md:h-[600px] lg:h-[640px] xl:h-[680px] max-h-[92vh] min-h-[520px] overflow-hidden select-none w-full bg-[#071726]"
+        className="relative h-auto md:h-[600px] lg:h-[640px] xl:h-[680px] md:max-h-[92vh] md:min-h-[520px] overflow-hidden select-none w-full bg-[#071726]"
         onMouseEnter={() => setIsHeroHovered(true)}
         onMouseLeave={() => setIsHeroHovered(false)}
       >
@@ -2825,8 +2825,8 @@ export default function Home() {
               secondaryLink: "/admission",
               secondaryCta: "Admission Details",
               isLogoSlide: false,
-              objectPosition: "object-[center_68%] md:object-[center_62%]",
-              imageClassName: "scale-110 md:scale-105",
+              objectPosition: "object-[center_70%] md:object-[center_62%]",
+              imageClassName: "scale-100 md:scale-105",
               cardTitle: "Mr. Pappu Kumar Jha",
               cardSubtitle: "Founder Principal"
             },
@@ -2844,7 +2844,7 @@ export default function Home() {
               secondaryCta: "View Facilities",
               isLogoSlide: false,
               isBalaSlide: true,
-              objectPosition: "object-[center_72%] md:object-right-bottom",
+              objectPosition: "object-center md:object-right-bottom",
               cardTitle: "BALA Smart Classrooms",
               cardSubtitle: "Colorful Educational Walls"
             },
@@ -2870,7 +2870,7 @@ export default function Home() {
           const currentSlideData = heroSlides[currentSlide] || heroSlides[0];
 
           return (
-            <div className="absolute inset-0 w-full h-full flex flex-col md:flex-row">
+            <div className="relative md:absolute md:inset-0 w-full md:h-full flex flex-col md:flex-row">
               {/* 11 Years of Excellence Badge Emblem - Centered precisely on the top dividing seam between left & right columns on Tablet & Desktop */}
               <div className="hidden md:flex absolute top-2.5 lg:top-4 z-40 left-[48%] lg:left-[44%] xl:left-[42%] -translate-x-1/2 flex-col items-center pointer-events-auto">
                 <Link
@@ -2903,8 +2903,8 @@ export default function Home() {
                 </Link>
               </div>
 
-              {/* Left Column: Dignified Academic Editorial Panel */}
-              <div className="w-full h-[58%] sm:h-[54%] md:h-full md:w-[48%] lg:w-[44%] xl:w-[42%] flex flex-col justify-between md:justify-center bg-gradient-to-br from-[#0c2b42] via-[#082033] to-[#04121e] p-6 sm:p-8 md:p-10 lg:p-12 xl:p-14 z-20 relative text-white border-b-2 md:border-b-0 md:border-r-2 border-[#F0A500]/40 shadow-[14px_0_35px_rgba(0,0,0,0.55)]">
+              {/* Left Column: Dignified Academic Editorial Panel (positioned below photo on mobile for clean uncrowded reading) */}
+              <div className="order-2 md:order-1 w-full md:h-full md:w-[48%] lg:w-[44%] xl:w-[42%] flex flex-col justify-between md:justify-center bg-gradient-to-br from-[#0c2b42] via-[#082033] to-[#04121e] px-4 pt-5 pb-12 sm:px-6 sm:pt-6 sm:pb-14 md:p-10 lg:p-12 xl:p-14 z-20 relative text-white border-t-2 md:border-t-0 md:border-r-2 border-[#F0A500]/40 shadow-[14px_0_35px_rgba(0,0,0,0.55)]">
                 {/* Subtle watermark logo for institutional texture */}
                 <div 
                   className="absolute inset-0 opacity-[0.02] bg-center bg-no-repeat bg-contain pointer-events-none select-none" 
@@ -2918,31 +2918,31 @@ export default function Home() {
                     animate={{ opacity: 1, y: 0 }}
                     exit={{ opacity: 0, y: -12 }}
                     transition={{ duration: 0.32, ease: "easeInOut" }}
-                    className="space-y-3.5 sm:space-y-4 md:space-y-5 relative z-10 my-auto"
+                    className="space-y-3 sm:space-y-4 md:space-y-5 relative z-10 my-auto"
                   >
                     {/* Prestigious Academic Eyebrow Badge */}
-                    <div className="inline-flex items-center px-3 py-1 rounded-full bg-white/5 border border-white/10 backdrop-blur-xs w-fit">
-                      <span className="text-[10px] sm:text-[11px] font-bold tracking-widest text-[#F0A500] uppercase font-mono">
+                    <div className="inline-flex items-center px-2.5 py-0.5 md:px-3 md:py-1 rounded-full bg-white/5 border border-white/10 backdrop-blur-xs w-fit">
+                      <span className="text-[10px] md:text-[11px] font-bold tracking-widest text-[#F0A500] uppercase font-mono">
                         {currentSlideData.badge}
                       </span>
                     </div>
 
                     {/* Main Heading */}
-                    <h1 className="text-2xl sm:text-3xl md:text-3xl lg:text-4xl xl:text-[42px] font-display font-extrabold leading-[1.16] text-white tracking-tight drop-shadow-md">
+                    <h1 className="text-[22px] sm:text-[27px] md:text-3xl lg:text-4xl xl:text-[42px] font-display font-extrabold leading-[1.22] md:leading-[1.16] text-white tracking-tight drop-shadow-md">
                       {currentSlideData.title}
                     </h1>
 
                     {/* Description - Focused & High Readability */}
-                    <p className="text-xs sm:text-sm md:text-[14.5px] text-slate-200/95 max-w-xl leading-relaxed drop-shadow-sm font-sans font-normal">
+                    <p className="text-[13px] sm:text-sm md:text-[14.5px] text-slate-200/95 max-w-xl leading-[1.58] md:leading-relaxed drop-shadow-sm font-sans font-normal">
                       {currentSlideData.desc}
                     </p>
 
                     {/* Action Buttons */}
-                    <div className="flex flex-wrap items-center gap-3 pt-1 sm:pt-2">
+                    <div className="flex flex-wrap items-center gap-2.5 sm:gap-3 pt-1 md:pt-2">
                       {currentSlideData.link.startsWith("tel:") ? (
                         <a
                           href={currentSlideData.link}
-                          className="bg-[#F0A500] hover:bg-[#D4900A] text-slate-950 px-5 py-2.5 md:px-6 md:py-3 rounded-xl text-xs md:text-sm font-bold tracking-wide transition-all shadow-md active:scale-95 flex items-center gap-2"
+                          className="bg-[#F0A500] hover:bg-[#D4900A] text-slate-950 px-4 py-2.5 md:px-6 md:py-3 rounded-xl text-xs md:text-sm font-bold tracking-wide transition-all shadow-md active:scale-95 flex items-center gap-2"
                         >
                           <span>{currentSlideData.cta}</span>
                           <ArrowRight className="w-4 h-4" />
@@ -2950,7 +2950,7 @@ export default function Home() {
                       ) : (
                         <Link
                           to={currentSlideData.link}
-                          className="bg-[#F0A500] hover:bg-[#D4900A] text-slate-950 px-5 py-2.5 md:px-6 md:py-3 rounded-xl text-xs md:text-sm font-bold tracking-wide transition-all shadow-md active:scale-95 flex items-center gap-2"
+                          className="bg-[#F0A500] hover:bg-[#D4900A] text-slate-950 px-4 py-2.5 md:px-6 md:py-3 rounded-xl text-xs md:text-sm font-bold tracking-wide transition-all shadow-md active:scale-95 flex items-center gap-2"
                         >
                           <span>{currentSlideData.cta}</span>
                           <ArrowRight className="w-4 h-4" />
@@ -2960,7 +2960,7 @@ export default function Home() {
                       {currentSlideData.secondaryLink && (
                         <Link
                           to={currentSlideData.secondaryLink}
-                          className="bg-white/5 hover:bg-white/15 text-white border border-white/20 px-4 py-2.5 md:px-5 md:py-3 rounded-xl text-xs md:text-sm font-semibold tracking-wide transition-all backdrop-blur-sm active:scale-95"
+                          className="bg-white/5 hover:bg-white/15 text-white border border-white/20 px-3.5 py-2.5 md:px-5 md:py-3 rounded-xl text-xs md:text-sm font-semibold tracking-wide transition-all backdrop-blur-sm active:scale-95"
                         >
                           {currentSlideData.secondaryCta}
                         </Link>
@@ -2970,7 +2970,7 @@ export default function Home() {
                 </AnimatePresence>
 
                 {/* Minimalist Professional Slide Pagination & Controls */}
-                <div className="pt-3 sm:pt-4 md:pt-6 border-t border-white/10 flex items-center justify-between gap-4 relative z-10">
+                <div className="mt-5 pt-3.5 md:mt-0 md:pt-6 border-t border-white/10 flex items-center justify-between gap-4 relative z-10">
                   <div className="flex items-center gap-3">
                     {heroSlides.map((slide, idx) => (
                       <button
@@ -3010,12 +3010,12 @@ export default function Home() {
                 </div>
               </div>
 
-              {/* Right Column: Clean Media Panel with Institutional Credential Plaque */}
-              <div className={`w-full h-[42%] sm:h-[46%] md:h-full md:w-[52%] lg:w-[56%] xl:w-[58%] relative overflow-hidden z-10 transition-colors duration-500 ${currentSlideData.isBalaSlide ? "bg-[#0b1522]" : "bg-slate-950"}`}>
+              {/* Right Column: Clean Media Panel with Institutional Credential Plaque (positioned higher / first on mobile) */}
+              <div className={`order-1 md:order-2 w-full h-[280px] sm:h-[330px] md:h-full md:w-[52%] lg:w-[56%] xl:w-[58%] relative overflow-hidden z-10 transition-colors duration-500 ${currentSlideData.isBalaSlide ? "bg-[#0b1522]" : "bg-slate-950"}`}>
                 {/* Left fade blend on Desktop */}
                 <div className="absolute inset-y-0 left-0 w-20 md:w-32 bg-gradient-to-r from-[#04121e] to-transparent z-20 hidden md:block"></div>
                 {/* Bottom subtle vignette */}
-                <div className="absolute inset-x-0 bottom-0 h-16 md:h-24 bg-gradient-to-t from-[#04121e] to-transparent z-20 pointer-events-none"></div>
+                <div className="absolute inset-x-0 bottom-0 h-14 md:h-24 bg-gradient-to-t from-[#04121e] to-transparent z-20 pointer-events-none"></div>
 
                 <AnimatePresence mode="wait">
                   <motion.div
@@ -3028,14 +3028,14 @@ export default function Home() {
                   >
                     {currentSlideData.image && (
                       currentSlideData.isLogoSlide ? (
-                        <div className="w-full h-full flex flex-col items-center justify-center relative p-4 sm:p-6 md:p-8 bg-[#091E33] bg-[radial-gradient(circle_at_center,_#11365A_0%,_#091E33_70%,_#05111E_100%)] overflow-hidden">
+                        <div className="w-full h-full flex flex-col items-center justify-center relative p-3 sm:p-6 md:p-8 bg-[#091E33] bg-[radial-gradient(circle_at_center,_#11365A_0%,_#091E33_70%,_#05111E_100%)] overflow-hidden">
                           <div className="absolute inset-0 opacity-[0.03] bg-center bg-no-repeat bg-contain pointer-events-none select-none" style={{ backgroundImage: `url(${logoImage})`, backgroundSize: '85%' }}></div>
 
                           {/* Institutional Medallion */}
                           <div className="relative z-10 flex flex-col items-center">
-                            <div className="p-2.5 md:p-3 rounded-full bg-gradient-to-b from-[#F0A500] via-[#E29300] to-[#B37200] shadow-[0_20px_50px_rgba(0,0,0,0.6)] border-2 border-white/20">
-                              <div className="p-1.5 rounded-full bg-[#071D33]">
-                                <div className="w-32 h-32 sm:w-44 sm:h-44 md:w-56 md:h-56 lg:w-68 lg:h-68 rounded-full bg-white overflow-hidden shadow-inner flex items-center justify-center p-3 sm:p-4 md:p-5 relative">
+                            <div className="p-2 md:p-3 rounded-full bg-gradient-to-b from-[#F0A500] via-[#E29300] to-[#B37200] shadow-[0_20px_50px_rgba(0,0,0,0.6)] border-2 border-white/20">
+                              <div className="p-1 md:p-1.5 rounded-full bg-[#071D33]">
+                                <div className="w-32 h-32 sm:w-40 sm:h-40 md:w-56 md:h-56 lg:w-68 lg:h-68 rounded-full bg-white overflow-hidden shadow-inner flex items-center justify-center p-2.5 sm:p-4 md:p-5 relative">
                                   <img
                                     src={currentSlideData.image}
                                     alt={currentSlideData.title}
@@ -3053,11 +3053,11 @@ export default function Home() {
                               </div>
                             </div>
 
-                            <div className="mt-3 text-center">
+                            <div className="mt-2.5 md:mt-3 text-center px-2">
                               <div className="text-white text-xs sm:text-sm md:text-base font-bold tracking-wide font-display">
                                 SHIKSHANTAR ACADEMY
                               </div>
-                              <div className="text-[#F0A500] text-[10px] sm:text-xs font-medium tracking-widest uppercase mt-0.5 font-mono">
+                              <div className="text-[#F0A500] text-[9.5px] sm:text-xs font-medium tracking-widest uppercase mt-0.5 font-mono">
                                 Karjanha Municipality-05, Bastipur, Siraha
                               </div>
                             </div>
@@ -3080,12 +3080,12 @@ export default function Home() {
                       )
                     )}
 
-                    {/* Refined Institutional Plaque (Sleek, Non-Intrusive, Corner Positioned) */}
-                    <div className="absolute bottom-5 sm:bottom-7 right-4 sm:right-7 z-30 bg-slate-950/80 backdrop-blur-md border border-white/15 px-3.5 py-2 rounded-xl shadow-xl text-white max-w-[280px]">
-                      <div className="text-xs sm:text-[13px] font-bold font-display text-white truncate">
+                    {/* Refined Institutional Plaque (Hidden on mobile for Slide 1 & Logo Slide to prevent crowding/overlap; desktop unchanged) */}
+                    <div className={`${currentSlideData.id === 0 || currentSlideData.isLogoSlide ? "hidden md:block" : ""} absolute bottom-3 right-3 sm:bottom-5 sm:right-5 md:bottom-7 md:right-7 z-30 bg-slate-950/80 backdrop-blur-md border border-white/15 px-3 py-1.5 md:px-3.5 md:py-2 rounded-xl shadow-xl text-white max-w-[220px] sm:max-w-[280px]`}>
+                      <div className="text-[11px] sm:text-[13px] font-bold font-display text-white truncate">
                         {currentSlideData.cardTitle}
                       </div>
-                      <div className="text-[10px] sm:text-[11px] text-[#F0A500] font-mono truncate font-medium">
+                      <div className="text-[9.5px] sm:text-[11px] text-[#F0A500] font-mono truncate font-medium">
                         {currentSlideData.cardSubtitle}
                       </div>
                     </div>
@@ -3105,9 +3105,9 @@ export default function Home() {
       </section>
 
       {/* 3. Stats / Trust Bar Strip - Simple Key School Facts */}
-      <section className="bg-[#1B4F72] text-white w-full border-b border-white/5 relative z-20 py-8 select-none shadow-md">
-        <div className="container mx-auto max-w-6xl px-6">
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-6 text-center">
+      <section className="bg-[#1B4F72] text-white w-full border-b border-white/5 relative z-20 py-6 sm:py-8 select-none shadow-md">
+        <div className="container mx-auto max-w-6xl px-3 sm:px-6">
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-3 sm:gap-6 text-center">
             {[
               { metric: "Classes", value: content.statsLevelRange || "PG — Class 10", icon: "🏫", desc: "Playgroup to Class 10" },
               { metric: "Students", value: content.statsStudents || "200+", icon: "👥", desc: "Enrolled Learners", isCounter: true },
@@ -3116,10 +3116,10 @@ export default function Home() {
             ].map((item, idx) => (
               <div
                 key={idx}
-                className="flex flex-col items-center justify-center p-3 transition-transform duration-300 hover:scale-105"
+                className="flex flex-col items-center justify-center p-2.5 sm:p-3 transition-transform duration-300 hover:scale-105"
               >
-                <div className="text-3xl mb-1 opacity-90">{item.icon}</div>
-                <div className="text-3xl md:text-4xl font-display font-bold text-[#F0A500] drop-shadow-sm mt-1">
+                <div className="text-2xl sm:text-3xl mb-1 opacity-90">{item.icon}</div>
+                <div className="text-2xl sm:text-3xl md:text-4xl font-display font-bold text-[#F0A500] drop-shadow-sm mt-1">
                   {item.isCounter ? (
                     <AnimatedCounter value={item.value} className="font-bold font-display" />
                   ) : (
@@ -3137,7 +3137,7 @@ export default function Home() {
       </section>
 
       {/* Main Page Layout Wrapper */}
-      <div className="w-full bg-[#FAFAF8] dark:bg-[#0b0f19] py-16 px-6 relative z-10 space-y-24">
+      <div className="w-full bg-[#FAFAF8] dark:bg-[#0b0f19] py-10 sm:py-16 px-3 sm:px-6 relative z-10 space-y-14 sm:space-y-24">
         
         {/* 4. About / Introduction Section - Plain, Friendly School Introduction */}
         <section className="container mx-auto max-w-6xl">
@@ -3204,7 +3204,7 @@ export default function Home() {
           transition={{ duration: 0.8, ease: "easeOut" }}
           className="container mx-auto max-w-5xl"
         >
-          <div className="relative rounded-[32px] overflow-hidden p-8 md:p-12 bg-gradient-to-br from-[#FFF3CC]/25 via-[#FFF3CC]/5 to-transparent dark:from-slate-900/50 dark:via-slate-900/10 dark:to-transparent border border-[#F0A500]/30 shadow-2xl relative group/card">
+          <div className="relative rounded-2xl sm:rounded-[32px] overflow-hidden p-5 sm:p-8 md:p-12 bg-gradient-to-br from-[#FFF3CC]/25 via-[#FFF3CC]/5 to-transparent dark:from-slate-900/50 dark:via-slate-900/10 dark:to-transparent border border-[#F0A500]/30 shadow-2xl relative group/card">
             
             {/* Ambient Background Glowing Blobs */}
             <motion.div
@@ -3236,10 +3236,10 @@ export default function Home() {
             {/* Subtle Diagonal Stripe Decoration */}
             <div className="absolute inset-0 opacity-[0.03] dark:opacity-[0.015] bg-[linear-gradient(45deg,#F0A500_25%,transparent_25%,transparent_50%,#F0A500_50%,#F0A500_75%,transparent_75%,transparent)] bg-[size:40px_40px] pointer-events-none"></div>
 
-            <div className="relative z-10 flex flex-col md:flex-row gap-8 lg:gap-12 items-center">
+            <div className="relative z-10 flex flex-col md:flex-row gap-6 sm:gap-8 lg:gap-12 items-center">
               
-              {/* Principal Photo circular frame with floating animations */}
-              <div className="w-[180px] h-[220px] md:w-[200px] md:h-[250px] shrink-0 relative group/photo">
+              {/* Principal Photo circular frame with floating animations (generous responsive width on mobile, framed to show desk & nameplate) */}
+              <div className="w-full max-w-[280px] aspect-[4/4.4] sm:w-[240px] sm:h-[268px] sm:aspect-auto md:w-[200px] md:h-[250px] shrink-0 relative group/photo">
                 {/* Rotating background accent board */}
                 <motion.div 
                   animate={{ rotate: [3, 5, 3] }}
@@ -3270,7 +3270,7 @@ export default function Home() {
                       src={content.principalImage || principalImg}
                       alt="Principal Pappu Kumar Jha"
                       referrerPolicy="no-referrer"
-                      className="w-full h-full object-cover object-top transition-transform duration-500 group-hover/photo:scale-110"
+                      className="w-full h-full object-cover object-[center_82%] md:object-top transition-transform duration-500 group-hover/photo:scale-110"
                       onError={(e) => {
                         const target = e.target as HTMLImageElement;
                         if (target.src !== principalFallbackImg && target.src !== principalImg) {
@@ -3305,7 +3305,7 @@ export default function Home() {
                   </motion.span>
                 </div>
 
-                <blockquote className="text-[15px] md:text-[17px] text-gray-700 dark:text-gray-200 italic leading-relaxed relative px-4 md:px-0">
+                <blockquote className="text-[15px] md:text-[17px] text-gray-700 dark:text-gray-200 italic leading-relaxed relative px-1 sm:px-4 md:px-0">
                   <motion.span 
                     animate={{ scale: [1, 1.08, 1], opacity: [0.15, 0.3, 0.15] }}
                     transition={{ repeat: Infinity, duration: 5, ease: "easeInOut" }}
@@ -3649,7 +3649,7 @@ export default function Home() {
           const transitionProps = getTransitionProps(currentGallerySlide);
 
           return (
-            <section className="container mx-auto max-w-5xl px-4 py-8 relative">
+            <section className="container mx-auto max-w-5xl px-0 sm:px-4 py-6 sm:py-8 relative">
               {/* Glowing Background Accent to elevate visual presentation */}
               <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[500px] h-[500px] bg-gradient-to-tr from-[#F0A500]/5 via-[#1B4F72]/5 to-transparent rounded-full blur-[120px] pointer-events-none -z-10" />
 
@@ -3834,7 +3834,7 @@ export default function Home() {
         })()}
 
         {/* 8. Facilities / Features Section - Why Choose Shikshantar Academy */}
-        <section className="container mx-auto max-w-6xl space-y-10 px-4">
+        <section className="container mx-auto max-w-6xl space-y-10 px-0 sm:px-4">
           <motion.div 
             initial={{ opacity: 0, y: 20 }}
             whileInView={{ opacity: 1, y: 0 }}
@@ -4069,7 +4069,7 @@ export default function Home() {
         </section>
 
         {/* 9. Notice Board & Parent Feedback */}
-        <section className="container mx-auto max-w-6xl space-y-12 px-4">
+        <section className="container mx-auto max-w-6xl space-y-12 px-0 sm:px-4">
           
           {/* Public Bulletin Noticeboard (Displayed at the top of the section) */}
           <div className="space-y-6">
@@ -4525,7 +4525,7 @@ export default function Home() {
         </section>
 
         {/* 11. Social Media Links with Logos below the Contact Us Section */}
-        <section className="container mx-auto max-w-6xl mt-6 pb-12 px-4">
+        <section className="container mx-auto max-w-6xl mt-6 pb-12 px-0 sm:px-4">
           <div className="bg-gradient-to-r from-amber-50 to-orange-50/50 dark:from-slate-900/40 dark:to-slate-900/10 border border-amber-150/60 dark:border-slate-800/80 rounded-[32px] p-6 md:p-8 shadow-sm flex flex-col md:flex-row items-center justify-between gap-6">
             <div className="space-y-1 text-center md:text-left flex-1">
               <span className="text-[10px] font-bold text-amber-600 dark:text-amber-400 uppercase tracking-widest font-mono">🌐 Stay Connected</span>
@@ -4630,15 +4630,7 @@ export default function Home() {
 
 
 
-      {/* 12. Persistent Mobile Sticky "Admission Enquiry" Button */}
-      <div className="md:hidden fixed bottom-5 right-5 z-40">
-        <Link
-          to="/admission"
-          className="bg-[#F0A500] hover:bg-[#D4900A] text-slate-950 font-black px-5 py-3.5 rounded-full shadow-2xl flex items-center gap-1.5 text-[11px] uppercase tracking-wider scale-100 hover:scale-105 active:scale-95 transition-all duration-200 border border-white/20 font-poppins"
-        >
-          <span>✏️ Admission Enquiry</span>
-        </Link>
-      </div>
+      {/* 12. Mobile Sticky Admission Enquiry pill intentionally omitted to keep mobile Hero & Fee Calculator unobstructed */}
 
       {/* 13. Lightbox Expanded Single Photo Modal */}
       {expandedImage && createPortal(

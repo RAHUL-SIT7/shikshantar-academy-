@@ -88,9 +88,12 @@ export default function Footer() {
               <p className="text-[11px] font-black tracking-[0.22em] text-amber-400 uppercase">
                 ACADEMY BASTIPUR
               </p>
+              <p className="text-xs font-serif italic text-amber-200/90 tracking-wide pt-1">
+                &ldquo;A School For Inspiring Minds&rdquo;
+              </p>
             </div>
 
-            <p className="text-slate-300 text-sm leading-relaxed max-w-sm pt-2 font-normal">
+            <p className="text-slate-300 text-sm leading-relaxed max-w-sm pt-1.5 font-normal">
               Empowering the next generation through quality education, character building, and excellence in all academic endeavors.
             </p>
           </div>

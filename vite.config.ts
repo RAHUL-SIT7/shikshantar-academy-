@@ -350,6 +350,32 @@ export default defineConfig({
   build: {
     copyPublicDir: false,
     chunkSizeWarningLimit: 7000,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return undefined;
+          if (id.includes('react-dom') || id.includes('react-router-dom') || /[\\/]react[\\/]/.test(id)) {
+            return 'vendor-react';
+          }
+          if (id.includes('firebase')) {
+            return 'vendor-firebase';
+          }
+          if (id.includes('framer-motion') || id.includes('/motion/')) {
+            return 'vendor-motion';
+          }
+          if (id.includes('jspdf') || id.includes('html2canvas')) {
+            return 'vendor-pdf';
+          }
+          if (id.includes('xlsx')) {
+            return 'vendor-excel';
+          }
+          if (id.includes('recharts')) {
+            return 'vendor-charts';
+          }
+          return undefined;
+        },
+      },
+    },
   },
   optimizeDeps: {
     entries: ['index.html'],

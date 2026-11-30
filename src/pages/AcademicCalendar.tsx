@@ -1627,7 +1627,7 @@ export default function AcademicCalendar() {
                   return (
                     <div className="space-y-2">
                       <p className="text-amber-300 font-black text-xs uppercase tracking-wider flex items-center gap-1.5">
-                        <Bell className="w-3.5 h-3.5 animate-bounce" /> Active Event Today:
+                        <Bell className="w-3.5 h-3.5" /> Active Event Today:
                       </p>
                       {todayEvents.map((ev, i) => (
                         <p key={i} className="font-extrabold text-white text-sm leading-snug">

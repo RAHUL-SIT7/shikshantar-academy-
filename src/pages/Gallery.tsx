@@ -25,12 +25,36 @@ import { ref, uploadBytes, getDownloadURL, uploadBytesResumable } from 'firebase
 import { useAuth } from '../contexts/AuthContext';
 import { TransformWrapper, TransformComponent } from 'react-zoom-pan-pinch';
 import principalImg from '../assets/gallery/principal_pappu_jha.jpg';
+import principalImgWebp from '../assets/gallery/principal_pappu_jha.webp';
 import teachersGroupImg from '../assets/gallery/teacher_team.jpg';
+import teachersGroupImgWebp from '../assets/gallery/teacher_team.webp';
 import batch2082Img from '../assets/gallery/batch_2082.jpg';
+import batch2082ImgWebp from '../assets/gallery/batch_2082.webp';
 import batch2081Img from '../assets/gallery/batch_2081.jpg';
+import batch2081ImgWebp from '../assets/gallery/batch_2081.webp';
 import batch2080Img from '../assets/gallery/batch_2080.jpg';
+import batch2080ImgWebp from '../assets/gallery/batch_2080.webp';
 import batch2079Img from '../assets/gallery/batch_2079.jpg';
+import batch2079ImgWebp from '../assets/gallery/batch_2079.webp';
 import tiharEventImg from '../assets/gallery/event_tihar.jpg';
+import tiharEventImgWebp from '../assets/gallery/event_tihar.webp';
+import OptimizedImage from '../components/common/OptimizedImage';
+import { compressImageFileForUpload } from '../lib/imageOptimizer';
+
+const GALLERY_WEBP_MAP: Record<string, string> = {
+  [principalImg]: principalImgWebp,
+  [teachersGroupImg]: teachersGroupImgWebp,
+  [batch2082Img]: batch2082ImgWebp,
+  [batch2081Img]: batch2081ImgWebp,
+  [batch2080Img]: batch2080ImgWebp,
+  [batch2079Img]: batch2079ImgWebp,
+  [tiharEventImg]: tiharEventImgWebp,
+};
+
+const getGalleryWebpSrc = (src?: string): string | undefined => {
+  if (!src) return undefined;
+  return GALLERY_WEBP_MAP[src];
+};
 
 const mapDummyImage = (url: string, meta?: { name?: string; role?: string; title?: string; year?: string }): string => {
   if (!url) return '';
@@ -708,21 +732,22 @@ function NatureBoard({
                         </div>
                       </div>
                     ) : (
-                      <img 
-                        src={item.image || principalImg} 
-                        alt={titleText} 
-                        className="w-full h-full object-cover select-none pointer-events-none" 
+                      <OptimizedImage
+                        src={item.image || principalImg}
+                        webpSrc={getGalleryWebpSrc(item.image || principalImg)}
+                        fallbackSrc={
+                          titleText.toLowerCase().includes('pappu') || titleText.toLowerCase().includes('principal')
+                            ? principalImg
+                            : teachersGroupImg
+                        }
+                        alt={titleText}
+                        width={210}
+                        height={240}
+                        optimizeWidth={480}
+                        srcSetWidths={[320, 480, 720]}
+                        sizes="(max-width: 640px) 150px, 220px"
+                        className="w-full h-full object-cover select-none pointer-events-none"
                         referrerPolicy="no-referrer"
-                        onError={(e) => {
-                          const target = e.target as HTMLImageElement;
-                          if (titleText.toLowerCase().includes('pappu') || titleText.toLowerCase().includes('principal')) {
-                            if (target.src !== principalImg && !target.src.includes('principal.jpg')) {
-                              target.src = principalImg;
-                              return;
-                            }
-                          }
-                          target.src = teachersGroupImg;
-                        }}
                       />
                     )}
                   </div>
@@ -1051,22 +1076,29 @@ export default function Gallery() {
     if ((uploadMode === 'file' || uploadMode === 'camera') && selectedFile) {
       try {
         const isVideo = selectedFile.type.startsWith('video/');
+        const uploadFile = isVideo
+          ? selectedFile
+          : await compressImageFileForUpload(selectedFile, {
+              maxWidth: 1600,
+              maxHeight: 1600,
+              quality: 0.82,
+            });
         
-        // If image is very small, we can safely bypass Storage and save as Base64 in Firestore
-        if (!isVideo && selectedFile.size < 800 * 1024) {
+        // If image is small after optimization, safely bypass Storage and save as Base64 in Firestore
+        if (!isVideo && uploadFile.size < 800 * 1024) {
           const base64Url = await new Promise<string>((resolve) => {
              const reader = new FileReader();
              reader.onloadend = () => resolve(reader.result as string);
-             reader.readAsDataURL(selectedFile);
+             reader.readAsDataURL(uploadFile);
           });
           finalImageUrl = base64Url;
         } else {
           // For videos or large images, we MUST use Firebase Storage
-          const extension = selectedFile.name.split('.').pop() || 'tmp';
+          const extension = uploadFile.name.split('.').pop() || 'tmp';
           const storageRef = ref(storage, `media/${Date.now()}_${Math.floor(performance.now()).toString(36)}.${extension}`);
           
           await new Promise((resolve, reject) => {
-            const uploadTask = uploadBytesResumable(storageRef, selectedFile);
+            const uploadTask = uploadBytesResumable(storageRef, uploadFile);
             uploadTaskRef.current = uploadTask;
             
             // If it hangs at 0% for 20 seconds, the Firebase Storage bucket is likely not initialized
@@ -1642,13 +1674,17 @@ export default function Gallery() {
                         </div>
                       </>
                     ) : (
-                      <img
+                      <OptimizedImage
                         src={teacher.image}
+                        webpSrc={getGalleryWebpSrc(teacher.image)}
+                        fallbackSrc={teachersGroupImg}
                         alt={teacher.name}
+                        priority={idx < 2}
+                        optimizeWidth={isWideFeature ? 960 : 600}
+                        srcSetWidths={[400, 720, 1080]}
+                        sizes={isWideFeature ? '(max-width: 640px) 100vw, 50vw' : '(max-width: 640px) 50vw, 25vw'}
                         className="w-full h-full object-cover transition-transform duration-550 group-hover:scale-106"
                         referrerPolicy="no-referrer"
-                        loading="lazy"
-                        decoding="async"
                       />
                     )}
                     
@@ -1759,27 +1795,25 @@ export default function Gallery() {
                         </div>
                       </>
                     ) : (
-                      <img
+                      <OptimizedImage
                         src={batch.image}
+                        webpSrc={getGalleryWebpSrc(batch.image)}
+                        fallbackSrc={
+                          (batch.year || '').includes('2081')
+                            ? batch2081Img
+                            : (batch.year || '').includes('2080')
+                              ? batch2080Img
+                              : (batch.year || '').includes('2079')
+                                ? batch2079Img
+                                : batch2082Img
+                        }
                         alt={`S.E.E. Batch ${batch.year}`}
+                        priority={idx < 2}
+                        optimizeWidth={isLarge ? 1080 : 640}
+                        srcSetWidths={[400, 800, 1200]}
+                        sizes={isLarge ? '(max-width: 640px) 100vw, 66vw' : '(max-width: 640px) 100vw, 33vw'}
                         className="w-full h-full object-cover transition-transform duration-550 group-hover:scale-106"
                         referrerPolicy="no-referrer"
-                        onError={(e) => {
-                          const target = e.target as HTMLImageElement;
-                          if ((batch.year || '').includes('2081')) {
-                            target.src = batch2081Img;
-                            return;
-                          }
-                          if ((batch.year || '').includes('2080')) {
-                            target.src = batch2080Img;
-                            return;
-                          }
-                          if ((batch.year || '').includes('2079')) {
-                            target.src = batch2079Img;
-                            return;
-                          }
-                          target.src = batch2082Img;
-                        }}
                       />
                     )}
                     
@@ -1894,15 +1928,17 @@ export default function Gallery() {
                         </div>
                       </>
                     ) : (
-                      <img
+                      <OptimizedImage
                         src={event.image}
+                        webpSrc={getGalleryWebpSrc(event.image)}
+                        fallbackSrc={tiharEventImg}
                         alt={event.title}
+                        priority={idx < 2}
+                        optimizeWidth={isEventLarge ? 1080 : 640}
+                        srcSetWidths={[400, 800, 1200]}
+                        sizes={isEventLarge ? '(max-width: 640px) 100vw, 66vw' : '(max-width: 640px) 100vw, 33vw'}
                         className="w-full h-full object-cover transition-transform duration-550 group-hover:scale-106"
                         referrerPolicy="no-referrer"
-                        onError={(e) => {
-                          const target = e.target as HTMLImageElement;
-                          target.src = tiharEventImg;
-                        }}
                       />
                     )}
                     
@@ -1973,18 +2009,18 @@ export default function Gallery() {
                 wheel={{ step: 0.15 }}
               >
                 <TransformComponent wrapperClass="!w-[100vw] !h-[90vh] flex items-center justify-center cursor-move" contentClass="!w-full !h-full flex items-center justify-center">
-                  <img 
-                    src={expandedImage} 
-                    srcSet={`${expandedImage} 400w, ${expandedImage} 800w, ${expandedImage} 1200w`}
-                    sizes="(max-width: 600px) 100vw, (max-width: 1200px) 80vw, 100vw"
-                    alt="Expanded Archive Photo" 
+                  <OptimizedImage
+                    src={expandedImage}
+                    webpSrc={getGalleryWebpSrc(expandedImage)}
+                    fallbackSrc={teachersGroupImg}
+                    alt="Expanded Archive Photo"
+                    priority
+                    optimizeWidth={1600}
+                    srcSetWidths={[640, 1200, 1600]}
+                    sizes="(max-width: 600px) 100vw, (max-width: 1200px) 85vw, 92vw"
                     className="max-w-[92vw] max-h-[85vh] object-contain rounded-2xl drop-shadow-2xl pointer-events-auto block mx-auto border border-white/5"
                     referrerPolicy="origin-when-cross-origin"
                     onClick={() => setExpandedImage(null)}
-                    onError={(e) => {
-                      const target = e.target as HTMLImageElement;
-                      target.src = teachersGroupImg;
-                    }}
                   />
                 </TransformComponent>
               </TransformWrapper>
