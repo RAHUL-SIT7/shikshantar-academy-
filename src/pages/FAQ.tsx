@@ -10,139 +10,145 @@ const initialFAQs = [
   {
     id: 1001, category: "General",
     question: "Where is Shikshantar Academy located?",
-    answer: "Shikshantar Academy is located in Karjanha Municipality, Ward No. 05, Bastipur, Siraha District, Madhesh Province, Nepal (Postal Code: 56500). It provides quality schooling for students in Bastipur, Karjanha, and neighboring areas of Siraha.",
+    answer: "Shikshantar Academy is located in Karjanha Municipality, Ward No. 05, Bastipur, Siraha District, Madhesh Province, Nepal (Postal Code: 56500). Our campus serves families across Bastipur, Karjanha, and neighboring Siraha villages.",
     published: true, order: 0
   },
   {
     id: 1002, category: "General",
-    question: "Who is the Principal and Director of Shikshantar Academy?",
-    answer: "Shikshantar Academy in Bastipur, Siraha is founded and directed by Principal Mr. Pappu Kumar Jha, supported by a faculty of over 20 experienced and dedicated educators.",
+    question: "Who is the Principal and how long has the school been established?",
+    answer: "Established in 2072 B.S. (now celebrating 11 years of academic excellence), Shikshantar Academy is led by Founder Principal Mr. Pappu Kumar Jha alongside a dedicated team of 20 experienced educators.",
     published: true, order: 1
   },
   {
     id: 1003, category: "General",
-    question: "How can I contact Shikshantar Academy in Bastipur, Karjanha, Siraha?",
-    answer: "You can contact Shikshantar Academy by phone at +977 9709867048 / +977 9807790805, email at academyshikshantar@gmail.com, or visit the school office located at Bastipur, Karjanha-05, Siraha.",
+    question: "How can parents contact the Shikshantar Academy office?",
+    answer: "You can reach the school office at +977 9709867048 or +977 9807790805, email academyshikshantar@gmail.com, or visit the school in Bastipur, Karjanha-05, Siraha during school hours (Sunday to Friday, 9:30 AM – 4:00 PM).",
     published: true, order: 2
   },
   // ADMISSIONS
   {
     id: 1, category: "Admissions",
-    question: "Why choose Shikshantar Academy?",
-    answer: "Shikshantar Academy provides quality English-medium education, dedicated teachers, and a supportive environment in Bastipur, Siraha. We emphasize strong academic fundamentals, practical learning, and good moral values.",
-    published: true, order: 0
-  },
-  {
-    id: 101, category: "Academics",
-    question: "How does Shikshantar Academy deliver the curriculum?",
-    answer: "We follow the national curriculum prescribed by the CDC (Nepal) from Playgroup to Class 10. Our classes combine classroom teaching, hands-on science and computer labs, and regular terminal evaluations with parent feedback.",
+    question: "Why choose Shikshantar Academy for my child?",
+    answer: "Shikshantar Academy offers quality English-medium education from Playgroup to Class 10 following the CDC Nepal curriculum, interactive BALA (Building as a Learning Aid) classrooms, Science & Computer labs, safe school bus transport, and a transparent digital portal for parents.",
     published: true, order: 0
   },
   {
     id: 2, category: "Admissions",
-    question: "What is the admission process for new students?",
-    answer: "Parents can fill the online admission form on our website or visit the school office in person. Required documents include: birth certificate, previous school marksheet (if applicable), passport-size photo, and guardian's citizenship copy. After form submission, the admin team will contact you within 2-3 working days.",
-    published: true, order: 2
+    question: "What is the admission process and what documents are required?",
+    answer: "Parents can check live seat availability on the Admission page and visit the school office in Bastipur for offline verification and admission. Please bring: student's Birth Certificate, Transfer/Character Certificate and previous marksheet (for Class 1 and above), 2 passport-size photos, and guardian's citizenship copy.",
+    published: true, order: 1
   },
   {
     id: 3, category: "Admissions",
-    question: "What is the age requirement for Play Group admission?",
-    answer: "Children should be at least 3.5 years old by the start of the academic year for Play Group. For Class 1, children must be at least 5 years old.",
-    published: true, order: 3
+    question: "What is the minimum age requirement for Play Group and Class 1?",
+    answer: "Children should be at least 3.5 years old at the start of the academic session (Baisakh) for Play Group / Montessori, and at least 5 years old for admission to Class 1.",
+    published: true, order: 2
   },
   {
     id: 4, category: "Admissions",
-    question: "Is there an entrance assessment for admission?",
-    answer: "For Playgroup to Class 5, no formal entrance exam is required. For Class 6 and above, a basic assessment in English, Nepali, and Mathematics is conducted to understand the student's foundation level.",
-    published: true, order: 4
+    question: "Is there an entrance test for new admissions?",
+    answer: "For Play Group to Class 5, only an informal friendly interaction is conducted. For Class 6 to Class 9, a short basic assessment in English, Nepali, and Mathematics helps us place the student with the right academic support.",
+    published: true, order: 3
   },
   // FEES
   {
     id: 5, category: "Fee & Payment",
-    question: "What is the monthly fee structure?",
-    answer: "Monthly fees vary by grade from Playgroup to Class 10. Please check the Fees & Scholarships section on the website or contact the fee office for the detailed class-wise fee card.",
-    published: true, order: 1
+    question: "Where can I check the class-wise fee structure for 2083 B.S.?",
+    answer: "Complete class-wise fees from Playgroup to Class 10—including Admission Fee, Annual Charges, Monthly Tuition, Examination, Computer Lab, and village-wise School Bus transport fares—are published on our Fee Structure page and in the school office.",
+    published: true, order: 0
   },
   {
     id: 6, category: "Fee & Payment",
-    question: "What payment methods are accepted?",
-    answer: "School fees are accepted in cash or official bank deposits at the school administration office.",
-    published: true, order: 2
+    question: "What payment methods are accepted for school fees?",
+    answer: "Shikshantar Academy follows a strict physical cash-only fee policy. All fees must be paid in physical cash at the school administration office counter (no online wallets, QR, or bank transfers). Every payment generates an official numbered receipt synced to the student's digital ledger.",
+    published: true, order: 1
   },
   {
     id: 7, category: "Fee & Payment",
-    question: "When are monthly school fees due?",
-    answer: "Monthly fees should be cleared by the 15th of each Nepali calendar month (B.S.). Term clearance is required before terminal examinations.",
-    published: true, order: 3
+    question: "When are monthly school fees due and how are records tracked?",
+    answer: "Monthly fees follow the Nepali B.S. calendar (Baisakh to Chaitra) and should be cleared by the 15th of each B.S. month. Term fee clearance is required before terminal examinations. Parents can view paid receipts, current dues, and previous session balances anytime in their portal Account tab.",
+    published: true, order: 2
   },
   {
     id: 8, category: "Fee & Payment",
-    question: "Are scholarships or fee discounts available?",
-    answer: "Yes, Shikshantar Academy offers merit scholarships for top academic rankers and need-based fee support for families facing financial hardship. Applications can be submitted at the school office.",
-    published: true, order: 4
+    question: "Are scholarships, sibling discounts, or fee concessions available?",
+    answer: "Yes. Shikshantar Academy provides merit scholarships for top rankers, sibling concessions for families with multiple enrolled children, and need-based support approved by the school administration.",
+    published: true, order: 3
   },
   // ACADEMICS
   {
+    id: 101, category: "Academics",
+    question: "Which curriculum and grade levels does Shikshantar Academy offer?",
+    answer: "We offer classes from Play Group (Montessori) through Class 10 (SEE preparation), strictly following the national curriculum prescribed by the Curriculum Development Centre (CDC), Government of Nepal.",
+    published: true, order: 0
+  },
+  {
     id: 9, category: "Academics",
-    question: "What medium of instruction is used?",
-    answer: "Classes are taught primarily in English medium, while Nepali language and Social Studies are taught in Nepali in accordance with the Curriculum Development Centre (CDC) of Nepal.",
+    question: "What medium of instruction is followed in classrooms?",
+    answer: "All core subjects—including Mathematics, Science, Computer, and English—are taught in English medium, while Nepali and Social Studies are taught per CDC Nepal guidelines to build strong bilingual proficiency.",
     published: true, order: 1
   },
   {
     id: 10, category: "Academics",
-    question: "How many terminal examinations are conducted per year?",
-    answer: "We conduct four examinations per academic year: First Terminal, Second Terminal, Third Terminal, and Final Examination. Results and progress cards are provided after each term.",
+    question: "How many examinations are conducted in an academic year?",
+    answer: "Four formal evaluations are held every B.S. academic year: First Terminal, Second Terminal, Third Terminal, and Final Examination, alongside regular class tests and practical assessments.",
     published: true, order: 2
   },
   {
     id: 11, category: "Academics",
-    question: "How can parents and students view exam results?",
-    answer: "Students and parents can log into the student portal using their Student ID to view grades and download report cards once published.",
+    question: "How can students and parents check exam results and report cards?",
+    answer: "Once results are published by the administration, students and parents can log into the portal or open the Result page using their Student ID / Roll Number to view subject-wise grades and download report cards.",
     published: true, order: 3
   },
   {
     id: 12, category: "Academics",
-    question: "What grading scale is followed?",
-    answer: "We follow the Nepal government CDC grading system (A+, A, B+, B, C+, C, D, and NG) with letter grades based on percentage performance.",
+    question: "What grading scale is used for evaluation?",
+    answer: "We follow the official Government of Nepal CDC letter grading system (A+, A, B+, B, C+, C, D, and NG) with transparent marksheets and teacher remarks.",
     published: true, order: 4
   },
   // SCHOOL LIFE
   {
     id: 13, category: "School Life",
     question: "What are the regular school timings?",
-    answer: "Regular school hours run from 9:30 AM to 4:00 PM (Sunday to Friday). Any seasonal adjustments during winter are communicated in advance via the Notice Board.",
+    answer: "Regular classes run from 9:30 AM to 4:00 PM (Sunday to Friday). Any seasonal winter or summer timing adjustments are announced in advance on the Notice Board.",
+    published: true, order: 0
+  },
+  {
+    id: 19, category: "School Life",
+    question: "Does the school provide bus transport service?",
+    answer: "Yes, Shikshantar Academy operates safe school bus routes covering Bastipur, Karjanha, and surrounding Siraha villages. Village-wise monthly bus fares are listed transparently on the Fee Structure page.",
     published: true, order: 1
   },
   {
     id: 14, category: "School Life",
-    question: "What campus facilities are available?",
-    answer: "Facilities include ventilated classrooms with BALA visual aids, computer lab, science laboratory, sports ground, library, safe drinking water, and separate restrooms.",
+    question: "What classroom and campus facilities are available for students?",
+    answer: "Our campus features ventilated BALA (Building as a Learning Aid) classrooms with educational wall paintings, a Computer Lab, Science Laboratory, Library, sports playground, safe drinking water, and separate clean restrooms.",
     published: true, order: 2
   },
   {
     id: 15, category: "School Life",
-    question: "How does the school communicate urgent notices?",
-    answer: "Notices are posted on the digital Notice Board on the portal and communicated to guardians via phone or WhatsApp for important announcements.",
+    question: "How does the school share holidays, exam schedules, and urgent notices?",
+    answer: "All official notices, exam routines, and the Nepali B.S. Academic Calendar are published live on the portal Notice Board, and urgent updates are shared directly with parents via phone or WhatsApp.",
     published: true, order: 3
   },
   // TECHNICAL/PORTAL
   {
     id: 16, category: "Portal & Technical",
-    question: "How do I receive student portal login credentials?",
-    answer: "Login credentials (Student ID and password) are provided upon enrollment by the administration office. Please contact the office if you need login assistance.",
-    published: true, order: 1
+    question: "How do students and parents get portal login access?",
+    answer: "After admission and registration, the school administration approves your account and issues your official Student ID and portal access. Contact the school office if your account is pending approval.",
+    published: true, order: 0
   },
   {
     id: 17, category: "Portal & Technical",
-    question: "How can I reset a forgotten password?",
-    answer: "Please contact the school office or administrator to reset your student password and receive a temporary login code.",
-    published: true, order: 2
+    question: "What should I do if I forget my portal password?",
+    answer: "Visit or call the school administration office (+977 9709867048 / +977 9807790805) so an administrator can verify your Student ID and help reset your portal password securely.",
+    published: true, order: 1
   },
   {
     id: 18, category: "Portal & Technical",
-    question: "Can parents log in to check fee dues and results?",
-    answer: "Yes, parents can log in using their child's Student ID to view terminal results, fee statements, and school announcements from any device.",
-    published: true, order: 3
+    question: "What information can parents check after logging into the portal?",
+    answer: "Parents and students can view real-time fee statements and digital cash receipts, current and previous session dues, published terminal exam results, the B.S. academic calendar, and school announcements from any mobile or computer.",
+    published: true, order: 2
   }
 ];
 
@@ -165,7 +171,7 @@ export default function FAQ() {
   const [editingFaq, setEditingFaq] = useState<any>(null);
   const [toast, setToast] = useState('');
 
-  const categories = ["All", "Admissions", "Fee & Payment", "Academics", "School Life", "Portal & Technical"];
+  const categories = ["All", "General", "Admissions", "Fee & Payment", "Academics", "School Life", "Portal & Technical"];
   
   const showToast = (msg: string) => {
     setToast(msg);
@@ -173,11 +179,7 @@ export default function FAQ() {
   };
 
   const toggleAccordion = (id: number) => {
-    if (openIds.includes(id)) {
-      setOpenIds(openIds.filter(i => i !== id));
-    } else {
-      setOpenIds([...openIds, id]);
-    }
+    setOpenIds((prev) => (prev.includes(id) ? [] : [id]));
   };
 
   const handleSaveModal = (e: React.FormEvent) => {
@@ -247,6 +249,7 @@ export default function FAQ() {
 
   const getCategoryColor = (cat: string) => {
     switch (cat) {
+      case 'General': return 'bg-slate-100 text-slate-700';
       case 'Admissions': return 'bg-blue-100 text-blue-700';
       case 'Fee & Payment': return 'bg-green-100 text-green-700';
       case 'Academics': return 'bg-indigo-100 text-indigo-700';
@@ -553,7 +556,7 @@ export default function FAQ() {
                       <Mail className="w-4 h-4 text-cyan-300" /> Email School
                     </a>
                     <a href="https://maps.app.goo.gl/Ykri7uu78Y22NVjd6" target="_blank" rel="noopener noreferrer" className="flex items-center justify-center gap-2 px-6 py-2.5 rounded-lg border border-white/20 text-white font-bold bg-white/5 hover:bg-white/15 transition-all text-sm shadow-sm hover:scale-102">
-                      <MapPin className="w-4 h-4 text-amber-300 animate-bounce" /> Karjanhana Municipality, Bastipur-5, Siraha, Nepal
+                      <MapPin className="w-4 h-4 text-amber-300" /> Karjanha Municipality, Bastipur-5, Siraha, Nepal
                     </a>
                  </div>
               </div>

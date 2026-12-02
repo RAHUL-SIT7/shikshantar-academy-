@@ -97,22 +97,32 @@ export default function AccountAdmin() {
                  const mergedStudents = currentStudents
                      .map(s => {
                          const studentFees = currentFees.filter(f => f.studentId === s.id);
-                         const studentRemitBills = currentRemitBills.filter(
-                             b => b.studentId === s.id || (b.studentName === (s.fullName || s.name) && normalizeClsKey(b.class) === normalizeClsKey(s.class))
-                         );
+                         const studentRemitBills = currentRemitBills.filter((b) => {
+                             if (b.studentId) {
+                                 return (
+                                     b.studentId === s.id ||
+                                     (s.studentId && b.studentId === s.studentId) ||
+                                     (s.permanentStudentId && b.studentId === s.permanentStudentId)
+                                 );
+                             }
+                             return (
+                                 b.studentName === (s.fullName || s.name) &&
+                                 normalizeClsKey(b.class) === normalizeClsKey(s.class)
+                             );
+                         });
                          const struct = currentStructs.find(
                              (st: any) => normalizeClsKey(st.className) === normalizeClsKey(s.class)
                          );
                          let baseFee =
                              s.monthlyFee !== undefined && s.monthlyFee !== null && s.monthlyFee !== ''
-                                 ? Number(s.monthlyFee)
+                                 ? Math.max(0, Number(s.monthlyFee) || 0)
                                  : struct?.tuition
-                                 ? Number(String(struct.tuition).replace(/[^0-9.]/g, ''))
+                                 ? Math.max(0, Number(String(struct.tuition).replace(/[^0-9.]/g, '')) || 0)
                                  : 1000;
                          const originalTuition = baseFee;
 
                          if (s.scholarshipStatus === 'Provided' && s.scholarshipAmount) {
-                             baseFee = Math.max(0, baseFee - Number(s.scholarshipAmount));
+                             baseFee = Math.max(0, baseFee - Math.max(0, Number(s.scholarshipAmount) || 0));
                          }
 
                          let extractedRoll = s.rollNumber || s.rollNo || '';
@@ -151,21 +161,21 @@ export default function AccountAdmin() {
                              scholarshipAmount: s.scholarshipAmount,
                              examFee:
                                  s.examFee !== undefined && s.examFee !== null && s.examFee !== ''
-                                     ? Number(s.examFee)
+                                     ? Math.max(0, Number(s.examFee) || 0)
                                      : struct?.exam
-                                     ? Number(String(struct.exam).replace(/[^0-9.]/g, ''))
+                                     ? Math.max(0, Number(String(struct.exam).replace(/[^0-9.]/g, '')) || 0)
                                      : 0,
                              computerFee:
                                  s.computerFee !== undefined && s.computerFee !== null && s.computerFee !== ''
-                                     ? Number(s.computerFee)
+                                     ? Math.max(0, Number(s.computerFee) || 0)
                                      : struct?.computer
-                                     ? Number(String(struct.computer).replace(/[^0-9.]/g, ''))
+                                     ? Math.max(0, Number(String(struct.computer).replace(/[^0-9.]/g, '')) || 0)
                                      : 0,
                              hasTransportation: s.hasTransportation || 'No',
                              transportRoute: s.transportRoute || '',
                              hasComputer: s.hasComputer || 'No',
-                             transportFee: Number(s.transportFee || 0),
-                             otherFee: Number(s.otherFee || 0),
+                             transportFee: Math.max(0, Number(s.transportFee || 0)),
+                             otherFee: Math.max(0, Number(s.otherFee || 0)),
                              guardianName: s.guardianName || s.fatherName || s.motherName || 'Unknown',
                              guardianPhone: s.parentPhone || s.phone || '',
                              guardianEmail: s.guardianEmail || s.parentEmail || s.email || '',

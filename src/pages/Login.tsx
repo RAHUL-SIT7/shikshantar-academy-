@@ -70,21 +70,30 @@ export default function Login({ setIsAuthenticated }: { setIsAuthenticated?: (va
   const [turnstileToken, setTurnstileToken] = useState('');
   const [turnstileResetKey, setTurnstileResetKey] = useState(0);
   const [forgotTurnstileResetKey, setForgotTurnstileResetKey] = useState(0);
-  const [lockedUntilMs, setLockedUntilMs] = useState<number>(() => {
+  const readStoredLockoutMs = (): number => {
     try {
-      const saved = Number(sessionStorage.getItem(LOCK_STORAGE_KEY) || 0);
+      const localVal = Number(localStorage.getItem(LOCK_STORAGE_KEY) || 0);
+      const sessionVal = Number(sessionStorage.getItem(LOCK_STORAGE_KEY) || 0);
+      const saved = Math.max(localVal, sessionVal);
       return saved > Date.now() ? saved : 0;
     } catch {
       return 0;
     }
-  });
-  const [lockRemainingSeconds, setLockRemainingSeconds] = useState<number>(() => {
+  };
+
+  const clearStoredLockout = () => {
     try {
-      const saved = Number(sessionStorage.getItem(LOCK_STORAGE_KEY) || 0);
-      return saved > Date.now() ? Math.ceil((saved - Date.now()) / 1000) : 0;
-    } catch {
-      return 0;
-    }
+      localStorage.removeItem(LOCK_STORAGE_KEY);
+    } catch {}
+    try {
+      sessionStorage.removeItem(LOCK_STORAGE_KEY);
+    } catch {}
+  };
+
+  const [lockedUntilMs, setLockedUntilMs] = useState<number>(() => readStoredLockoutMs());
+  const [lockRemainingSeconds, setLockRemainingSeconds] = useState<number>(() => {
+    const saved = readStoredLockoutMs();
+    return saved > Date.now() ? Math.ceil((saved - Date.now()) / 1000) : 0;
   });
   const [remainingAttempts, setRemainingAttempts] = useState<number | null>(null);
   const [oobCode, setOobCode] = useState<string | null>(null);
@@ -98,6 +107,9 @@ export default function Login({ setIsAuthenticated }: { setIsAuthenticated?: (va
     setLockRemainingSeconds(Math.max(1, Math.ceil((safeUntil - Date.now()) / 1000)));
     setRemainingAttempts(0);
     try {
+      localStorage.setItem(LOCK_STORAGE_KEY, String(safeUntil));
+    } catch {}
+    try {
       sessionStorage.setItem(LOCK_STORAGE_KEY, String(safeUntil));
     } catch {}
     if (customMsg) {
@@ -106,11 +118,21 @@ export default function Login({ setIsAuthenticated }: { setIsAuthenticated?: (va
   };
 
   useEffect(() => {
+    const onStorageSync = (e: StorageEvent) => {
+      if (e.key === LOCK_STORAGE_KEY) {
+        const nextMs = readStoredLockoutMs();
+        setLockedUntilMs(nextMs);
+        setLockRemainingSeconds(nextMs > Date.now() ? Math.ceil((nextMs - Date.now()) / 1000) : 0);
+      }
+    };
+    window.addEventListener('storage', onStorageSync);
+    return () => window.removeEventListener('storage', onStorageSync);
+  }, []);
+
+  useEffect(() => {
     if (!lockedUntilMs || lockedUntilMs <= Date.now()) {
       setLockRemainingSeconds(0);
-      try {
-        sessionStorage.removeItem(LOCK_STORAGE_KEY);
-      } catch {}
+      clearStoredLockout();
       return;
     }
 
@@ -121,9 +143,7 @@ export default function Login({ setIsAuthenticated }: { setIsAuthenticated?: (va
         setLockRemainingSeconds(0);
         setRemainingAttempts(null);
         setError('');
-        try {
-          sessionStorage.removeItem(LOCK_STORAGE_KEY);
-        } catch {}
+        clearStoredLockout();
       } else {
         setLockRemainingSeconds(Math.ceil(diff / 1000));
       }
@@ -250,20 +270,29 @@ export default function Login({ setIsAuthenticated }: { setIsAuthenticated?: (va
       // Keep Turnstile widget steady on success; reset only on auth failure/block branches below
 
       let userCredential;
+      // Firebase Auth requires at least 6 characters; if user entered a legacy <6-char PIN, pad immediately on first call
+      const primaryPasswordCandidate = password.length < 6 ? ensureSafePassword(password) : password;
       try {
-        userCredential = await signInWithEmailAndPassword(auth, cleanEmail, password);
+        userCredential = await signInWithEmailAndPassword(auth, cleanEmail, primaryPasswordCandidate);
       } catch (signInErr: any) {
         const errCode = String(signInErr?.code || '');
         if (errCode === 'auth/network-request-failed' || errCode === 'auth/too-many-requests') {
           throw signInErr;
         }
 
-        const attempts = [
-          ensureSafePassword(password),
-          password.trim(),
-          ensureSafePassword(password.trim()),
-          password.replace(/_shikshantar$/, '')
-        ].filter((p, idx, arr) => p !== password && arr.indexOf(p) === idx);
+        // Only try legacy/trimmed fallback variations when input had surrounding spaces or _shikshantar suffix
+        const trimmedPwd = password.trim();
+        const fallbackCandidates: string[] = [];
+        if (trimmedPwd && trimmedPwd !== password) {
+          fallbackCandidates.push(trimmedPwd.length < 6 ? ensureSafePassword(trimmedPwd) : trimmedPwd);
+        }
+        if (password.endsWith('_shikshantar')) {
+          const stripped = password.replace(/_shikshantar$/, '');
+          if (stripped.length >= 6) fallbackCandidates.push(stripped);
+        }
+        const attempts = fallbackCandidates.filter(
+          (p, idx, arr) => p !== primaryPasswordCandidate && arr.indexOf(p) === idx
+        );
 
         let resolved = false;
         for (const candidate of attempts) {
@@ -346,9 +375,7 @@ export default function Login({ setIsAuthenticated }: { setIsAuthenticated?: (va
       setRemainingAttempts(null);
       setLockedUntilMs(0);
       setLockRemainingSeconds(0);
-      try {
-        sessionStorage.removeItem(LOCK_STORAGE_KEY);
-      } catch {}
+      clearStoredLockout();
       
       const userSnap = await getDoc(doc(db, 'users', userCredential.user.uid));
       const isVerifiedOwner =

@@ -5,6 +5,7 @@ import { Save, Settings as SettingsIcon, MonitorPlay, Calendar, Clock, Plus, X, 
 import { useAuth } from '../contexts/AuthContext';
 
 import ThemeSettings from './ThemeSettings';
+import { HeaderExcellenceBanner, computeAcademicExcellenceMetrics } from '../components/common/AcademicExcellenceBadge';
 import principalImageSrc from '../assets/images/regenerated_image_1780334392921.jpg';
 
 const DEFAULT_CONTENT = {
@@ -19,9 +20,12 @@ const DEFAULT_CONTENT = {
   statsPassRate: '90%+',
   contactPhone: '+977 9709867048, +977 9807790805',
 
-  // Additional Counter Overrides
+  // Additional Counter Overrides & Excellence Badge Settings
   statsLevelRange: "PG — Class 10",
   statsEstYear: "2072 B.S.",
+  excellenceYearsOverride: "",
+  showExcellenceBadge: "true",
+  excellenceSubtitle: "A Decade+ of Academic Trust",
 
   // Home Video Tour Settings
   showHomeVideo: "true",
@@ -230,7 +234,13 @@ export default function Settings() {
           ].filter(item => item.text || item.author);
         }
         
-        setContent(data);
+        setContent({
+          ...data,
+          statsEstYear: data.statsEstYear ?? DEFAULT_CONTENT.statsEstYear,
+          excellenceYearsOverride: data.excellenceYearsOverride ?? '',
+          showExcellenceBadge: data.showExcellenceBadge ?? 'true',
+          excellenceSubtitle: data.excellenceSubtitle ?? DEFAULT_CONTENT.excellenceSubtitle,
+        });
       }
     }, (err) => {
       handleFirestoreError(err, OperationType.GET, 'settings/home_content');
@@ -422,6 +432,145 @@ export default function Settings() {
                </div>
             </div>
 
+            {/* Academic Excellence Badge Control (Automatic B.S. Calendar in Asia/Kathmandu) */}
+            {(() => {
+              const liveMetrics = computeAcademicExcellenceMetrics({
+                statsEstYear: content.statsEstYear,
+                excellenceYearsOverride: content.excellenceYearsOverride,
+              });
+              const isAutoMode =
+                !content.excellenceYearsOverride ||
+                String(content.excellenceYearsOverride).trim() === '' ||
+                String(content.excellenceYearsOverride).trim().toLowerCase() === 'auto';
+              const isBadgeEnabled = content.showExcellenceBadge !== 'false';
+
+              return (
+                <div className="rounded-xl border border-amber-200 bg-gradient-to-br from-amber-50/70 via-white to-slate-50 p-4 sm:p-5 space-y-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 border-b border-amber-200/70 pb-3">
+                    <div>
+                      <h3 className="text-sm font-extrabold text-slate-900 flex items-center gap-2">
+                        <span>🏆 Academic Excellence Badge (Auto Yearly Update)</span>
+                        <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200">
+                          {isAutoMode ? 'Auto B.S. Sync Active' : 'Manual Override'}
+                        </span>
+                      </h3>
+                      <p className="text-xs text-slate-600 mt-1">
+                        Automatically calculates years from Establishment Year ({liveMetrics.estYear} B.S.) using Nepal Standard Time (Asia/Kathmandu — {liveMetrics.currentBSYear} B.S.). Updates automatically every Nepali New Year (1 Baisakh: 11 → 12 → 13…).
+                      </p>
+                    </div>
+                    <label className="inline-flex items-center gap-2 cursor-pointer shrink-0 bg-white px-3 py-1.5 rounded-lg border border-slate-200 shadow-xs">
+                      <input
+                        type="checkbox"
+                        checked={isBadgeEnabled}
+                        onChange={(e) => setContent({ ...content, showExcellenceBadge: e.target.checked ? 'true' : 'false' })}
+                        className="w-4 h-4 accent-[#1B4F72] cursor-pointer"
+                      />
+                      <span className="text-xs font-bold text-slate-800">Show Badge</span>
+                    </label>
+                  </div>
+
+                  {/* Live Preview */}
+                  {isBadgeEnabled && (
+                    <div className="flex flex-wrap items-center justify-between gap-3 bg-slate-900/95 rounded-xl p-3 border border-slate-700">
+                      <span className="text-[11px] font-bold uppercase tracking-wider text-slate-300">
+                        Live Header Preview:
+                      </span>
+                      <HeaderExcellenceBanner
+                        years={liveMetrics.yearsOfExcellence}
+                        subtitle={content.excellenceSubtitle}
+                        variant="desktop-light"
+                      />
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <div className="flex flex-col gap-1.5">
+                      <label className="text-[11px] font-bold text-gray-700 uppercase tracking-widest">
+                        Year Calculation Mode
+                      </label>
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setContent({ ...content, excellenceYearsOverride: '' })}
+                          className={`px-3 py-2 rounded-lg text-xs font-bold border transition-all cursor-pointer ${
+                            isAutoMode
+                              ? 'bg-[#1B4F72] text-white border-[#1B4F72] shadow-xs'
+                              : 'bg-white text-slate-700 border-gray-200 hover:bg-gray-50'
+                          }`}
+                        >
+                          Automatic ({liveMetrics.currentBSYear - liveMetrics.estYear} Years)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setContent({
+                              ...content,
+                              excellenceYearsOverride: isAutoMode ? String(liveMetrics.yearsOfExcellence) : content.excellenceYearsOverride,
+                            })
+                          }
+                          className={`px-3 py-2 rounded-lg text-xs font-bold border transition-all cursor-pointer ${
+                            !isAutoMode
+                              ? 'bg-amber-600 text-white border-amber-600 shadow-xs'
+                              : 'bg-white text-slate-700 border-gray-200 hover:bg-gray-50'
+                          }`}
+                        >
+                          Manual Number
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-col gap-1.5">
+                      <label className="text-[11px] font-bold text-gray-700 uppercase tracking-widest">
+                        {isAutoMode ? 'Auto-Calculated Years (Nepal B.S.)' : 'Manual Years Override (e.g. 11, 12)'}
+                      </label>
+                      {isAutoMode ? (
+                        <div className="w-full border border-emerald-200 bg-emerald-50/70 rounded-lg px-3 py-2 text-sm font-bold text-emerald-900 flex items-center justify-between">
+                          <span>{liveMetrics.yearsOfExcellence} Years of Academic Excellence</span>
+                          <span className="text-[11px] font-mono text-emerald-700">Auto ({liveMetrics.currentBSYear} B.S.)</span>
+                        </div>
+                      ) : (
+                        <input
+                          type="number"
+                          min={1}
+                          max={200}
+                          placeholder="e.g. 11"
+                          value={content.excellenceYearsOverride || ''}
+                          onChange={(e) => setContent({ ...content, excellenceYearsOverride: e.target.value })}
+                          className="w-full border border-amber-300 bg-white rounded-lg focus:outline-none focus:ring-2 focus:ring-amber-500 px-3 py-2 text-sm font-bold"
+                        />
+                      )}
+                    </div>
+
+                    <div className="flex flex-col gap-1.5">
+                      <label className="text-[11px] font-bold text-gray-700 uppercase tracking-widest">
+                        Establishment Year (e.g. 2072 B.S.)
+                      </label>
+                      <input
+                        type="text"
+                        placeholder={DEFAULT_CONTENT.statsEstYear}
+                        value={content.statsEstYear || ''}
+                        onChange={(e) => setContent({ ...content, statsEstYear: e.target.value })}
+                        className="w-full border border-gray-200 bg-white rounded-lg focus:outline-none focus:ring-2 focus:ring-[var(--primary)] px-3 py-2 text-sm font-medium"
+                      />
+                    </div>
+
+                    <div className="flex flex-col gap-1.5">
+                      <label className="text-[11px] font-bold text-gray-700 uppercase tracking-widest">
+                        Badge Subtitle Text
+                      </label>
+                      <input
+                        type="text"
+                        placeholder={DEFAULT_CONTENT.excellenceSubtitle}
+                        value={content.excellenceSubtitle || ''}
+                        onChange={(e) => setContent({ ...content, excellenceSubtitle: e.target.value })}
+                        className="w-full border border-gray-200 bg-white rounded-lg focus:outline-none focus:ring-2 focus:ring-[var(--primary)] px-3 py-2 text-sm font-medium"
+                      />
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
+
             <div className="pt-4 border-t border-gray-100 flex justify-end">
                <button 
                  onClick={handleSave} 
@@ -490,7 +639,6 @@ export default function Settings() {
                   title: 'Additional Counter Overrides',
                   fields: [
                     { key: 'statsLevelRange', label: 'School Level Range (e.g. PG — Class 10)', type: 'text' },
-                    { key: 'statsEstYear', label: 'Establishment Year (e.g. 2072 B.S.)', type: 'text' },
                   ]
                 },
                 {

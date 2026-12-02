@@ -78,7 +78,63 @@ function parseCookieHeader(req: Request): Record<string, string> {
   return parsed;
 }
 
-const statelessOtpAttempts = new Map<string, { attempts: number; locked: boolean; used?: boolean; expiresAtMs: number }>();
+type StatelessOtpAttemptEntry = { attempts: number; locked: boolean; used?: boolean; expiresAtMs: number };
+const OTP_ATTEMPTS_CACHE_FILE = path.join('/tmp', 'shikshantar_stateless_otp_attempts.json');
+
+class PersistentOtpAttemptStore extends Map<string, StatelessOtpAttemptEntry> {
+  constructor() {
+    super();
+    this.hydrateFromDisk();
+  }
+
+  private hydrateFromDisk() {
+    try {
+      if (!fs.existsSync(OTP_ATTEMPTS_CACHE_FILE)) return;
+      const raw = fs.readFileSync(OTP_ATTEMPTS_CACHE_FILE, 'utf8');
+      const parsed = JSON.parse(raw);
+      const now = Date.now();
+      if (parsed && typeof parsed === 'object') {
+        for (const [key, val] of Object.entries(parsed)) {
+          const entry = val as StatelessOtpAttemptEntry;
+          if (entry && typeof entry.expiresAtMs === 'number' && entry.expiresAtMs > now) {
+            super.set(key, entry);
+          }
+        }
+      }
+    } catch {
+      // Ignore corrupt or missing cache file
+    }
+  }
+
+  private persistToDisk() {
+    try {
+      const now = Date.now();
+      const serializable: Record<string, StatelessOtpAttemptEntry> = {};
+      for (const [key, val] of super.entries()) {
+        if (val && val.expiresAtMs > now) {
+          serializable[key] = val;
+        }
+      }
+      fs.writeFileSync(OTP_ATTEMPTS_CACHE_FILE, JSON.stringify(serializable), { mode: 0o600 });
+    } catch {
+      // Non-fatal if /tmp write fails
+    }
+  }
+
+  override set(key: string, value: StatelessOtpAttemptEntry): this {
+    super.set(key, value);
+    this.persistToDisk();
+    return this;
+  }
+
+  override delete(key: string): boolean {
+    const existed = super.delete(key);
+    if (existed) this.persistToDisk();
+    return existed;
+  }
+}
+
+const statelessOtpAttempts = new PersistentOtpAttemptStore();
 
 function getRealClientIp(req: Request): string {
   const cfIp = req.headers['cf-connecting-ip'];

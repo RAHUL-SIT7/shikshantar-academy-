@@ -114,6 +114,11 @@ export default function TransactionHistoryTab({ transactionsData, studentsData =
   const handleSaveCashEntry = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!cashAmount || !cashCategory || !cashDate) return;
+    const parsedCashAmount = Number(cashAmount);
+    if (!Number.isFinite(parsedCashAmount) || parsedCashAmount <= 0) {
+      alert("Invalid Amount: Please enter a valid positive amount greater than zero.");
+      return;
+    }
     setSavingCash(true);
     try {
       const collector = activeAdminName || 'Rahul Sah';
@@ -125,7 +130,7 @@ export default function TransactionHistoryTab({ transactionsData, studentsData =
       await addDoc(collection(db, 'cash_ledger'), {
         type: cashType,
         date: cashDate,
-        amount: Number(cashAmount),
+        amount: Math.round(parsedCashAmount * 100) / 100,
         category: cashCategory,
         remarks: finalRemarks,
         collectedBy: collector,
@@ -904,12 +909,17 @@ export default function TransactionHistoryTab({ transactionsData, studentsData =
 
    const handleEditSubmit = async () => {
      if (!editAmount || !editModalTx) return;
+     const isLinkedOrSystem = Boolean(editModalTx.isSystem || editModalTx.category === 'Fee Collection' || editModalTx.transactionId || editModalTx.sourceTransactionId);
+     const rawNewAmt = Number(editAmount);
+     if (!isLinkedOrSystem && (!Number.isFinite(rawNewAmt) || rawNewAmt <= 0)) {
+          alert("Invalid Amount: Please enter a valid positive amount greater than zero.");
+          return;
+     }
      try {
           const batch = writeBatch(db);
           const oldAmount = editModalTx.amount || 0;
-          const newAmt = Number(editAmount);
+          const newAmt = Math.round(rawNewAmt * 100) / 100;
           const oldRemarks = editModalTx.remarks || '';
-          const isLinkedOrSystem = Boolean(editModalTx.isSystem || editModalTx.category === 'Fee Collection' || editModalTx.transactionId || editModalTx.sourceTransactionId);
           
           if (isLinkedOrSystem) {
               // System transaction amounts and fee-linked collections are strictly immutable!

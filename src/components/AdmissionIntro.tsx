@@ -6,6 +6,25 @@ interface AdmissionIntroProps {
   onComplete: () => void;
 }
 
+const TRANSPARENT_LOGO_WEBP = "/logo-transparent.webp";
+const TRANSPARENT_LOGO_PNG = "/logo-transparent.png";
+const FALLBACK_LOGO = "/logo.png";
+
+function SchoolLogoMark({ className = "w-full h-full object-contain" }: { className?: string }) {
+  const [src, setSrc] = useState(TRANSPARENT_LOGO_WEBP);
+  return (
+    <img
+      src={src}
+      alt="Shikshantar Academy Logo"
+      className={className}
+      onError={() => {
+        if (src === TRANSPARENT_LOGO_WEBP) setSrc(TRANSPARENT_LOGO_PNG);
+        else if (src === TRANSPARENT_LOGO_PNG) setSrc(FALLBACK_LOGO);
+      }}
+    />
+  );
+}
+
 const timeStyles = {
   morning: {
     sky: "from-[#bae6fd] via-[#cbd5e1] to-[#93c5fd]",
@@ -101,36 +120,35 @@ export default function AdmissionIntro({ onComplete }: AdmissionIntroProps) {
     return () => clearInterval(blinkInterval);
   }, []);
 
-  // Track state sequences for the bus-stop scene
+  // Track state sequences for the bus-stop scene (0.75x graceful pace + 2.0s wait before bus arrives)
   useEffect(() => {
     setAnimationStep("walking");
 
-    // 1. Walk from left to bus stop for 3.0s (from x: -220px to x: -65px)
+    // 1. Walk calmly from left to bus stop at 0.75x speed (2.4s)
     const waitingTimer = setTimeout(() => {
       setAnimationStep("waiting");
-    }, 3000);
+    }, 2400);
 
-    // 2. Wait at the bus stop for 2.5s (stands looking right, tapping foot, waiting)
+    // 2. Wait at the shelter for 2.0 seconds before school bus approaches
     const busArrivingTimer = setTimeout(() => {
       setAnimationStep("bus-arriving");
-    }, 5500);
+    }, 4400);
 
-    // 3. School Bus arrives and stops at x: 20px (takes 2.5s)
+    // 3. School Bus glides in slowly at 0.75x speed (2.7s)
     const climbingTimer = setTimeout(() => {
       setAnimationStep("climbing");
-    }, 8000);
+    }, 7100);
 
-    // 4. Child walks to the bus door at x: 10px and boards (takes 1.5s, opacity/scale -> 0)
+    // 4. Child walks calmly to the open bus door and boards at 0.75x speed (1.9s)
     const busDepartingTimer = setTimeout(() => {
       setAnimationStep("bus-departing");
-    }, 9500);
+    }, 9000);
 
-    // 5. School Bus drives off to the left (takes 2.5s)
+    // 5. School Bus drives off gently at 0.75x speed (2.7s) and opens admission form
     const completedTimer = setTimeout(() => {
       setAnimationStep("completed");
-      // Auto transition to the online admission form
       onComplete();
-    }, 12000);
+    }, 11700);
 
     return () => {
       clearTimeout(waitingTimer);
@@ -167,13 +185,14 @@ export default function AdmissionIntro({ onComplete }: AdmissionIntroProps) {
     }
   };
 
-  // Humanized smooth walk cycle animations
+  // Natural articulated walk cycle at 0.75x graceful pace
   const legSwingLeft = {
     animate: {
-      rotate: [-20, 20, -20],
+      rotate: [-18, 22, -18],
+      y: [0, -1.5, 0],
       transition: {
         repeat: Infinity,
-        duration: 0.48,
+        duration: 0.62,
         ease: "easeInOut" as const
       }
     }
@@ -181,10 +200,33 @@ export default function AdmissionIntro({ onComplete }: AdmissionIntroProps) {
 
   const legSwingRight = {
     animate: {
-      rotate: [20, -20, 20],
+      rotate: [22, -18, 22],
+      y: [-1.5, 0, -1.5],
       transition: {
         repeat: Infinity,
-        duration: 0.48,
+        duration: 0.62,
+        ease: "easeInOut" as const
+      }
+    }
+  };
+
+  const kneeBendLeft = {
+    animate: {
+      rotate: [2, 26, 2, 0],
+      transition: {
+        repeat: Infinity,
+        duration: 0.62,
+        ease: "easeInOut" as const
+      }
+    }
+  };
+
+  const kneeBendRight = {
+    animate: {
+      rotate: [0, 2, 26, 2],
+      transition: {
+        repeat: Infinity,
+        duration: 0.62,
         ease: "easeInOut" as const
       }
     }
@@ -192,10 +234,10 @@ export default function AdmissionIntro({ onComplete }: AdmissionIntroProps) {
 
   const armSwingLeft = {
     animate: {
-      rotate: [14, -14, 14],
+      rotate: [8, -8, 8],
       transition: {
         repeat: Infinity,
-        duration: 0.48,
+        duration: 0.62,
         ease: "easeInOut" as const
       }
     }
@@ -203,22 +245,33 @@ export default function AdmissionIntro({ onComplete }: AdmissionIntroProps) {
 
   const armSwingRight = {
     animate: {
-      rotate: [-14, 14, -14],
+      rotate: [-15, 16, -15],
       transition: {
         repeat: Infinity,
-        duration: 0.48,
+        duration: 0.62,
         ease: "easeInOut" as const
       }
     }
   };
 
-  // Smooth welcoming wave
-  const armWave = {
+  // Natural upper-arm raise + hinged forearm "Hi-Bye" wave at 0.75x speed
+  const rightArmWaveShoulder = {
     animate: {
-      rotate: [90, 125, 90],
+      rotate: [-112, -124, -112],
       transition: {
         repeat: Infinity,
-        duration: 0.55,
+        duration: 1.45,
+        ease: "easeInOut" as const
+      }
+    }
+  };
+
+  const rightForearmWave = {
+    animate: {
+      rotate: [-18, 22, -18],
+      transition: {
+        repeat: Infinity,
+        duration: 0.64,
         ease: "easeInOut" as const
       }
     }
@@ -226,10 +279,10 @@ export default function AdmissionIntro({ onComplete }: AdmissionIntroProps) {
 
   const legClimbLeft = {
     animate: {
-      rotate: [0, 18, -18, 18, -28, 0],
-      y: [0, -1.5, 0, -1.5, -10, 0],
+      rotate: [0, 18, -20, 18, -26, 0],
+      y: [0, -1.5, 0, -1.5, -9, 0],
       transition: {
-        duration: 1.5,
+        duration: 1.9,
         times: [0, 0.2, 0.4, 0.7, 0.85, 1.0],
         ease: "easeInOut" as const
       }
@@ -238,10 +291,10 @@ export default function AdmissionIntro({ onComplete }: AdmissionIntroProps) {
 
   const legClimbRight = {
     animate: {
-      rotate: [0, -18, 18, -18, 0, -15, 0],
+      rotate: [0, -20, 18, -18, 0, -16, 0],
       y: [0, -1.5, 0, -1.5, 0, -6, 0],
       transition: {
-        duration: 1.5,
+        duration: 1.9,
         times: [0, 0.2, 0.4, 0.7, 0.8, 0.9, 1.0],
         ease: "easeInOut" as const
       }
@@ -250,9 +303,9 @@ export default function AdmissionIntro({ onComplete }: AdmissionIntroProps) {
 
   const armClimbLeft = {
     animate: {
-      rotate: [0, -14, 14, -14, -50, 0],
+      rotate: [0, -10, 10, -10, -25, 0],
       transition: {
-        duration: 1.5,
+        duration: 1.9,
         times: [0, 0.2, 0.4, 0.7, 0.85, 1.0],
         ease: "easeInOut" as const
       }
@@ -263,7 +316,7 @@ export default function AdmissionIntro({ onComplete }: AdmissionIntroProps) {
     animate: {
       rotate: [0, 14, -14, 14, -35, 0],
       transition: {
-        duration: 1.5,
+        duration: 1.9,
         times: [0, 0.2, 0.4, 0.7, 0.85, 1.0],
         ease: "easeInOut" as const
       }
@@ -272,10 +325,10 @@ export default function AdmissionIntro({ onComplete }: AdmissionIntroProps) {
 
   const legTapRight = {
     animate: {
-      rotate: [0, 8, 0, 8, 0],
+      rotate: [0, 5, 0, 5, 0],
       transition: {
         repeat: Infinity,
-        duration: 1.4,
+        duration: 1.9,
         ease: "easeInOut" as const
       }
     }
@@ -283,10 +336,10 @@ export default function AdmissionIntro({ onComplete }: AdmissionIntroProps) {
 
   const windowStudentWave1 = {
     animate: {
-      rotate: [-5, -35, 5, -35, 5, -5],
+      rotate: [-12, 16, -12],
       transition: {
         repeat: Infinity,
-        duration: 1.2,
+        duration: 0.86,
         ease: "easeInOut" as const
       }
     }
@@ -294,10 +347,10 @@ export default function AdmissionIntro({ onComplete }: AdmissionIntroProps) {
 
   const windowStudentWave2 = {
     animate: {
-      rotate: [5, 35, -5, 35, -5, 5],
+      rotate: [12, -16, 12],
       transition: {
         repeat: Infinity,
-        duration: 1.4,
+        duration: 0.92,
         ease: "easeInOut" as const
       }
     }
@@ -310,32 +363,32 @@ export default function AdmissionIntro({ onComplete }: AdmissionIntroProps) {
       y: [0, -1, 0],
       transition: {
         repeat: Infinity,
-        duration: 2.2,
+        duration: 2.6,
         ease: "easeInOut" as const
       }
     }
   };
 
-  // Body bobbing up and down when walking
+  // Smooth natural vertical stride rhythm at 0.75x speed
   const bodyBob = {
     animate: {
-      y: [0, -3, 0],
-      rotate: [-0.5, 0.5, -0.5],
+      y: [0, -2.5, 0],
+      rotate: [-0.8, 0.8, -0.8],
       transition: {
         repeat: Infinity,
-        duration: 0.24,
+        duration: 0.31,
         ease: "easeInOut" as const
       }
     }
   };
 
-  // Wheels rotation during driving
+  // Wheels rotation during driving (0.75x speed)
   const wheelRotation = {
     animate: {
       rotate: animationStep === "bus-arriving" || animationStep === "bus-departing" ? [-360, 0] : 0,
       transition: {
         repeat: Infinity,
-        duration: 0.4,
+        duration: 0.54,
         ease: "linear" as const
       }
     }
@@ -774,30 +827,30 @@ export default function AdmissionIntro({ onComplete }: AdmissionIntroProps) {
           initial={{ x: "-220px", opacity: 1, scale: 0.48, y: 0, rotate: 0, zIndex: 20 }}
           animate={
             animationStep === "walking" 
-              ? { x: "-65px", opacity: 1, scale: 0.48, y: 0, rotate: 0, zIndex: 20 } 
+              ? { x: "-72px", opacity: 1, scale: 0.48, y: 0, rotate: 0, zIndex: 20 } 
               : animationStep === "waiting" || animationStep === "bus-arriving"
-              ? { x: "-65px", opacity: 1, scale: 0.48, y: 0, rotate: 0, zIndex: 20 }
+              ? { x: "-72px", opacity: 1, scale: 0.48, y: 0, rotate: 0, zIndex: 20 }
               : animationStep === "climbing"
               ? {
-                  x: ["-65px", "-65px", "84px", "86px", "88px"], // Waits for doors to fully slide open first, then walks and steps in
-                  y: [0, 0, -6, -22, -36], // Steps off curb (-6px) and climbs up the high bus stairs (-22px, -36px)
-                  scale: [0.48, 0.48, 0.48, 0.3, 0.18], // Recedes into the interior (perspective)
-                  opacity: [1, 1, 1, 0.8, 0], // Fades out as she enters behind the side panels
-                  rotate: [0, 0, 5, 8, 0], // Leans forward naturally as she climbs up
-                  zIndex: [20, 20, 20, 15, 15], // Steps behind the bus panels as she enters
+                  x: ["-72px", "-72px", "104px", "106px", "108px"], // Waits briefly for doors, walks to enlarged bus door, climbs inside
+                  y: [0, 0, -6, -24, -38],
+                  scale: [0.48, 0.48, 0.48, 0.3, 0.18],
+                  opacity: [1, 1, 1, 0.85, 0],
+                  rotate: [0, 0, 5, 8, 0],
+                  zIndex: [20, 20, 20, 15, 15],
                 }
-              : { x: "88px", opacity: 0, scale: 0.18, y: -36, rotate: 0, zIndex: 15 }
+              : { x: "108px", opacity: 0, scale: 0.18, y: -38, rotate: 0, zIndex: 15 }
           }
           transition={
             animationStep === "walking"
-              ? { duration: 3.0, ease: "linear" }
+              ? { duration: 2.4, ease: "easeOut" }
               : animationStep === "climbing"
               ? { 
-                  duration: 1.5, 
-                  times: [0, 0.25, 0.75, 0.9, 1.0], // precise timing for waiting -> walk to door -> step -> board
+                  duration: 1.9, 
+                  times: [0, 0.2, 0.72, 0.88, 1.0],
                   ease: "easeInOut" 
                 }
-              : { duration: 0.2 }
+              : { duration: 0.25 }
           }
         >
           {/* Dynamic Ground Shadow below child */}
@@ -811,8 +864,8 @@ export default function AdmissionIntro({ onComplete }: AdmissionIntroProps) {
             }
             transition={
               animationStep === "climbing"
-                ? { duration: 1.5, times: [0, 0.7, 0.85, 1.0], ease: "easeInOut" }
-                : { repeat: Infinity, duration: 0.22, ease: "easeInOut" }
+                ? { duration: 1.9, times: [0, 0.7, 0.85, 1.0], ease: "easeInOut" }
+                : { repeat: Infinity, duration: 0.31, ease: "easeInOut" }
             }
             className="absolute bottom-[-4px] w-10 h-2 bg-black/50 rounded-full filter blur-[1px] z-5 pointer-events-none"
           />
@@ -1007,12 +1060,45 @@ export default function AdmissionIntro({ onComplete }: AdmissionIntroProps) {
             {/* Neck */}
             <div className="w-3.5 h-1.5 bg-gradient-to-b from-[#fcdcb2] to-[#f7be7e] relative z-10" />
 
+            {/* C0. School Backpack with Visible Shikshantar Academy Logo */}
+            <motion.div
+              animate={
+                animationStep === "walking"
+                  ? { y: [0, 1.2, 0], rotate: [-1.5, 1.5, -1.5] }
+                  : { y: 0, rotate: 0 }
+              }
+              transition={{ repeat: Infinity, duration: 0.62, ease: "easeInOut" }}
+              className="absolute top-[48px] left-[-19px] w-[62px] h-[52px] z-9 pointer-events-none"
+            >
+              {/* Main curved backpack shell behind torso */}
+              <div className="absolute inset-0 bg-gradient-to-b from-[#0F2C4C] via-[#1B4F72] to-[#0B1D36] rounded-[16px_16px_12px_12px] border-2 border-[#F0A500]/75 shadow-lg" />
+              {/* Top carry handle loop */}
+              <div className="absolute top-[-5px] left-1/2 -translate-x-1/2 w-5 h-2.5 border-2 border-[#F0A500] rounded-t-full z-8" />
+              {/* Visible side pocket facing left with gold zipper & Shikshantar Academy circular logo */}
+              <div className="absolute left-[-4px] top-[10px] w-[26px] h-[34px] bg-gradient-to-br from-[#1B4F72] to-[#0F2C4C] rounded-[10px_4px_6px_10px] border border-[#F0A500]/80 shadow-md flex flex-col items-center justify-center p-0.5">
+                <div className="w-[18px] h-[18px] rounded-full bg-white p-[1.5px] border border-[#F0A500] shadow-xs flex items-center justify-center overflow-hidden">
+                  <SchoolLogoMark className="w-full h-full object-contain" />
+                </div>
+                <div className="w-3.5 h-[2px] bg-[#F0A500] rounded-full mt-1" />
+              </div>
+              {/* Right side mesh bottle pocket */}
+              <div className="absolute right-[-2px] bottom-[6px] w-2.5 h-5 bg-[#F0A500]/80 rounded-r-md border border-amber-300/60" />
+            </motion.div>
+
             {/* C. School Uniform Pinafore Dress (Navy Blue with White blouse, gold buttons) */}
             <div className="w-[44px] h-[54px] bg-gradient-to-b from-[#1e3a8a] via-[#1e40af] to-[#172554] rounded-[14px_14px_8px_8px] relative z-15 border border-blue-900/40 flex flex-col items-center pt-2 px-1 shadow-md overflow-hidden">
               {/* White Peter Pan Collar with rich borders */}
               <div className="w-10 h-3 bg-white rounded-full border border-slate-200/80 shadow-xs flex justify-between px-0.5 absolute top-[-1px] z-18">
                 <div className="w-[18px] h-2.5 bg-white rounded-b-full border-r border-slate-100 shadow-2xs rotate-[12deg] origin-top-left" />
                 <div className="w-[18px] h-2.5 bg-white rounded-b-full border-l border-slate-100 shadow-2xs -rotate-[12deg] origin-top-right" />
+              </div>
+
+              {/* Padded Backpack Shoulder Straps over front chest */}
+              <div className="absolute left-[2px] top-0 h-[34px] w-[5.5px] bg-gradient-to-b from-[#0F2C4C] to-[#1B4F72] rounded-b-full border-x border-[#F0A500]/60 z-20 shadow-xs">
+                <div className="w-full h-[2px] bg-[#F0A500] mt-[24px]" />
+              </div>
+              <div className="absolute right-[2px] top-0 h-[34px] w-[5.5px] bg-gradient-to-b from-[#0F2C4C] to-[#1B4F72] rounded-b-full border-x border-[#F0A500]/60 z-20 shadow-xs">
+                <div className="w-full h-[2px] bg-[#F0A500] mt-[24px]" />
               </div>
 
               {/* Red tie knot and mini ribbon with trailing ends */}
@@ -1022,42 +1108,30 @@ export default function AdmissionIntro({ onComplete }: AdmissionIntroProps) {
               </div>
 
               {/* Pinafore braces / shoulder straps (Navy Blue matching the pinafore) */}
-              <div className="absolute left-[5px] inset-y-0 w-2 bg-gradient-to-b from-[#1e3a8a] to-[#172554] border-r border-blue-900/30 z-19 shadow-xs" />
-              <div className="absolute right-[5px] inset-y-0 w-2 bg-gradient-to-b from-[#1e3a8a] to-[#172554] border-l border-blue-900/30 z-19 shadow-xs" />
+              <div className="absolute left-[7px] inset-y-0 w-2 bg-gradient-to-b from-[#1e3a8a] to-[#172554] border-r border-blue-900/30 z-19 shadow-xs" />
+              <div className="absolute right-[7px] inset-y-0 w-2 bg-gradient-to-b from-[#1e3a8a] to-[#172554] border-l border-blue-900/30 z-19 shadow-xs" />
 
               {/* Gold Buttons on straps */}
-              <div className="absolute top-[16px] left-[5px] w-1.2 h-1.2 bg-gradient-to-br from-yellow-300 to-amber-500 rounded-full border border-yellow-200 z-20 shadow-2xs" />
-              <div className="absolute top-[16px] right-[5px] w-1.2 h-1.2 bg-gradient-to-br from-yellow-300 to-amber-500 rounded-full border border-yellow-200 z-20 shadow-2xs" />
-
-              {/* Shiny gold academic crest / school badge on left lapel chest */}
-              <div className="absolute top-[24px] left-[5px] w-2 h-2.5 bg-gradient-to-br from-amber-200 via-yellow-400 to-amber-500 rounded-b-md border border-yellow-200 z-20 shadow-2xs flex items-center justify-center">
-                <div className="w-1 h-1 bg-white rounded-full scale-50" />
-              </div>
+              <div className="absolute top-[16px] left-[7px] w-1.2 h-1.2 bg-gradient-to-br from-yellow-300 to-amber-500 rounded-full border border-yellow-200 z-20 shadow-2xs" />
+              <div className="absolute top-[16px] right-[7px] w-1.2 h-1.2 bg-gradient-to-br from-yellow-300 to-amber-500 rounded-full border border-yellow-200 z-20 shadow-2xs" />
 
               {/* Authentic School ID Lanyard & Laminated Badge Card */}
               <div className="absolute top-[2px] inset-x-0 flex flex-col items-center z-22 pointer-events-none">
-                {/* ID Card Lanyard cord loop hanging from neck */}
                 <div className="w-[18px] h-[16px] border-b border-x border-blue-600/90 rounded-b-full absolute top-[1px] z-21" />
-                {/* Laminated Student ID Badge card */}
                 <div className="w-[12px] h-[16.5px] bg-white border border-slate-300 rounded-[2px] shadow-2xs flex flex-col items-center p-[0.5px] absolute top-[15px] z-23">
-                  {/* Blue institution banner */}
                   <div className="w-full h-[2.5px] bg-blue-600 rounded-[1px_1px_0_0]" />
-                  {/* Student photo area */}
                   <div className="w-[5px] h-[5px] bg-slate-800 rounded-[0.5px] mt-[1px] self-start ml-[0.5px]" />
-                  {/* Micro student details text lines */}
                   <div className="w-[8px] h-[0.6px] bg-blue-500 mt-[1px]" />
                   <div className="w-[6px] h-[0.6px] bg-slate-400 mt-[0.5px]" />
                 </div>
               </div>
-
-
 
               {/* School belt and buckle details */}
               <div className="absolute bottom-[10px] inset-x-0 h-2 bg-stone-900 border-y border-stone-800 z-11 flex items-center justify-center">
                 <div className="w-2.5 h-2 bg-gradient-to-b from-yellow-300 to-amber-500 rounded-xs border border-yellow-200 shadow-2xs" />
               </div>
 
-              {/* Sweet Pleated School Skirt bottom half (Navy Blue matching) */}
+              {/* Sweet Pleated School Skirt bottom half */}
               <div className="absolute bottom-0 inset-x-0 h-3 bg-gradient-to-b from-[#172554] to-[#0f172a] border-t border-blue-950/30 flex justify-around z-11">
                 {[...Array(5)].map((_, i) => (
                   <div key={i} className="w-[6px] h-full bg-[#1e293b]/50 border-r border-blue-950/25" />
@@ -1065,13 +1139,11 @@ export default function AdmissionIntro({ onComplete }: AdmissionIntroProps) {
               </div>
             </div>
 
-            {/* D. School Uniform Blouse Sleeves & Detailed Hands with wave reaction */}
-            {/* Left Arm & wave reaction */}
+            {/* D. School Uniform Blouse Sleeves & Natural Articulated Arms */}
+            {/* Left Arm (carries textbook steadily) */}
             <motion.div
               variants={
-                animationStep === "bus-arriving" 
-                  ? armWave 
-                  : animationStep === "walking" 
+                animationStep === "walking" 
                   ? armSwingLeft 
                   : animationStep === "climbing"
                   ? armClimbLeft
@@ -1079,37 +1151,35 @@ export default function AdmissionIntro({ onComplete }: AdmissionIntroProps) {
               }
               animate="animate"
               style={{ transformOrigin: "top center" }}
-              className="absolute left-[-5.5px] top-[53px] w-3 h-[41px] bg-gradient-to-b from-[#fcdcb2] to-[#fbc38d] rounded-full z-10 border border-amber-900/10"
+              className="absolute left-[-5.5px] top-[53px] w-3 h-[41px] bg-gradient-to-b from-[#fcdcb2] to-[#fbc38d] rounded-full z-16 border border-amber-900/10"
             >
-              {/* White Blouse Sleeve covering upper arm (School Uniform) */}
+              {/* White Blouse Sleeve */}
               <div className="absolute top-0 inset-x-0 h-[18px] bg-white border-b border-slate-200 rounded-t-full z-11 shadow-2xs" />
 
-              {/* Tucked Realistic School Textbook under her left arm */}
+              {/* Tucked School Textbook under her left arm */}
               <div className="absolute top-[10px] left-[-7px] w-[18px] h-[22px] bg-gradient-to-br from-amber-400 via-amber-500 to-yellow-600 border border-amber-600 rounded-[2px_4px_4px_2px] z-12 shadow-md flex flex-col justify-between p-[2px] rotate-[15deg] origin-center">
-                {/* Book Spine design */}
                 <div className="absolute left-[0.5px] top-0 bottom-0 w-[2px] bg-amber-700/50 rounded-l-md" />
-                {/* Pages edges */}
                 <div className="absolute right-[1px] top-[1px] bottom-[1px] w-[2.5px] bg-white border-l border-amber-600/20 shadow-inner" />
-                {/* Cute subject label tag on cover */}
                 <div className="w-[10px] h-[3px] bg-white/70 rounded-[1px] mt-[3px] ml-[1px] flex items-center justify-center">
                   <div className="w-[6px] h-[1px] bg-amber-800 rounded-3xs scale-75" />
                 </div>
                 <div className="w-[10px] h-[1.5px] bg-amber-200/50 rounded-3xs mb-[2px] ml-[1px]" />
               </div>
 
-              {/* Left Hand with individual small chubby finger definitions */}
+              {/* Left Hand */}
               <div className="absolute bottom-0 w-3 h-3 bg-[#fbc38d] rounded-full flex items-center justify-center z-12">
-                {/* Individual cute fingers */}
-                <div className="absolute left-[-1.5px] bottom-1 w-[3px] h-[3px] bg-[#fbc38d] rounded-full" /> {/* Thumb */}
-                <div className="absolute left-[0.5px] bottom-[-1px] w-[2.2px] h-[3px] bg-[#fbc38d] rounded-full rotate-[15deg]" /> {/* Index */}
-                <div className="absolute left-[1.5px] bottom-[-0.5px] w-[2.2px] h-[3px] bg-[#fbc38d] rounded-full rotate-[30deg]" /> {/* Middle */}
+                <div className="absolute left-[-1.5px] bottom-1 w-[3px] h-[3px] bg-[#fbc38d] rounded-full" />
+                <div className="absolute left-[0.5px] bottom-[-1px] w-[2.2px] h-[3px] bg-[#fbc38d] rounded-full rotate-[15deg]" />
+                <div className="absolute left-[1.5px] bottom-[-0.5px] w-[2.2px] h-[3px] bg-[#fbc38d] rounded-full rotate-[30deg]" />
               </div>
             </motion.div>
 
-            {/* Right Arm */}
+            {/* Right Arm (faces bus & raises into natural articulated Hi-Bye wave when bus arrives) */}
             <motion.div
               variants={
-                animationStep === "walking" 
+                animationStep === "bus-arriving"
+                  ? rightArmWaveShoulder
+                  : animationStep === "walking" 
                   ? armSwingRight 
                   : animationStep === "climbing"
                   ? armClimbRight
@@ -1117,20 +1187,34 @@ export default function AdmissionIntro({ onComplete }: AdmissionIntroProps) {
               }
               animate="animate"
               style={{ transformOrigin: "top center" }}
-              className="absolute right-[-5.5px] top-[53px] w-3 h-[41px] bg-gradient-to-b from-[#fcdcb2] to-[#fbc38d] rounded-full z-10 border border-amber-900/10"
+              className="absolute right-[-5.5px] top-[53px] w-3 h-[21px] z-16"
             >
-              {/* White Blouse Sleeve covering upper arm (School Uniform) */}
-              <div className="absolute top-0 inset-x-0 h-[18px] bg-white border-b border-slate-200 rounded-t-full z-11 shadow-2xs" />
-
-              {/* Right Hand with individual finger definitions */}
-              <div className="absolute bottom-0 w-3 h-3 bg-[#fbc38d] rounded-full flex items-center justify-center z-12">
-                <div className="absolute right-[-1.5px] bottom-1 w-[3px] h-[3px] bg-[#fbc38d] rounded-full" /> {/* Thumb */}
-                <div className="absolute right-[0.5px] bottom-[-1px] w-[2.2px] h-[3px] bg-[#fbc38d] rounded-full -rotate-[15deg]" /> {/* Index */}
-                <div className="absolute right-[1.5px] bottom-[-0.5px] w-[2.2px] h-[3px] bg-[#fbc38d] rounded-full -rotate-[30deg]" /> {/* Middle */}
+              {/* Upper Arm + White Blouse Sleeve */}
+              <div className="w-3 h-[21px] bg-gradient-to-b from-[#fcdcb2] to-[#fbc38d] rounded-t-full border border-amber-900/10 relative">
+                <div className="absolute top-0 inset-x-0 h-[18px] bg-white border-b border-slate-200 rounded-t-full z-11 shadow-2xs" />
               </div>
+
+              {/* Hinged Lower Forearm + Waving Open Hand */}
+              <motion.div
+                variants={
+                  animationStep === "bus-arriving"
+                    ? rightForearmWave
+                    : undefined
+                }
+                animate="animate"
+                style={{ transformOrigin: "top center" }}
+                className="w-3 h-[21px] bg-gradient-to-b from-[#fcdcb2] to-[#fbc38d] rounded-b-full border border-amber-900/10 -mt-[2px] relative"
+              >
+                {/* Right Hand with subtle finger spread */}
+                <div className="absolute bottom-[-1px] left-0 w-3.2 h-3.2 bg-[#fbc38d] rounded-full flex items-center justify-center z-12">
+                  <div className="absolute right-[-1.5px] bottom-1 w-[3px] h-[3px] bg-[#fbc38d] rounded-full" />
+                  <div className="absolute right-[0.5px] bottom-[-1.5px] w-[2.2px] h-[3px] bg-[#fbc38d] rounded-full -rotate-[15deg]" />
+                  <div className="absolute left-[0.5px] bottom-[-1.5px] w-[2.2px] h-[3px] bg-[#fbc38d] rounded-full rotate-[15deg]" />
+                </div>
+              </motion.div>
             </motion.div>
 
-            {/* E. Detailed Human Legs: Calf definitions, knee-high white socks, and buckled Mary-Janes */}
+            {/* E. Articulated Human Legs: Thigh + Hinged Knee/Calf + Knee-High Socks + Mary-Janes */}
             {/* Left Leg */}
             <motion.div
               variants={
@@ -1142,27 +1226,35 @@ export default function AdmissionIntro({ onComplete }: AdmissionIntroProps) {
               }
               animate="animate"
               style={{ transformOrigin: "top center" }}
-              className="absolute left-[5px] top-[102px] w-3 h-11 bg-gradient-to-b from-[#fcdcb2] to-[#fbc38d] rounded-b-md z-5"
+              className="absolute left-[5px] top-[102px] w-3 h-11 z-5"
             >
-              {/* Calf contour shading at knee */}
-              <div className="absolute inset-x-0 top-0.5 h-3 bg-[#e4a86e]/20 rounded-full" />
-              
-              {/* Knee-High Neat White School Socks (uniform requirement) */}
-              <div className="absolute bottom-[3.5px] top-[10px] left-[-1px] right-[-1px] bg-white border-t border-slate-200 z-6 shadow-2xs">
-                {/* Traditional Navy School Stripes at cuffs */}
-                <div className="absolute top-[1px] inset-x-0 h-[0.8px] bg-[#1e3a8a]" />
-                <div className="absolute top-[2px] inset-x-0 h-[0.8px] bg-[#1e3a8a]" />
+              {/* Upper Thigh */}
+              <div className="w-3 h-[20px] bg-gradient-to-b from-[#fcdcb2] to-[#fbc38d] rounded-t-md relative">
+                <div className="absolute inset-x-0 bottom-0 h-2 bg-[#e4a86e]/25 rounded-full" />
               </div>
 
-              {/* Buckled black school shoes (Mary-Janes style) */}
-              <div className="absolute bottom-0 left-[-2px] w-5.5 h-3.5 bg-gradient-to-b from-stone-900 to-black rounded-md shadow-xs border-t border-white/20 flex flex-col justify-between px-[1px] pt-[0.5px] z-7">
-                {/* Silver strap buckle */}
-                <div className="w-1 h-1.5 bg-slate-200 border border-slate-300 rounded-2xs absolute left-[0.5px] top-1 z-10 shadow-3xs" />
-                <div className="w-full flex justify-center">
-                  <div className="w-3.5 h-[1.2px] bg-stone-850 rounded-full" />
+              {/* Hinged Lower Leg (Knee -> Sock -> Shoe) */}
+              <motion.div
+                variants={animationStep === "walking" ? kneeBendLeft : undefined}
+                animate="animate"
+                style={{ transformOrigin: "top center" }}
+                className="w-3 h-[26px] -mt-[2px] relative"
+              >
+                <div className="w-3 h-[24px] bg-gradient-to-b from-[#fcdcb2] to-[#fbc38d] rounded-b-md" />
+                {/* Knee-High White School Socks */}
+                <div className="absolute bottom-[3.5px] top-[3px] left-[-1px] right-[-1px] bg-white border-t border-slate-200 z-6 shadow-2xs">
+                  <div className="absolute top-[1px] inset-x-0 h-[0.8px] bg-[#1e3a8a]" />
+                  <div className="absolute top-[2px] inset-x-0 h-[0.8px] bg-[#1e3a8a]" />
                 </div>
-                <div className="w-full h-1.5 bg-[#111] rounded-b-md" />
-              </div>
+                {/* Buckled black school shoes */}
+                <div className="absolute bottom-0 left-[-2px] w-5.5 h-3.5 bg-gradient-to-b from-stone-900 to-black rounded-md shadow-xs border-t border-white/20 flex flex-col justify-between px-[1px] pt-[0.5px] z-7">
+                  <div className="w-1 h-1.5 bg-slate-200 border border-slate-300 rounded-2xs absolute left-[0.5px] top-1 z-10 shadow-3xs" />
+                  <div className="w-full flex justify-center">
+                    <div className="w-3.5 h-[1.2px] bg-stone-850 rounded-full" />
+                  </div>
+                  <div className="w-full h-1.5 bg-[#111] rounded-b-md" />
+                </div>
+              </motion.div>
             </motion.div>
 
             {/* Right Leg */}
@@ -1178,49 +1270,57 @@ export default function AdmissionIntro({ onComplete }: AdmissionIntroProps) {
               }
               animate="animate"
               style={{ transformOrigin: "top center" }}
-              className="absolute right-[5px] top-[102px] w-3 h-11 bg-gradient-to-b from-[#fcdcb2] to-[#fbc38d] rounded-b-md z-5"
+              className="absolute right-[5px] top-[102px] w-3 h-11 z-5"
             >
-              {/* Calf contour shading at knee */}
-              <div className="absolute inset-x-0 top-0.5 h-3 bg-[#e4a86e]/20 rounded-full" />
-              
-              {/* Knee-High Neat White School Socks (uniform requirement) */}
-              <div className="absolute bottom-[3.5px] top-[10px] left-[-1px] right-[-1px] bg-white border-t border-slate-200 z-6 shadow-2xs">
-                {/* Traditional Navy School Stripes at cuffs */}
-                <div className="absolute top-[1px] inset-x-0 h-[0.8px] bg-[#1e3a8a]" />
-                <div className="absolute top-[2px] inset-x-0 h-[0.8px] bg-[#1e3a8a]" />
+              {/* Upper Thigh */}
+              <div className="w-3 h-[20px] bg-gradient-to-b from-[#fcdcb2] to-[#fbc38d] rounded-t-md relative">
+                <div className="absolute inset-x-0 bottom-0 h-2 bg-[#e4a86e]/25 rounded-full" />
               </div>
 
-              {/* Buckled black school shoes */}
-              <div className="absolute bottom-0 left-[-1.5px] w-5.5 h-3.5 bg-gradient-to-b from-stone-900 to-black rounded-md shadow-xs border-t border-white/20 flex flex-col justify-between px-[1px] pt-[0.5px] z-7">
-                <div className="w-1 h-1.5 bg-slate-200 border border-slate-300 rounded-2xs absolute right-[0.5px] top-1 z-10 shadow-3xs" />
-                <div className="w-full flex justify-center">
-                  <div className="w-3.5 h-[1.2px] bg-stone-850 rounded-full" />
+              {/* Hinged Lower Leg (Knee -> Sock -> Shoe) */}
+              <motion.div
+                variants={animationStep === "walking" ? kneeBendRight : undefined}
+                animate="animate"
+                style={{ transformOrigin: "top center" }}
+                className="w-3 h-[26px] -mt-[2px] relative"
+              >
+                <div className="w-3 h-[24px] bg-gradient-to-b from-[#fcdcb2] to-[#fbc38d] rounded-b-md" />
+                {/* Knee-High White School Socks */}
+                <div className="absolute bottom-[3.5px] top-[3px] left-[-1px] right-[-1px] bg-white border-t border-slate-200 z-6 shadow-2xs">
+                  <div className="absolute top-[1px] inset-x-0 h-[0.8px] bg-[#1e3a8a]" />
+                  <div className="absolute top-[2px] inset-x-0 h-[0.8px] bg-[#1e3a8a]" />
                 </div>
-                <div className="w-full h-1.5 bg-[#111] rounded-b-md" />
-              </div>
+                {/* Buckled black school shoes */}
+                <div className="absolute bottom-0 left-[-1.5px] w-5.5 h-3.5 bg-gradient-to-b from-stone-900 to-black rounded-md shadow-xs border-t border-white/20 flex flex-col justify-between px-[1px] pt-[0.5px] z-7">
+                  <div className="w-1 h-1.5 bg-slate-200 border border-slate-300 rounded-2xs absolute right-[0.5px] top-1 z-10 shadow-3xs" />
+                  <div className="w-full flex justify-center">
+                    <div className="w-3.5 h-[1.2px] bg-stone-850 rounded-full" />
+                  </div>
+                  <div className="w-full h-1.5 bg-[#111] rounded-b-md" />
+                </div>
+              </motion.div>
             </motion.div>
-
 
           </motion.div>
         </motion.div>
 
 
-        {/* ---------------- 2. THE YELLOW SCHOOL BUS ---------------- */}
+        {/* ---------------- 2. ENLARGED BRANDED SCHOOL BUS ---------------- */}
         <motion.div
           initial={{ x: "700px" }}
           animate={
             animationStep === "walking" || animationStep === "waiting"
               ? { x: "700px" }
               : animationStep === "bus-arriving" || animationStep === "climbing"
-              ? { x: "20px" }
+              ? { x: "12px" }
               : { x: "-700px" }
           }
           transition={
             animationStep === "bus-arriving"
-              ? { duration: 2.5, ease: "easeOut" }
+              ? { duration: 2.7, ease: "easeOut" }
               : animationStep === "bus-departing"
-              ? { duration: 2.5, ease: "easeIn" }
-              : { duration: 0.3 }
+              ? { duration: 2.7, ease: "easeIn" }
+              : { duration: 0.35 }
           }
           className="absolute bottom-[8px] z-18 flex flex-col items-center select-none"
         >
@@ -1229,13 +1329,13 @@ export default function AdmissionIntro({ onComplete }: AdmissionIntroProps) {
             animate={
               animationStep === "bus-arriving"
                 ? {
-                    y: [0, -6, 2, -2, 0], // Settling shock bounce when arriving
-                    rotate: [0, -1.5, 0.5, -0.2, 0],
+                    y: [0, -5, 2, -2, 0],
+                    rotate: [0, -1.2, 0.4, -0.2, 0],
                   }
                 : animationStep === "climbing"
                 ? {
-                    y: [0, 4, 3, 4, 0], // Sinks down slightly under weight of boarding student, then sways up
-                    rotate: [0, 1.2, 0.8, 1.2, 0], // Tilts toward the right side door where student climbs!
+                    y: [0, 3.5, 2.5, 3.5, 0],
+                    rotate: [0, 1.0, 0.7, 1.0, 0],
                   }
                 : animationStep === "bus-departing"
                 ? {
@@ -1246,186 +1346,149 @@ export default function AdmissionIntro({ onComplete }: AdmissionIntroProps) {
             }
             transition={
               animationStep === "bus-arriving"
-                ? { delay: 1.8, duration: 0.9, ease: "easeOut" }
+                ? { delay: 1.9, duration: 0.9, ease: "easeOut" }
                 : animationStep === "climbing"
-                ? { delay: 0.1, duration: 1.4, ease: "easeInOut" }
-                : { duration: 0.5 }
+                ? { delay: 0.15, duration: 1.75, ease: "easeInOut" }
+                : { duration: 0.55 }
             }
-            className="relative w-44 h-24 bg-transparent rounded-2xl border-2 border-amber-600/30 flex flex-col justify-between overflow-hidden shadow-xl"
+            className="relative w-[236px] sm:w-[272px] h-[112px] sm:h-[120px] bg-transparent rounded-2xl border-2 border-amber-600/30 flex flex-col justify-between overflow-hidden shadow-xl"
           >
-            {/* Split Yellow Bus Body Panels (creates a hollow transparent door cutout) */}
-            {/* Left Main Body Panel */}
-            <div className="absolute left-0 top-0 bottom-0 right-[36px] bg-gradient-to-b from-amber-400 via-yellow-400 to-amber-500 rounded-l-xl z-0" />
-            {/* Right Side Panel */}
+            {/* Split Yellow Bus Body Panels (creates a clean transparent door cutout at right-3 w-[30px]) */}
+            <div className="absolute left-0 top-0 bottom-0 right-[42px] bg-gradient-to-b from-amber-400 via-yellow-400 to-amber-500 rounded-l-xl z-0" />
             <div className="absolute right-0 top-0 bottom-0 w-3 bg-gradient-to-b from-amber-400 via-yellow-400 to-amber-500 rounded-r-xl z-0" />
-            {/* Top Header Panel above the Door */}
-            <div className="absolute left-[140px] right-[12px] top-0 h-[38px] bg-gradient-to-b from-amber-400 via-yellow-400 to-amber-500 z-0" />
+            <div className="absolute right-[12px] w-[30px] top-0 h-[48px] bg-gradient-to-b from-amber-400 via-yellow-400 to-amber-500 z-0" />
+
             {/* Front Side Mirror protruding from left edge */}
             <div className="absolute top-4 left-[-6px] z-25 flex flex-col items-end">
-              {/* Mirror metal bracket arm */}
               <div className="w-[7px] h-[1.5px] bg-slate-500 rounded-full" />
-              {/* Rectangular mirror plate */}
               <div className="w-[4px] h-[12px] bg-gradient-to-b from-slate-400 to-slate-600 rounded-xs border-[0.5px] border-slate-700/50 flex items-center justify-center">
-                {/* Shiny silver mirror glass highlight */}
                 <div className="w-[1.8px] h-[10px] bg-sky-200/95 rounded-3xs shadow-inner" />
               </div>
             </div>
 
             {/* Top Roof Marker Lights */}
-            <div className="absolute top-[-1px] left-3 w-1.5 h-[3px] bg-amber-400 rounded-b-sm shadow-[0_0_3px_#fbbf24]" />
-            <div className="absolute top-[-1px] right-3 w-1.5 h-[3px] bg-red-500 rounded-b-sm shadow-[0_0_3px_#f87171]" />
+            <div className="absolute top-[-1px] left-4 w-2 h-[3px] bg-amber-400 rounded-b-sm shadow-[0_0_3px_#fbbf24]" />
+            <div className="absolute top-[-1px] right-4 w-2 h-[3px] bg-red-500 rounded-b-sm shadow-[0_0_3px_#f87171]" />
 
-            {/* Subtle metal panel seam division lines across the bus side */}
-            <div className="absolute inset-y-0 left-[52px] w-[1px] bg-amber-600/20 z-5" />
-            <div className="absolute inset-y-0 left-[110px] w-[1px] bg-amber-600/20 z-5" />
+            {/* Subtle metal panel seam division lines */}
+            <div className="absolute inset-y-0 left-[68px] w-[1px] bg-amber-600/20 z-5" />
+            <div className="absolute inset-y-0 left-[146px] w-[1px] bg-amber-600/20 z-5" />
 
-            {/* Header with warning lights */}
-            <div className="w-full bg-[#1e293b] py-0.5 px-3 flex justify-between items-center text-[7px] font-black text-amber-400 tracking-widest border-b border-amber-500/20 font-mono">
-              <span>★ SCHOOL BUS ★</span>
+            {/* Top Header Strip with warning lights */}
+            <div className="w-full bg-[#1e293b] py-0.5 px-3 flex justify-between items-center text-[7.5px] sm:text-[8px] font-black text-amber-400 tracking-widest border-b border-amber-500/25 font-mono z-10">
+              <span>★ SHIKSHANTAR SCHOOL BUS ★</span>
               <div className="flex gap-1.5">
                 <div className="w-1.5 h-1.5 bg-red-500 rounded-full shadow-[0_0_4px_#ef4444]" />
                 <div className="w-1.5 h-1.5 bg-amber-400 rounded-full shadow-[0_0_4px_#f59e0b]" />
               </div>
             </div>
 
-            {/* Windows row with fully detailed waving students */}
-            <div className="flex justify-around px-3 mt-1.5 z-10">
+            {/* Windows row with friendly waving students */}
+            <div className="flex justify-around px-3 pr-11 mt-1.5 z-10">
               {/* Driver Window */}
-              <div className="w-9 h-7 bg-gradient-to-b from-slate-950 to-slate-900 rounded-md border border-amber-400/20 relative overflow-hidden flex items-end justify-center">
-                <div className="w-5 h-5 bg-slate-400/30 rounded-full relative bottom-[-2px] border border-white/5" />
-                <div className="absolute top-1 left-1 w-2 h-2 bg-sky-300/10 rounded-sm filter blur-[0.5px]" />
-                {/* Windshield wiper line */}
-                <div className="absolute bottom-[2px] left-[1px] w-4 h-[1px] bg-slate-700 origin-bottom-left rotate-[35deg]" />
+              <div className="w-11 sm:w-12 h-8 bg-gradient-to-b from-slate-950 to-slate-900 rounded-md border border-amber-400/25 relative overflow-hidden flex items-end justify-center">
+                <div className="w-5.5 h-5.5 bg-slate-400/30 rounded-full relative bottom-[-2px] border border-white/5" />
+                <div className="absolute top-1 left-1 w-2.5 h-2.5 bg-sky-300/10 rounded-sm filter blur-[0.5px]" />
+                <div className="absolute bottom-[2px] left-[2px] w-4 h-[1px] bg-slate-700 origin-bottom-left rotate-[35deg]" />
               </div>
 
-              {/* Passenger Window 1 - Detailed Boy Student */}
-              <div className="w-9 h-7 bg-gradient-to-b from-slate-950 to-slate-900 rounded-md border border-amber-400/20 relative overflow-hidden flex items-end justify-center">
-                {/* Shiny glass reflections */}
-                <div className="absolute top-0 right-0 w-8 h-8 bg-white/10 rotate-45 translate-x-3 -translate-y-3 pointer-events-none z-10" />
-                <div className="absolute top-[2px] left-[2px] w-2.5 h-1.5 bg-white/5 rounded-full filter blur-[0.5px] pointer-events-none z-10" />
-                
-                {/* Detailed Boy Student */}
-                <div className="relative flex flex-col items-center bottom-[-2px] z-5 scale-90">
-                  {/* Curly Hair */}
+              {/* Passenger Window 1 - Waving Boy Student */}
+              <div className="w-11 sm:w-12 h-8 bg-gradient-to-b from-slate-950 to-slate-900 rounded-md border border-amber-400/25 relative overflow-hidden flex items-end justify-center">
+                <div className="absolute top-0 right-0 w-9 h-9 bg-white/10 rotate-45 translate-x-3 -translate-y-3 pointer-events-none z-10" />
+                <div className="relative flex flex-col items-center bottom-[-2px] z-5 scale-95">
                   <div className="absolute top-[-4px] w-5 h-4 bg-gradient-to-b from-[#2d1b0f] to-[#120a05] rounded-full" />
-                  <div className="absolute top-[-5px] left-[1px] w-2 h-2 bg-[#2d1b0f] rounded-full" />
-                  <div className="absolute top-[-5px] right-[1px] w-2 h-2 bg-[#2d1b0f] rounded-full" />
-                  
-                  {/* Face */}
                   <div className="w-[18px] h-[20px] bg-gradient-to-b from-[#fcdcb2] to-[#fbc38d] rounded-full relative border border-amber-900/10 flex items-center justify-center">
-                    {/* Tiny eyes */}
                     <div className="absolute top-[6px] left-[3px] w-1.2 h-1.5 bg-[#0a0502] rounded-full">
                       <div className="w-[0.5px] h-[0.5px] bg-white rounded-full absolute top-[0.2px] right-[0.2px]" />
                     </div>
                     <div className="absolute top-[6px] right-[3px] w-1.2 h-1.5 bg-[#0a0502] rounded-full">
                       <div className="w-[0.5px] h-[0.5px] bg-white rounded-full absolute top-[0.2px] right-[0.2px]" />
                     </div>
-                    {/* Smiling Mouth */}
-                    <div className="absolute bottom-[3px] w-2 h-1 border-b-2 border-amber-950/40 rounded-b-full" />
+                    <div className="absolute bottom-[3px] w-2.5 h-1 border-b-2 border-amber-950/45 rounded-b-full" />
                   </div>
-                  {/* Shirt collar */}
                   <div className="w-4 h-2 bg-[#ea580c] rounded-b-xs border-t border-white/20 flex justify-around px-[1px]">
                     <div className="w-1.5 h-1 bg-white rounded-b-full" />
                     <div className="w-1.5 h-1 bg-white rounded-b-full" />
                   </div>
                 </div>
 
-                {/* Highly Realistic Animated Waving Arm/Hand (waves to the boarding girl!) */}
                 {(animationStep === "bus-arriving" || animationStep === "climbing" || animationStep === "waiting") && (
                   <motion.div
                     variants={windowStudentWave1}
                     animate="animate"
                     style={{ transformOrigin: "bottom center" }}
-                    className="absolute right-[1px] bottom-[2px] w-1.8 h-[13px] bg-gradient-to-b from-[#fcdcb2] to-[#fbc38d] rounded-full z-15 border border-amber-900/10 flex items-start justify-center"
+                    className="absolute right-[2px] bottom-[3px] w-1.8 h-[11px] bg-gradient-to-b from-[#fcdcb2] to-[#fbc38d] rounded-full z-15 border border-amber-900/10 flex items-start justify-center"
                   >
-                    {/* Hand with tiny fingers waving high! */}
-                    <div className="absolute top-[-1px] w-2.5 h-2.5 bg-[#fbc38d] rounded-full flex items-center justify-center">
-                      <div className="w-1 h-1.5 bg-[#ea580c]/50 rounded-full absolute bottom-[-1.5px]" />
-                    </div>
+                    <div className="absolute top-[-1.5px] w-2.5 h-2.5 bg-[#fbc38d] rounded-full" />
                   </motion.div>
                 )}
               </div>
 
-              {/* Passenger Window 2 - Detailed Girl Student */}
-              <div className="w-9 h-7 bg-gradient-to-b from-slate-950 to-slate-900 rounded-md border border-amber-400/20 relative overflow-hidden flex items-end justify-center">
-                {/* Shiny glass reflections */}
-                <div className="absolute top-0 right-0 w-8 h-8 bg-white/10 rotate-45 translate-x-3 -translate-y-3 pointer-events-none z-10" />
-                <div className="absolute top-[2px] left-[2px] w-2.5 h-1.5 bg-white/5 rounded-full filter blur-[0.5px] pointer-events-none z-10" />
-                
-                {/* Detailed Girl Student */}
-                <div className="relative flex flex-col items-center bottom-[-2px] z-5 scale-90">
-                  {/* Hair buns */}
+              {/* Passenger Window 2 - Waving Girl Student */}
+              <div className="w-11 sm:w-12 h-8 bg-gradient-to-b from-slate-950 to-slate-900 rounded-md border border-amber-400/25 relative overflow-hidden flex items-end justify-center">
+                <div className="absolute top-0 right-0 w-9 h-9 bg-white/10 rotate-45 translate-x-3 -translate-y-3 pointer-events-none z-10" />
+                <div className="relative flex flex-col items-center bottom-[-2px] z-5 scale-95">
                   <div className="absolute top-[-4px] left-[-2px] w-2.5 h-2.5 bg-[#3f2314] rounded-full" />
                   <div className="absolute top-[-4px] right-[-2px] w-2.5 h-2.5 bg-[#3f2314] rounded-full" />
                   <div className="absolute top-[-3px] w-[19px] h-[13px] bg-gradient-to-b from-[#3f2314] to-[#1e1008] rounded-full" />
-                  
-                  {/* Face */}
-                  <div className="w-[18px] h-[20px] bg-gradient-to-b from-[#ffedd5] to-[#fdbb2d]/25 bg-[#fed7aa] rounded-full relative border border-amber-900/10 flex items-center justify-center">
-                    {/* Pink cheeks */}
+                  <div className="w-[18px] h-[20px] bg-gradient-to-b from-[#ffedd5] to-[#fed7aa] rounded-full relative border border-amber-900/10 flex items-center justify-center">
                     <div className="absolute bottom-[4px] left-[1px] w-1 h-[5px] bg-rose-400/40 rounded-full" />
                     <div className="absolute bottom-[4px] right-[1px] w-1 h-[5px] bg-rose-400/40 rounded-full" />
-                    {/* Eyes */}
                     <div className="absolute top-[6px] left-[3px] w-1.2 h-1.5 bg-[#0a0502] rounded-full">
                       <div className="w-[0.5px] h-[0.5px] bg-white rounded-full absolute top-[0.2px] right-[0.2px]" />
                     </div>
                     <div className="absolute top-[6px] right-[3px] w-1.2 h-1.5 bg-[#0a0502] rounded-full">
                       <div className="w-[0.5px] h-[0.5px] bg-white rounded-full absolute top-[0.2px] right-[0.2px]" />
                     </div>
-                    {/* Cute open mouth */}
                     <div className="absolute bottom-[3px] w-2 h-1 bg-[#751111] rounded-b-full" />
                   </div>
-                  {/* Pink collar dress */}
                   <div className="w-4 h-2 bg-[#db2777] rounded-b-xs border-t border-white/20 flex justify-around px-[1px]">
                     <div className="w-1.5 h-1 bg-white rounded-b-full" />
                     <div className="w-1.5 h-1 bg-white rounded-b-full" />
                   </div>
                 </div>
 
-                {/* Highly Realistic Animated Waving Arm/Hand */}
                 {(animationStep === "bus-arriving" || animationStep === "climbing" || animationStep === "waiting") && (
                   <motion.div
                     variants={windowStudentWave2}
                     animate="animate"
                     style={{ transformOrigin: "bottom center" }}
-                    className="absolute left-[1px] bottom-[2px] w-1.8 h-[13px] bg-gradient-to-b from-[#ffedd5] to-[#fed7aa] rounded-full z-15 border border-amber-900/10 flex items-start justify-center"
+                    className="absolute left-[2px] bottom-[3px] w-1.8 h-[11px] bg-gradient-to-b from-[#ffedd5] to-[#fed7aa] rounded-full z-15 border border-amber-900/10 flex items-start justify-center"
                   >
-                    {/* Hand waving high! */}
-                    <div className="absolute top-[-1px] w-2.5 h-2.5 bg-[#fed7aa] rounded-full flex items-center justify-center" />
+                    <div className="absolute top-[-1.5px] w-2.5 h-2.5 bg-[#fed7aa] rounded-full" />
                   </motion.div>
                 )}
               </div>
             </div>
 
-            {/* Side Branding Band with detailed lettering */}
-            <div className="w-full h-4 bg-[#1e293b] my-1 flex items-center px-3 border-y border-amber-500/15 z-10">
-              <span className="text-[7.5px] font-extrabold tracking-[0.16em] text-yellow-400 font-sans mx-auto">
+            {/* Side Branding Band with Official School Logo & Bold Larger School Name */}
+            <div className="w-full h-6 sm:h-7 bg-[#0F2C4C] my-0.5 flex items-center justify-center gap-2 px-2.5 pr-11 border-y border-amber-400/40 z-10 shadow-inner">
+              <div className="w-5 h-5 sm:w-5.5 sm:h-5.5 rounded-full bg-white p-[1.5px] ring-1 ring-amber-400 shrink-0 shadow-xs overflow-hidden flex items-center justify-center">
+                <SchoolLogoMark className="w-full h-full object-contain" />
+              </div>
+              <span className="text-[9.5px] sm:text-[11px] font-black tracking-[0.1em] text-yellow-300 font-sans whitespace-nowrap drop-shadow-xs">
                 SHIKSHANTAR ACADEMY
               </span>
             </div>
 
             {/* Bumper with Headlights and Grille lines */}
-            <div className="w-full h-3 bg-gradient-to-r from-slate-700 via-slate-800 to-slate-900 flex justify-between items-center px-3 z-10 border-t border-slate-600/30">
-              {/* Left headlight (Glows yellow/gold lens) */}
-              <div className="w-3.5 h-2 bg-yellow-100 rounded-sm shadow-[0_0_12px_rgba(253,224,71,0.9)] border-r border-white/35 flex items-center justify-center">
-                {/* Bulb node */}
+            <div className="w-full h-3.5 bg-gradient-to-r from-slate-700 via-slate-800 to-slate-900 flex justify-between items-center px-3 z-10 border-t border-slate-600/30">
+              <div className="w-4 h-2 bg-yellow-100 rounded-sm shadow-[0_0_12px_rgba(253,224,71,0.9)] border-r border-white/35 flex items-center justify-center">
                 <div className="w-1.5 h-1 bg-white rounded-full" />
               </div>
-              {/* Rear tail-lights */}
-              <div className="w-2.5 h-1.5 bg-rose-600 rounded-sm shadow-[0_0_4px_rgba(244,63,94,0.5)]" />
+              <div className="w-3 h-1.5 bg-rose-600 rounded-sm shadow-[0_0_4px_rgba(244,63,94,0.5)]" />
             </div>
 
             {/* Interactive Automatic Door (Slides open during "climbing" step) */}
-            <div className="absolute right-3 bottom-0.5 w-6 h-14 bg-slate-900/40 border border-amber-500/30 rounded-sm overflow-hidden z-12">
-              {/* Left sliding door panel */}
+            <div className="absolute right-3 bottom-0.5 w-[30px] h-[62px] bg-slate-900/40 border border-amber-500/35 rounded-sm overflow-hidden z-12">
               <motion.div 
                 animate={animationStep === "climbing" ? { x: "-100%" } : { x: "0%" }}
-                transition={{ duration: 0.5, ease: "easeInOut" }}
+                transition={{ duration: 0.4, ease: "easeInOut" }}
                 className="absolute left-0 top-0 bottom-0 w-1/2 bg-[#1e293b] border-r border-amber-500/20 shadow-inner"
               />
-              {/* Right sliding door panel */}
               <motion.div 
                 animate={animationStep === "climbing" ? { x: "100%" } : { x: "0%" }}
-                transition={{ duration: 0.5, ease: "easeInOut" }}
+                transition={{ duration: 0.4, ease: "easeInOut" }}
                 className="absolute right-0 top-0 bottom-0 w-1/2 bg-[#1e293b] border-l border-amber-500/20 shadow-inner"
               />
             </div>

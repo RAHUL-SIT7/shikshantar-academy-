@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
+import { useSearchParams } from 'react-router-dom';
 import { Helmet } from 'react-helmet-async';
 import { Upload, Link as LinkIcon, Image as ImageIcon, Trash2, CheckCircle, Circle, X, Eye, Video, Layers, Calendar, Users, Camera, Play, Grid, Coffee, Heart, RotateCw, StickyNote, Pin, Palette, Check, Plus, Volume2, VolumeX, Sun, Moon, Wind, Trees } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
@@ -959,7 +960,25 @@ function NatureBoard({
 }
 
 export default function Gallery() {
-  const [activeTab, setActiveTab] = useState<'teachers' | 'batches' | 'events'>('batches');
+  const [searchParams, setSearchParams] = useSearchParams();
+  const initialTabParam = searchParams.get('tab');
+  const resolvedInitialTab: 'teachers' | 'batches' | 'events' =
+    initialTabParam === 'teachers' || initialTabParam === 'events' || initialTabParam === 'batches'
+      ? initialTabParam
+      : 'batches';
+  const [activeTab, setActiveTabState] = useState<'teachers' | 'batches' | 'events'>(resolvedInitialTab);
+
+  useEffect(() => {
+    const tabParam = searchParams.get('tab');
+    if (tabParam === 'teachers' || tabParam === 'events' || tabParam === 'batches') {
+      setActiveTabState(tabParam);
+    }
+  }, [searchParams]);
+
+  const setActiveTab = (tab: 'teachers' | 'batches' | 'events') => {
+    setActiveTabState(tab);
+    setSearchParams({ tab }, { replace: true });
+  };
   const [viewMode, setViewMode] = useState<'grid' | 'nature'>('grid');
   const [isMobile, setIsMobile] = useState(false);
 

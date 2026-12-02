@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from "react";
 import { createPortal } from "react-dom";
 import { formatBSDate, getBSYearMonthDate, formatBSDateYMD } from "../lib/nepaliDate";
+import { AnimatedSideStarAccent, CodedExcellenceEmblem, computeAcademicExcellenceMetrics } from "../components/common/AcademicExcellenceBadge";
 import {
   ArrowRight,
   BookOpen,
@@ -330,6 +331,9 @@ export default function Home() {
     statsPassRate: "90%+",
     statsLevelRange: "PG — Class 10",
     statsEstYear: "2072 B.S.",
+    excellenceYearsOverride: "",
+    showExcellenceBadge: "true",
+    excellenceSubtitle: "A Decade+ of Academic Trust",
 
     // Slide 1
     slide1Image: principalImg,
@@ -2734,44 +2738,54 @@ export default function Home() {
         </script>
       </Helmet>
 
-      {/* 0. Mobile Top Excellence Banner: Rendered on small screens (< md) above Notice Update as requested */}
-      <div className="md:hidden w-full bg-gradient-to-r from-[#071D33] via-[#0d2a45] to-[#071D33] border-b border-[#F0A500]/30 px-3 py-2 flex items-center justify-between gap-2 shadow-md relative z-30 select-none">
-        <div className="flex items-center gap-2.5 min-w-0 flex-1">
-          <div className="relative shrink-0">
-            <div className="absolute inset-0 rounded-full bg-[#F0A500]/30 blur-xs scale-110 pointer-events-none" />
-            <img 
-              src="/assets/11_years_excellence_badge.png" 
-              alt="11 Years of Excellence" 
-              className="w-11 h-11 object-contain relative z-10 drop-shadow-[0_2px_8px_rgba(240,165,0,0.5)] select-none"
-              onError={(e) => {
-                const target = e.currentTarget;
-                if (!target.src.includes('image_3638013e.png')) {
-                  target.src = '/assets/aistudio/image_3638013e.png';
-                }
-              }}
+      {/* 0. Mobile Top Excellence Banner: Rendered on small screens (< md) above Notice Update in exact same position with Coded Animated Emblem */}
+      {content.showExcellenceBadge !== "false" && (() => {
+        const excellenceMetrics = computeAcademicExcellenceMetrics({
+          statsEstYear: content.statsEstYear,
+          excellenceYearsOverride: content.excellenceYearsOverride,
+        });
+        const mobileSubtitle = (content.excellenceSubtitle || "").trim() || "A Decade+ of Academic Trust";
+        return (
+          <div className="md:hidden w-full bg-gradient-to-r from-[#06182B] via-[#0E3358] to-[#06182B] border-b border-[#F0A500]/40 px-3 py-2.5 flex items-center justify-between gap-2 shadow-md relative z-30 select-none overflow-hidden">
+            {/* Soft golden backlight behind text */}
+            <div
+              className="absolute inset-y-1 left-12 right-20 bg-gradient-to-r from-amber-400/18 via-yellow-300/14 to-transparent blur-md pointer-events-none"
+              aria-hidden="true"
             />
-          </div>
-          <div className="min-w-0 flex-1">
-            <div className="text-xs font-black tracking-wide uppercase text-[#F0A500] font-display leading-tight">
-              11 Years of Excellence
+            {/* Animated flashlight shimmer sweep */}
+            <div className="absolute inset-0 overflow-hidden pointer-events-none">
+              <motion.div
+                animate={{ x: ["-120%", "220%"] }}
+                transition={{ duration: 4.2, repeat: Infinity, ease: "easeInOut", repeatDelay: 1.5 }}
+                className="w-1/3 h-full bg-gradient-to-r from-transparent via-amber-100/20 to-transparent -skew-x-12"
+              />
             </div>
-            <div className="flex items-center gap-1.5 flex-wrap mt-0.5">
-              <span className="text-[9.5px] px-1.5 py-0.5 rounded bg-[#F0A500]/20 text-[#F0A500] border border-[#F0A500]/40 font-mono font-bold leading-none shrink-0">
-                2072–2083 B.S.
-              </span>
-              <span className="text-[10px] text-slate-200 font-sans leading-tight">
-                A Decade+ of Academic Trust
-              </span>
+
+            <div className="flex items-center gap-2.5 min-w-0 flex-1 relative z-10">
+              <CodedExcellenceEmblem years={excellenceMetrics.yearsOfExcellence} size="md" />
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5">
+                  <AnimatedSideStarAccent />
+                  <span className="text-[13px] sm:text-[14.5px] font-black tracking-wide text-transparent bg-clip-text bg-gradient-to-r from-[#FFFBEB] via-[#FFE082] to-[#FBBF24] drop-shadow-[0_1px_3px_rgba(0,0,0,0.85)] font-display leading-tight">
+                    {excellenceMetrics.yearsOfExcellence} Years of Academic Excellence
+                  </span>
+                </div>
+                <div className="mt-0.5 pl-0.5">
+                  <span className="text-[10.5px] text-sky-100/95 font-sans font-medium leading-tight block">
+                    {mobileSubtitle}
+                  </span>
+                </div>
+              </div>
             </div>
+            <Link
+              to="/about"
+              className="relative z-10 shrink-0 bg-[#F0A500] hover:bg-[#D4900A] text-slate-950 font-bold text-[10.5px] px-2.5 py-1.5 rounded-md transition-all shadow-sm active:scale-95 whitespace-nowrap"
+            >
+              Our Story
+            </Link>
           </div>
-        </div>
-        <Link
-          to="/about"
-          className="shrink-0 bg-[#F0A500] hover:bg-[#D4900A] text-slate-950 font-bold text-[10.5px] px-2.5 py-1.5 rounded-md transition-all shadow-sm active:scale-95 whitespace-nowrap"
-        >
-          Our Story
-        </Link>
-      </div>
+        );
+      })()}
 
       {/* 1. Notice Announcement Ticker */}
       {(content.announcement || true) && (content.isNoticeEnabled !== false || isAdmin) && (
@@ -2811,6 +2825,10 @@ export default function Home() {
         <div className="absolute inset-0 bg-gradient-to-r from-[#040e18] via-[#092238] to-[#040e18] opacity-95"></div>
 
         {(() => {
+          const heroExcellenceMetrics = computeAcademicExcellenceMetrics({
+            statsEstYear: content.statsEstYear,
+            excellenceYearsOverride: content.excellenceYearsOverride,
+          });
           const heroSlides = [
             {
               id: 0,
@@ -2853,9 +2871,9 @@ export default function Home() {
               tabLabel: "School Legacy",
               category: "Bastipur, Siraha",
               image: logoImage,
-              badge: "Serving Since 2072 B.S. • 11 Years",
-              title: "11 Years of Academic Excellence in Karjanha",
-              desc: "Serving families in Bastipur and nearby villages since 2072 B.S. with caring teachers, safe school bus service, and 100% pass results in SEE exams.",
+              badge: `Serving Since ${heroExcellenceMetrics.estYear} B.S. • ${heroExcellenceMetrics.yearsOfExcellence} Years`,
+              title: `${heroExcellenceMetrics.yearsOfExcellence} Years of Academic Excellence in Karjanha`,
+              desc: `Serving families in Bastipur and nearby villages since ${heroExcellenceMetrics.estYear} B.S. with caring teachers, safe school bus service, and 100% pass results in SEE exams.`,
               link: "/about",
               cta: "Read Our Story",
               secondaryLink: "/contact",
@@ -2863,7 +2881,7 @@ export default function Home() {
               isLogoSlide: true,
               objectPosition: "object-center",
               cardTitle: "Shikshantar Academy",
-              cardSubtitle: "Estd. 2072 B.S. • Bastipur, Siraha"
+              cardSubtitle: `Estd. ${heroExcellenceMetrics.estYear} B.S. • Bastipur, Siraha`
             }
           ];
 
@@ -2871,38 +2889,6 @@ export default function Home() {
 
           return (
             <div className="relative md:absolute md:inset-0 w-full md:h-full flex flex-col md:flex-row">
-              {/* 11 Years of Excellence Badge Emblem - Centered precisely on the top dividing seam between left & right columns on Tablet & Desktop */}
-              <div className="hidden md:flex absolute top-2.5 lg:top-4 z-40 left-[48%] lg:left-[44%] xl:left-[42%] -translate-x-1/2 flex-col items-center pointer-events-auto">
-                <Link
-                  to="/about"
-                  title="11 Years of Academic Excellence (2072–2083 B.S.) • Shikshantar Academy"
-                  className="group relative flex flex-col items-center focus:outline-hidden"
-                >
-                  {/* Ambient golden aura behind emblem */}
-                  <div className="absolute inset-0 rounded-full bg-gradient-to-tr from-[#F0A500]/40 via-amber-300/30 to-[#F0A500]/10 blur-md scale-110 pointer-events-none group-hover:blur-xl group-hover:scale-130 transition-all duration-300" />
-                  
-                  <motion.img 
-                    initial={{ scale: 0.85, opacity: 0, y: -8 }}
-                    animate={{ scale: 1, opacity: 1, y: 0 }}
-                    transition={{ duration: 0.5, delay: 0.15 }}
-                    whileHover={{ scale: 1.08, rotate: [0, -2, 2, 0] }}
-                    src="/assets/11_years_excellence_badge.png" 
-                    alt="11 Years of Academic Excellence - Shikshantar Academy"
-                    className="w-16 h-16 md:w-20 md:h-20 lg:w-24 lg:h-24 xl:w-28 xl:h-28 object-contain relative z-10 drop-shadow-[0_8px_22px_rgba(0,0,0,0.65)] select-none filter contrast-105"
-                    onError={(e) => {
-                      const target = e.currentTarget;
-                      if (!target.src.includes('image_3638013e.png')) {
-                        target.src = '/assets/aistudio/image_3638013e.png';
-                      }
-                    }}
-                  />
-                  {/* Subtle elegant badge pill underneath on hover */}
-                  <span className="opacity-0 group-hover:opacity-100 transition-all duration-200 -mt-1 text-[9px] font-black uppercase tracking-widest text-[#F0A500] bg-[#071D33]/90 border border-[#F0A500]/50 px-2.5 py-0.5 rounded-full shadow-lg whitespace-nowrap z-20 pointer-events-none">
-                    2072–2083 B.S.
-                  </span>
-                </Link>
-              </div>
-
               {/* Left Column: Dignified Academic Editorial Panel (positioned below photo on mobile for clean uncrowded reading) */}
               <div className="order-2 md:order-1 w-full md:h-full md:w-[48%] lg:w-[44%] xl:w-[42%] flex flex-col justify-between md:justify-center bg-gradient-to-br from-[#0c2b42] via-[#082033] to-[#04121e] px-4 pt-5 pb-12 sm:px-6 sm:pt-6 sm:pb-14 md:p-10 lg:p-12 xl:p-14 z-20 relative text-white border-t-2 md:border-t-0 md:border-r-2 border-[#F0A500]/40 shadow-[14px_0_35px_rgba(0,0,0,0.55)]">
                 {/* Subtle watermark logo for institutional texture */}
@@ -3054,10 +3040,10 @@ export default function Home() {
                             </div>
 
                             <div className="mt-2.5 md:mt-3 text-center px-2">
-                              <div className="text-white text-xs sm:text-sm md:text-base font-bold tracking-wide font-display">
+                              <div className="text-transparent bg-clip-text bg-gradient-to-r from-white via-sky-50 to-amber-100 text-xs sm:text-sm md:text-base font-black tracking-wide font-display drop-shadow-xs">
                                 SHIKSHANTAR ACADEMY
                               </div>
-                              <div className="text-[#F0A500] text-[9.5px] sm:text-xs font-medium tracking-widest uppercase mt-0.5 font-mono">
+                              <div className="text-transparent bg-clip-text bg-gradient-to-r from-[#FFE082] via-[#FFD166] to-[#F5B041] text-[9.5px] sm:text-xs font-bold tracking-widest uppercase mt-0.5 font-mono">
                                 Karjanha Municipality-05, Bastipur, Siraha
                               </div>
                             </div>

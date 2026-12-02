@@ -18,11 +18,14 @@ import PublicHeader from './PublicHeader';
 import Footer from './Footer';
 import BrandedLoader from './common/BrandedLoader';
 import SEOHead from './common/SEOHead';
+import { HeaderExcellenceBanner, computeAcademicExcellenceMetrics } from './common/AcademicExcellenceBadge';
 import { safeDispatchEvent } from '../lib/safeEvents';
 const logoImageSrc = "/logo.png";
 
 const logoImage = logoImageSrc || "/logo.png";
 const logoFallback = "/logo.png";
+const transparentLogoWebp = "/logo-transparent.webp";
+const transparentLogoPng = "/logo-transparent.png";
 
 interface Notice {
   id: string;
@@ -306,6 +309,39 @@ export default function Layout({
       console.warn('Layout: contact_us subscription warning:', err?.message);
     });
     return () => unsub();
+  }, []);
+
+  const [homeExcellenceSettings, setHomeExcellenceSettings] = useState<{
+    statsEstYear?: string;
+    excellenceYearsOverride?: string;
+    showExcellenceBadge?: string;
+    excellenceSubtitle?: string;
+  }>({
+    statsEstYear: '2072 B.S.',
+    excellenceYearsOverride: '',
+    showExcellenceBadge: 'true',
+    excellenceSubtitle: 'A Decade+ of Academic Trust',
+  });
+
+  useEffect(() => {
+    const unsubHome = onSnapshot(
+      doc(db, 'settings', 'home_content'),
+      (docSnap) => {
+        if (docSnap.exists()) {
+          const d = docSnap.data();
+          setHomeExcellenceSettings({
+            statsEstYear: d.statsEstYear || '2072 B.S.',
+            excellenceYearsOverride: d.excellenceYearsOverride || '',
+            showExcellenceBadge: d.showExcellenceBadge !== undefined ? String(d.showExcellenceBadge) : 'true',
+            excellenceSubtitle: d.excellenceSubtitle || 'A Decade+ of Academic Trust',
+          });
+        }
+      },
+      (err) => {
+        console.warn('Layout: home_content subscription warning:', err?.message);
+      }
+    );
+    return () => unsubHome();
   }, []);
 
   useEffect(() => {
@@ -717,6 +753,11 @@ export default function Layout({
      currentBSYear = getBSYearMonthDate(new Date()).year;
   } catch(e){}
   const academicYearString = `${currentBSYear}-${currentBSYear + 1} B.S.`;
+  const excellenceMetrics = computeAcademicExcellenceMetrics({
+    statsEstYear: homeExcellenceSettings.statsEstYear,
+    excellenceYearsOverride: homeExcellenceSettings.excellenceYearsOverride,
+    currentBSYear,
+  });
 
   const handleLogout = async () => {
     try {
@@ -1481,29 +1522,45 @@ export default function Layout({
         />
       )}
 
-      {/* 1. Mobile Header (Fixed Top) */}
-      <div className="lg:hidden bg-primary text-white px-2.5 py-2 flex justify-between items-center shrink-0 print:hidden shadow-md fixed top-0 left-0 right-0 z-50 h-[56px] w-full">
-        <div className="flex items-center gap-1.5 min-w-0">
-          <div className="w-10 h-10 rounded-full bg-white p-0.5 flex items-center justify-center shrink-0 shadow-sm">
+      {/* 1. Mobile & Tablet Header (Fixed Top) */}
+      <div className="lg:hidden bg-primary text-white px-2.5 sm:px-3.5 py-2 flex justify-between items-center gap-2 shrink-0 print:hidden shadow-md fixed top-0 left-0 right-0 z-50 h-[56px] w-full">
+        <Link to="/" className="flex items-center gap-2 min-w-0 flex-1 md:flex-initial mr-1 group">
+          <div className="w-11 h-11 sm:w-12 sm:h-12 flex items-center justify-center shrink-0">
             <img 
-              src={logoUrl} 
-              alt="Logo" 
-              className="w-full h-full object-contain rounded-full" 
+              src={transparentLogoWebp} 
+              alt="Shikshantar Academy Logo" 
+              className="w-full h-full object-contain scale-110 drop-shadow-[0_2px_6px_rgba(0,0,0,0.45)]" 
               onError={(e) => {
                 const target = e.currentTarget;
-                if (target.src !== logoFallback) {
+                if (target.src.endsWith(transparentLogoWebp)) {
+                  target.src = transparentLogoPng;
+                } else if (target.src.endsWith(transparentLogoPng)) {
                   target.src = logoFallback;
                 }
               }}
             />
           </div>
-          <div className="min-w-0">
-            <div className="font-extrabold tracking-tight text-xs sm:text-sm whitespace-nowrap">SHIKSHANTAR</div>
-            <div className="text-[0.55rem] sm:text-[0.6rem] font-black uppercase tracking-wide leading-none whitespace-nowrap text-amber-300">
-              ACADEMY BASTIPUR
+          <div className="min-w-0 flex flex-col justify-center">
+            <div className="font-serif font-black tracking-wide text-[12.5px] sm:text-[15px] leading-none whitespace-nowrap text-transparent bg-clip-text bg-gradient-to-r from-white via-sky-50 to-amber-100 drop-shadow-[0_1px_2px_rgba(0,0,0,0.35)] truncate">
+              SHIKSHANTAR
+            </div>
+            <div className="text-[9.5px] sm:text-[10.5px] font-black uppercase tracking-[0.12em] leading-none whitespace-nowrap text-transparent bg-clip-text bg-gradient-to-r from-[#FFE082] via-[#FFD166] to-[#F5B041] mt-1 drop-shadow-[0_1px_1px_rgba(0,0,0,0.3)] truncate">
+              ACADEMY<span className="hidden sm:inline"> BASTIPUR</span>
             </div>
           </div>
-        </div>
+        </Link>
+
+        {/* Center Animated Excellence Badge for Tablet / Medium Blue Header */}
+        {homeExcellenceSettings.showExcellenceBadge !== 'false' && (
+          <div className="hidden md:flex lg:hidden items-center justify-center mx-auto px-2">
+            <HeaderExcellenceBanner
+              years={excellenceMetrics.yearsOfExcellence}
+              subtitle={homeExcellenceSettings.excellenceSubtitle}
+              variant="tablet-blue"
+            />
+          </div>
+        )}
+
         <div className="flex items-center gap-1.5 relative shrink-0">
            <div className="flex flex-col text-right mr-0.5 sm:mr-1 shrink-0 justify-center leading-none border-r border-white/20 pr-1.5">
               <span className="text-[0.6rem] sm:text-[0.65rem] font-bold text-white leading-none mb-0.5">
@@ -1602,16 +1659,18 @@ export default function Layout({
           </button>
 
           <Link to="/" className="flex items-center gap-3 group shrink-0">
-            <div className="w-[72px] h-[72px] rounded-full bg-white p-0.5 border border-slate-200 shadow-sm flex items-center justify-center shrink-0 group-hover:scale-105 transition-transform">
+            <div className="w-[78px] h-[78px] flex items-center justify-center shrink-0 group-hover:scale-105 transition-transform">
               <img 
-                src={logoUrl} 
+                src={transparentLogoWebp} 
                 alt="Shikshantar Academy Logo" 
                 referrerPolicy="no-referrer" 
-                className="w-full h-full object-contain rounded-full" 
+                className="w-full h-full object-contain scale-105 drop-shadow-[0_4px_10px_rgba(15,23,42,0.18)]" 
                 loading="eager"
                 onError={(e) => {
                   const target = e.currentTarget;
-                  if (target.src !== logoFallback) {
+                  if (target.src.endsWith(transparentLogoWebp)) {
+                    target.src = transparentLogoPng;
+                  } else if (target.src.endsWith(transparentLogoPng)) {
                     target.src = logoFallback;
                   }
                 }}
@@ -1621,7 +1680,7 @@ export default function Layout({
               <span className="font-serif font-black text-[22px] text-[#0f284e] dark:text-white tracking-wide leading-none group-hover:text-primary transition-colors">
                 SHIKSHANTAR
               </span>
-              <span className="text-[13px] font-black tracking-[0.14em] uppercase text-[#f59e0b] dark:text-amber-400 mt-1 leading-none">
+              <span className="text-[13px] font-black tracking-[0.14em] uppercase text-transparent bg-clip-text bg-gradient-to-r from-[#D97706] via-[#F59E0B] to-[#B45309] dark:from-[#FFE082] dark:via-[#FFD166] dark:to-[#F5B041] mt-1 leading-none">
                 ACADEMY BASTIPUR
               </span>
             </div>
@@ -1629,14 +1688,25 @@ export default function Layout({
 
           <div className="h-8 w-[1px] bg-slate-200 dark:bg-slate-700 mx-1.5" />
 
-          <div className="text-sm font-bold text-[#1f2937] dark:text-white flex items-center gap-2">
+          <div className="text-sm font-bold text-[#1f2937] dark:text-white flex items-center gap-2 shrink-0">
             <LayoutDashboard className="w-4 h-4 text-primary" />
             <span>{navigation.find(n => n.href === location.pathname)?.name || (location.pathname === '/' ? 'Home' : 'Portal')}</span>
           </div>
         </div>
 
+        {/* Center Animated Excellence Badge for Large Desktop Header */}
+        {homeExcellenceSettings.showExcellenceBadge !== 'false' && (
+          <div className="hidden lg:flex items-center justify-center mx-auto px-3">
+            <HeaderExcellenceBanner
+              years={excellenceMetrics.yearsOfExcellence}
+              subtitle={homeExcellenceSettings.excellenceSubtitle}
+              variant="desktop-light"
+            />
+          </div>
+        )}
+
         {/* Right: Theme Toggle, Bell, User Status, Profile */}
-        <div className="flex items-center gap-2 md:gap-4 lg:gap-5">
+        <div className="flex items-center gap-2 md:gap-4 lg:gap-5 shrink-0">
           <button 
             onClick={toggleThemeMode} 
             className="p-2 rounded-full bg-gray-100 hover:bg-gray-200 dark:bg-slate-800 dark:hover:bg-slate-700 transition-colors flex items-center justify-center text-gray-700 dark:text-gray-200 cursor-pointer"
@@ -1916,12 +1986,24 @@ export default function Layout({
               {/* Mobile Drawer Header */}
               <div className="p-4 flex items-center justify-between border-b border-white/10 shrink-0">
                 <div className="flex items-center gap-2.5">
-                  <div className="w-10 h-10 rounded-full bg-white p-0.5 shadow flex items-center justify-center">
-                    <img src={logoUrl} alt="Logo" className="w-full h-full object-contain rounded-full" onError={(e) => { e.currentTarget.src = logoFallback; }} />
+                  <div className="w-11 h-11 flex items-center justify-center shrink-0">
+                    <img
+                      src={transparentLogoWebp}
+                      alt="Shikshantar Academy Logo"
+                      className="w-full h-full object-contain scale-110 drop-shadow-[0_2px_5px_rgba(0,0,0,0.45)]"
+                      onError={(e) => {
+                        const target = e.currentTarget;
+                        if (target.src.endsWith(transparentLogoWebp)) {
+                          target.src = transparentLogoPng;
+                        } else if (target.src.endsWith(transparentLogoPng)) {
+                          target.src = logoFallback;
+                        }
+                      }}
+                    />
                   </div>
                   <div>
                     <div className="font-extrabold text-sm text-white">SHIKSHANTAR</div>
-                    <div className="text-[10px] text-amber-400 font-bold uppercase tracking-wider">Academy Bastipur</div>
+                    <div className="text-[10px] text-amber-400 font-bold uppercase tracking-wider">Academy</div>
                   </div>
                 </div>
                 <button onClick={() => setIsMenuOpen(false)} className="p-1.5 rounded-lg text-white/70 hover:text-white hover:bg-white/10">
