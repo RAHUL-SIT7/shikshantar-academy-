@@ -1769,7 +1769,11 @@ export default function SimpleStudentLedgerTab({
             const newSummary = `Status: ${overrideStatus} | Paid: NRs. ${Number(overridePaidAmount || 0).toLocaleString()} | Due: NRs. ${Number(overrideDueAmount || 0).toLocaleString()} | Page No: ${overrideLedgerPageNo || 'None'}`;
 
             const opId = `OP_OVERRIDE_${editingLedgerRow.feeDocId || editingLedgerRow.id}_${Date.now()}`;
-            const auditPayload = await buildAuthoritativeAuditPayload({
+
+            // BUG-FEE-001 FIX: Commit operational batch first, then dispatch immutable audit log via trusted server route
+            await batch.commit();
+
+            await recordLedgerAuditLog({
                 operationId: opId,
                 category: 'financial',
                 targetType: 'studentFees',
@@ -1795,12 +1799,7 @@ export default function SimpleStudentLedgerTab({
                 previousValue: prevSummary,
                 newValue: newSummary,
                 reason: overrideReason?.trim() || 'Manual ledger row override'
-            }, opId);
-
-            batch.set(doc(db, 'ledger_audit_logs', opId), auditPayload);
-            batch.set(doc(db, 'audit_logs', opId), auditPayload);
-
-            await batch.commit();
+            });
 
             onRefresh();
             setEditingLedgerRow(null);

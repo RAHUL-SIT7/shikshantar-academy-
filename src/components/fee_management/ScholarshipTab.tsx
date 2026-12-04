@@ -1,41 +1,15 @@
 import React, { useState } from 'react';
 import { Search, Edit2, Trash2, Plus, Info, ChevronLeft, ChevronRight } from 'lucide-react';
-import { doc, updateDoc, collection, query, where, getDocs } from 'firebase/firestore';
+import { doc, updateDoc, serverTimestamp } from 'firebase/firestore';
 import { db } from '../../firebase';
 import { showAppConfirm } from '../../lib/appDialog';
+import { recordLedgerAuditLog } from '../../lib/auditLogger';
+import { NEPALI_MONTHS_ORDERED } from '../../lib/feeApplicabilityEngine';
 
 export default function ScholarshipTab({ studentsData, onRefresh }: { studentsData: any[], onRefresh?: () => void }) {
   const [search, setSearch] = useState('');
   const [filterClass, setFilterClass] = useState('All');
-  
-  const updateLedgersForStudent = async (studentId: string, newScholarshipStatus: string, newScholarshipAmount: number) => {
-     try {
-         const q = query(collection(db, 'studentFees'), where('studentId', '==', studentId));
-         const snaps = await getDocs(q);
-         const updates = snaps.docs.map(feeDoc => {
-             const data = feeDoc.data();
-             if (data.status === 'due' && data.month !== 'Admission Fee') {
-                 const brk = data.breakdown || {};
-                 let tuition = Number(brk.tuition || 0);
-                 let exam = Number(brk.exam || 0);
-                 let computer = Number(brk.computer || 0);
-                 let transport = Number(brk.transport || 0);
-                 let other = Number(brk.other || 0);
-                 let scholarship = newScholarshipStatus === 'Provided' ? newScholarshipAmount : 0;
-                 let total = Math.max(0, tuition + exam + computer + transport + other - scholarship);
-                 return updateDoc(feeDoc.ref, {
-                     totalFee: total,
-                     dueAmount: total - Number(data.paidAmount || 0),
-                     breakdown: { tuition, exam, computer, transport, other, scholarship }
-                 });
-             }
-             return Promise.resolve();
-         });
-         await Promise.all(updates);
-     } catch (err) {
-         console.warn("Failed to update ledgers:", err);
-     }
-  };
+  const [feedbackMsg, setFeedbackMsg] = useState<{ type: 'error' | 'success'; text: string } | null>(null);
   
   const scrollTableById = (id: string, direction: 'left' | 'right') => {
     const el = document.getElementById(id);
@@ -52,6 +26,8 @@ export default function ScholarshipTab({ studentsData, onRefresh }: { studentsDa
   const [editModalStudent, setEditModalStudent] = useState<any | null>(null);
   const [editDiscount, setEditDiscount] = useState('');
   const [editDescription, setEditDescription] = useState('');
+  const [editStartMonth, setEditStartMonth] = useState('');
+  const [editEndMonth, setEditEndMonth] = useState('');
 
   // Add new modal
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
@@ -60,11 +36,13 @@ export default function ScholarshipTab({ studentsData, onRefresh }: { studentsDa
   const [addStudentId, setAddStudentId] = useState('');
   const [addDiscount, setAddDiscount] = useState('');
   const [addDescription, setAddDescription] = useState('');
+  const [addStartMonth, setAddStartMonth] = useState('');
+  const [addEndMonth, setAddEndMonth] = useState('');
 
   // Filter only scholarship students
   const scholarshipStudents = studentsData.filter(s => s.scholarshipStatus === 'Provided');
   
-  const totalDiscount = scholarshipStudents.reduce((sum, s) => sum + (Number(s.scholarshipAmount) || 0), 0);
+  const totalDiscount = scholarshipStudents.reduce((sum, s) => sum + Math.round(Number(s.scholarshipAmount) || 0), 0);
 
   // Group by class
   const groupedByClass = scholarshipStudents.reduce((acc, student) => {
@@ -83,6 +61,7 @@ export default function ScholarshipTab({ studentsData, onRefresh }: { studentsDa
     return (
        (student.name && student.name.toLowerCase().includes(s)) ||
        (student.id && student.id.toLowerCase().includes(s)) ||
+       (student.permanentStudentId && student.permanentStudentId.toLowerCase().includes(s)) ||
        (student.fullName && student.fullName.toLowerCase().includes(s))
     );
   };
@@ -99,82 +78,153 @@ export default function ScholarshipTab({ studentsData, onRefresh }: { studentsDa
      if (!editModalStudent) return;
      try {
         const studentRef = doc(db, 'users', editModalStudent.id);
-        const amount = Number(editDiscount);
+        const rawAmount = Math.max(0, Math.round(Number(editDiscount || 0)));
+        const maxTuition = Math.max(0, Math.round(Number(editModalStudent.monthlyFee || 0)));
+        const cappedAmount = maxTuition > 0 ? Math.min(rawAmount, maxTuition) : rawAmount;
         
         let updateData: any;
-        if (amount <= 0) {
+        if (cappedAmount <= 0) {
            updateData = {
               scholarshipStatus: 'None',
               scholarshipAmount: 0,
-              scholarshipDescription: ''
+              tuitionScholarshipNPR: 0,
+              scholarshipDescription: '',
+              scholarshipStartMonth: '',
+              scholarshipEndMonth: '',
+              updatedAt: serverTimestamp()
            };
         } else {
            updateData = {
               scholarshipStatus: 'Provided',
-              scholarshipAmount: amount,
-              scholarshipDescription: editDescription
+              scholarshipAmount: cappedAmount,
+              tuitionScholarshipNPR: cappedAmount,
+              scholarshipDescription: editDescription.trim(),
+              scholarshipStartMonth: editStartMonth,
+              scholarshipEndMonth: editEndMonth,
+              updatedAt: serverTimestamp()
            };
         }
 
+        // BUG-FEE-003 FIX: Never silently mutate historical/already-issued bills.
+        // Scholarship changes apply forward to newly generated bills only; existing bills require explicit Void & Reissue.
         await updateDoc(studentRef, updateData);
-        await updateLedgersForStudent(editModalStudent.id, updateData.scholarshipStatus, updateData.scholarshipAmount);
-        
+        await recordLedgerAuditLog({
+          actionType: cappedAmount <= 0 ? 'SCHOLARSHIP_REVOKED' : 'SCHOLARSHIP_UPDATED',
+          category: 'scholarship',
+          targetType: 'student',
+          targetId: editModalStudent.id,
+          studentId: editModalStudent.id,
+          studentName: editModalStudent.fullName || editModalStudent.name || '',
+          studentClass: editModalStudent.class || '-',
+          previousValue: `NPR ${Math.round(Number(editModalStudent.scholarshipAmount || 0))}`,
+          newValue: `NPR ${cappedAmount} (${editStartMonth || 'Start'} - ${editEndMonth || 'End'})`,
+          reason: editDescription.trim() || 'Updated fixed-NPR tuition scholarship (prospective only)'
+        });
+
+        setFeedbackMsg({
+          type: 'success',
+          text:
+            rawAmount > cappedAmount && maxTuition > 0
+              ? `Scholarship capped at monthly tuition (NRs. ${cappedAmount.toLocaleString()}). Applies to future bills only; historical bills preserved.`
+              : `Scholarship saved (NRs. ${cappedAmount.toLocaleString()}/month). Applies prospectively without altering issued bills.`
+        });
         setEditModalStudent(null);
         if (onRefresh) onRefresh();
      } catch (err) {
         console.error("Failed to update scholarship", err);
-        alert("Failed to update scholarship");
+        setFeedbackMsg({ type: 'error', text: 'Failed to update scholarship. Please try again.' });
      }
   };
 
   const handleAddScholarship = async () => {
-     if (!addStudentId) return alert("Please select a student");
+     if (!addStudentId) {
+       setFeedbackMsg({ type: 'error', text: 'Please select a student first.' });
+       return;
+     }
      try {
+        const targetStudent = studentsData.find(s => s.id === addStudentId);
         const studentRef = doc(db, 'users', addStudentId);
-        const amount = Number(addDiscount);
-        
-        let updateData: any;
-        if (amount <= 0) {
-           return alert("Discount amount must be greater than 0");
-        } else {
-           updateData = {
-              scholarshipStatus: 'Provided',
-              scholarshipAmount: amount,
-              scholarshipDescription: addDescription
-           };
+        const rawAmount = Math.max(0, Math.round(Number(addDiscount || 0)));
+        if (rawAmount <= 0) {
+           setFeedbackMsg({ type: 'error', text: 'Fixed NPR tuition scholarship must be a whole integer greater than 0.' });
+           return;
         }
+        const maxTuition = Math.max(0, Math.round(Number(targetStudent?.monthlyFee || 0)));
+        const cappedAmount = maxTuition > 0 ? Math.min(rawAmount, maxTuition) : rawAmount;
+        
+        const updateData = {
+          scholarshipStatus: 'Provided',
+          scholarshipAmount: cappedAmount,
+          tuitionScholarshipNPR: cappedAmount,
+          scholarshipDescription: addDescription.trim(),
+          scholarshipStartMonth: addStartMonth,
+          scholarshipEndMonth: addEndMonth,
+          updatedAt: serverTimestamp()
+        };
 
         await updateDoc(studentRef, updateData);
-        await updateLedgersForStudent(addStudentId, updateData.scholarshipStatus, updateData.scholarshipAmount);
-        
+        await recordLedgerAuditLog({
+          actionType: 'SCHOLARSHIP_GRANTED',
+          category: 'scholarship',
+          targetType: 'student',
+          targetId: addStudentId,
+          studentId: addStudentId,
+          studentName: targetStudent?.fullName || targetStudent?.name || '',
+          studentClass: targetStudent?.class || '-',
+          previousValue: 'NPR 0',
+          newValue: `NPR ${cappedAmount} (${addStartMonth || 'Start'} - ${addEndMonth || 'End'})`,
+          reason: addDescription.trim() || 'Assigned fixed-NPR tuition scholarship (prospective only)'
+        });
+
+        setFeedbackMsg({
+          type: 'success',
+          text: `Assigned NRs. ${cappedAmount.toLocaleString()}/month tuition scholarship. Applies prospectively to future bills.`
+        });
         setIsAddModalOpen(false);
         setAddClass('');
         setAddSection('');
         setAddStudentId('');
         setAddDiscount('');
         setAddDescription('');
+        setAddStartMonth('');
+        setAddEndMonth('');
         if (onRefresh) onRefresh();
      } catch (err) {
         console.error("Failed to add scholarship", err);
-        alert("Failed to add scholarship");
+        setFeedbackMsg({ type: 'error', text: 'Failed to assign scholarship. Please try again.' });
      }
   };
 
   const handleRemoveScholarship = async (student: any) => {
-     if (await showAppConfirm(`Are you sure you want to remove the scholarship for ${student.name}?`)) {
+     if (await showAppConfirm(`Are you sure you want to revoke the future tuition scholarship for ${student.name || student.fullName}? Existing historical bills will remain unchanged.`)) {
         try {
            const studentRef = doc(db, 'users', student.id);
            await updateDoc(studentRef, {
                scholarshipStatus: 'None',
                scholarshipAmount: 0,
-               scholarshipDescription: ''
+               tuitionScholarshipNPR: 0,
+               scholarshipDescription: '',
+               scholarshipStartMonth: '',
+               scholarshipEndMonth: '',
+               updatedAt: serverTimestamp()
            });
-           await updateLedgersForStudent(student.id, 'None', 0);
-           
+           await recordLedgerAuditLog({
+             actionType: 'SCHOLARSHIP_REVOKED',
+             category: 'scholarship',
+             targetType: 'student',
+             targetId: student.id,
+             studentId: student.id,
+             studentName: student.fullName || student.name || '',
+             studentClass: student.class || '-',
+             previousValue: `NPR ${Math.round(Number(student.scholarshipAmount || 0))}`,
+             newValue: 'NPR 0',
+             reason: 'Revoked prospective tuition scholarship (historical bills preserved)'
+           });
+           setFeedbackMsg({ type: 'success', text: `Revoked scholarship for ${student.name || student.fullName}. Historical bills were preserved.` });
            if (onRefresh) onRefresh();
         } catch (err) {
            console.error("Failed to remove scholarship", err);
-           alert("Failed to remove scholarship");
+           setFeedbackMsg({ type: 'error', text: 'Failed to revoke scholarship.' });
         }
      }
   };
@@ -189,6 +239,12 @@ export default function ScholarshipTab({ studentsData, onRefresh }: { studentsDa
 
   return (
     <div className="space-y-6">
+       {feedbackMsg && (
+         <div className={`px-4 py-3 rounded-xl text-xs font-bold flex items-center justify-between border ${feedbackMsg.type === 'error' ? 'bg-rose-50 text-rose-800 border-rose-200' : 'bg-emerald-50 text-emerald-800 border-emerald-200'}`}>
+           <span>{feedbackMsg.text}</span>
+           <button type="button" onClick={() => setFeedbackMsg(null)} className="ml-3 text-xs underline cursor-pointer">Dismiss</button>
+         </div>
+       )}
        <div className="flex flex-col md:flex-row gap-4 items-stretch mb-6">
            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 flex-1">
              <div className="relative rounded-2xl group transition-all duration-300">
@@ -350,7 +406,7 @@ export default function ScholarshipTab({ studentsData, onRefresh }: { studentsDa
                            <td className="p-4 font-black justify-center text-emerald-600 text-center bg-gray-50/50">NRs. {student.monthlyFee}</td>
                            <td className="p-4 text-right pr-6">
                                <div className="flex justify-end gap-2 opacity-0 group-hover:opacity-100 transition-opacity">
-                                   <button onClick={() => { setEditModalStudent(student); setEditDiscount(String(student.scholarshipAmount || 0)); setEditDescription(student.scholarshipDescription || ''); }} className="p-2 bg-white shadow text-gray-400 hover:text-purple-600 hover:bg-purple-50 rounded-lg transition-colors border border-gray-200 hover:border-purple-200" title="Edit Discount"><Edit2 className="w-4 h-4"/></button>
+                                   <button onClick={() => { setEditModalStudent(student); setEditDiscount(String(student.scholarshipAmount || 0)); setEditDescription(student.scholarshipDescription || ''); setEditStartMonth(student.scholarshipStartMonth || ''); setEditEndMonth(student.scholarshipEndMonth || ''); }} className="p-2 bg-white shadow text-gray-400 hover:text-purple-600 hover:bg-purple-50 rounded-lg transition-colors border border-gray-200 hover:border-purple-200" title="Edit Discount"><Edit2 className="w-4 h-4"/></button>
                                    <button onClick={() => handleRemoveScholarship(student)} className="p-2 bg-white shadow text-gray-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors border border-gray-200 hover:border-red-200" title="Revoke Scholarship"><Trash2 className="w-4 h-4"/></button>
                                </div>
                            </td>
@@ -385,9 +441,25 @@ export default function ScholarshipTab({ studentsData, onRefresh }: { studentsDa
                      <p className="text-base font-bold text-[#1a2b4c]">{editModalStudent.name} <span className="mx-2 text-gray-300">|</span> <span className="font-mono text-gray-500">{editModalStudent.id}</span></p>
                   </div>
                   <div>
-                     <label className="block text-xs font-bold text-gray-500 uppercase tracking-widest mb-2">Monthly Discount (NRs.)</label>
-                     <input type="number" min="0" value={editDiscount} onChange={e => setEditDiscount(e.target.value)} className="w-full px-4 py-3 border border-gray-200 rounded-xl focus:ring-2 focus:ring-purple-500 outline-none font-bold text-purple-800 bg-white shadow-inner" placeholder="0"/>
-                     <p className="text-[10px] text-gray-500 font-bold mt-1.5 ml-1">Set to 0 to completely revoke.</p>
+                     <label className="block text-xs font-bold text-gray-500 uppercase tracking-widest mb-2">Monthly Tuition Scholarship (Fixed NPR)</label>
+                     <input type="number" step="1" min="0" value={editDiscount} onChange={e => setEditDiscount(e.target.value)} className="w-full px-4 py-3 border border-gray-200 rounded-xl focus:ring-2 focus:ring-purple-500 outline-none font-bold text-purple-800 bg-white shadow-inner" placeholder="0"/>
+                     <p className="text-[10px] text-gray-500 font-bold mt-1.5 ml-1">Capped at tuition fee. Applies prospectively; set to 0 to revoke.</p>
+                  </div>
+                  <div className="grid grid-cols-2 gap-3">
+                     <div>
+                        <label className="block text-[10px] font-bold text-gray-500 uppercase tracking-widest mb-1">Start Month (Optional)</label>
+                        <select value={editStartMonth} onChange={e => setEditStartMonth(e.target.value)} className="w-full px-3 py-2 border border-gray-200 rounded-xl text-xs font-bold text-gray-700 bg-white">
+                           <option value="">All Year (Baisakh)</option>
+                           {NEPALI_MONTHS_ORDERED.map(m => <option key={m} value={m}>{m}</option>)}
+                        </select>
+                     </div>
+                     <div>
+                        <label className="block text-[10px] font-bold text-gray-500 uppercase tracking-widest mb-1">End Month (Optional)</label>
+                        <select value={editEndMonth} onChange={e => setEditEndMonth(e.target.value)} className="w-full px-3 py-2 border border-gray-200 rounded-xl text-xs font-bold text-gray-700 bg-white">
+                           <option value="">All Year (Chaitra)</option>
+                           {NEPALI_MONTHS_ORDERED.map(m => <option key={m} value={m}>{m}</option>)}
+                        </select>
+                     </div>
                   </div>
                   <div>
                      <label className="block text-xs font-bold text-gray-500 uppercase tracking-widest mb-2">Description / Reason</label>
@@ -434,8 +506,25 @@ export default function ScholarshipTab({ studentsData, onRefresh }: { studentsDa
                      {addClass && eligibleStudents.length === 0 && <p className="text-xs text-red-500 font-bold mt-1">No eligible students in this class.</p>}
                   </div>
                   <div>
-                     <label className="block text-xs font-bold text-gray-500 uppercase tracking-widest mb-2">Discount Amount (NRs.)</label>
-                     <input type="number" min="1" value={addDiscount} onChange={e => setAddDiscount(e.target.value)} className="w-full px-4 py-3 border border-gray-200 rounded-xl focus:ring-2 focus:ring-emerald-500 outline-none font-bold text-emerald-800 bg-emerald-50/50 shadow-inner" placeholder="0"/>
+                     <label className="block text-xs font-bold text-gray-500 uppercase tracking-widest mb-2">Monthly Tuition Scholarship (Fixed NPR)</label>
+                     <input type="number" step="1" min="1" value={addDiscount} onChange={e => setAddDiscount(e.target.value)} className="w-full px-4 py-3 border border-gray-200 rounded-xl focus:ring-2 focus:ring-emerald-500 outline-none font-bold text-emerald-800 bg-emerald-50/50 shadow-inner" placeholder="0"/>
+                     <p className="text-[10px] text-gray-500 font-bold mt-1 ml-1">Whole NPR capped at tuition fee. Historical bills are preserved.</p>
+                  </div>
+                  <div className="grid grid-cols-2 gap-3">
+                     <div>
+                        <label className="block text-[10px] font-bold text-gray-500 uppercase tracking-widest mb-1">Start Month</label>
+                        <select value={addStartMonth} onChange={e => setAddStartMonth(e.target.value)} className="w-full px-3 py-2 border border-gray-200 rounded-xl text-xs font-bold text-gray-700 bg-white">
+                           <option value="">Baisakh (Start)</option>
+                           {NEPALI_MONTHS_ORDERED.map(m => <option key={m} value={m}>{m}</option>)}
+                        </select>
+                     </div>
+                     <div>
+                        <label className="block text-[10px] font-bold text-gray-500 uppercase tracking-widest mb-1">End Month</label>
+                        <select value={addEndMonth} onChange={e => setAddEndMonth(e.target.value)} className="w-full px-3 py-2 border border-gray-200 rounded-xl text-xs font-bold text-gray-700 bg-white">
+                           <option value="">Chaitra (End)</option>
+                           {NEPALI_MONTHS_ORDERED.map(m => <option key={m} value={m}>{m}</option>)}
+                        </select>
+                     </div>
                   </div>
                   <div>
                      <label className="block text-xs font-bold text-gray-500 uppercase tracking-widest mb-2">Description / Reason</label>

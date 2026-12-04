@@ -13,6 +13,8 @@ import { db, handleFirestoreError, OperationType } from '../../firebase';
 import { doc, updateDoc, collection, query, where, getDocs, writeBatch, serverTimestamp } from 'firebase/firestore';
 import { formatBSDate } from '../../lib/nepaliDate';
 import { releaseBillUniquenessLocks } from '../../lib/atomicBillingTransactionEngine';
+import { recordLedgerAuditLog } from '../../lib/auditLogger';
+import { createFeeApprovalRequest, approveFeeApprovalRequest, consumeFeeApprovalToken } from '../../lib/feePolicyEngine';
 
 interface VoidRemitBillModalProps {
   bill: any | null;
@@ -29,17 +31,28 @@ export default function VoidRemitBillModal({
 }: VoidRemitBillModalProps) {
   const [voidReasonCategory, setVoidReasonCategory] = useState('Wrong fee structure or rate applied');
   const [customExplanation, setCustomExplanation] = useState('');
+  const [approvalPin, setApprovalPin] = useState('');
   const [confirmedAgreement, setConfirmedAgreement] = useState(false);
   const [processing, setProcessing] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
 
   if (!bill) return null;
 
+  const billStatusLower = String(bill.status || '').toLowerCase();
+  const paidAmount = Math.round(Number(bill.paidAmount || 0));
+  const isPaidOrPartial = billStatusLower === 'paid' || billStatusLower === 'partial' || paidAmount > 0;
+
   const fullVoidReason = customExplanation.trim() 
     ? `${voidReasonCategory}: ${customExplanation.trim()}`
     : voidReasonCategory;
 
+  const resolvedOperator = operatorName || 'School Administrator';
+
   const handleExecuteVoid = async (shouldReissue: boolean) => {
+    if (isPaidOrPartial) {
+      setErrorMsg('Cannot void a Paid or Partially Paid bill. Process a Payment Refund or Cancel Payment first so cash & advance ledgers remain reconciled.');
+      return;
+    }
     if (!confirmedAgreement) {
       setErrorMsg('Please confirm the verification checkbox to proceed.');
       return;
@@ -49,16 +62,67 @@ export default function VoidRemitBillModal({
     setErrorMsg('');
 
     try {
+      // Primary Admin Approval verification (session if Primary Admin, otherwise dedicated Approval PIN)
+      let verifiedApprovalMeta: Record<string, any> | null = null;
+      const reqRes = await createFeeApprovalRequest({
+        operationType: 'BILL_VOID',
+        studentId: String(bill.studentId || ''),
+        studentName: String(bill.studentName || ''),
+        targetId: String(bill.id || ''),
+        amount: Math.round(Number(bill.totalAmount || 0)),
+        reason: fullVoidReason,
+        extra: { billNo: bill.billNo || '', shouldReissue }
+      });
+
+      if (!reqRes.success || !reqRes.request?.id) {
+        setErrorMsg(reqRes.error || 'Could not initiate Primary Admin approval request for bill void.');
+        setProcessing(false);
+        return;
+      }
+
+      const appRes = await approveFeeApprovalRequest({
+        requestId: reqRes.request.id,
+        approvalPin: approvalPin.trim() || undefined,
+        approveViaPrimarySession: !approvalPin.trim(),
+        note: fullVoidReason
+      });
+
+      if (!appRes.success || !appRes.approvalToken) {
+        setErrorMsg(appRes.error || 'Primary Admin approval required. Enter Primary Admin Approval PIN or sign in as Primary Admin.');
+        setProcessing(false);
+        return;
+      }
+
+      const consRes = await consumeFeeApprovalToken({
+        requestId: reqRes.request.id,
+        approvalToken: appRes.approvalToken,
+        operationType: 'BILL_VOID',
+        studentId: String(bill.studentId || ''),
+        targetId: String(bill.id || ''),
+        amount: Math.round(Number(bill.totalAmount || 0)),
+        extra: { billNo: bill.billNo || '', shouldReissue }
+      });
+
+      if (!consRes.success) {
+        setErrorMsg(consRes.error || 'Primary Admin approval verification failed.');
+        setProcessing(false);
+        return;
+      }
+      verifiedApprovalMeta = consRes.verifiedApproval || null;
+
       const batch = writeBatch(db);
       const bsDate = formatBSDate(new Date());
 
-      // 1. Mark the bill document as VOID
+      // 1. Mark the UNPAID bill document as VOID (immutable soft void; never hard delete)
       const billRef = doc(db, 'remitBills', bill.id);
       batch.update(billRef, {
         status: 'void',
         voidReason: fullVoidReason,
         voidedAt: bsDate,
-        voidedBy: operatorName || 'Authorized Accountant',
+        voidedBy: resolvedOperator,
+        physicalPostingStatus: 'Correction Required',
+        approvalRequestId: reqRes.request.id,
+        approvedByName: verifiedApprovalMeta?.approvedByName || resolvedOperator,
         updatedAt: serverTimestamp()
       });
 
@@ -70,7 +134,7 @@ export default function VoidRemitBillModal({
           status: 'void',
           voidReason: fullVoidReason,
           voidedAt: bsDate,
-          voidedBy: operatorName || 'Authorized Accountant'
+          voidedBy: resolvedOperator
         });
       });
 
@@ -83,35 +147,38 @@ export default function VoidRemitBillModal({
             status: 'void',
             voidReason: fullVoidReason,
             voidedAt: bsDate,
-            voidedBy: operatorName || 'Authorized Accountant'
+            voidedBy: resolvedOperator
           });
         });
       } catch (itemErr) {
         console.warn('Could not query billItems for voiding:', itemErr);
       }
 
-      // 4. If there was a linked cash payment or transaction, record void audit
-      if (bill.transactionId) {
-        const txQuery = query(collection(db, 'transactions'), where('receipt', '==', bill.transactionId));
-        const txSnap = await getDocs(txQuery);
-        txSnap.forEach(tDoc => {
-          batch.update(tDoc.ref, {
-            status: 'VOIDED',
-            voidReason: fullVoidReason,
-            voidedAt: bsDate,
-            voidedBy: operatorName || 'Authorized Accountant'
-          });
-        });
-      }
-
       await batch.commit();
 
-      // Release mutual-exclusion atomic uniqueness locks so months/fees can be reissued
+      // Release mutual-exclusion atomic uniqueness locks safely (strict billId match)
       try {
         await releaseBillUniquenessLocks(db, bill);
       } catch (lockErr) {
         console.warn('Non-fatal: could not release uniqueness locks upon void:', lockErr);
       }
+
+      // Write trusted server audit trail (BUG-FEE-001 compliant)
+      await recordLedgerAuditLog({
+        actionType: shouldReissue ? 'BILL_VOIDED_FOR_REISSUE' : 'BILL_VOIDED',
+        category: 'billing',
+        targetType: 'remitBill',
+        targetId: bill.id,
+        receipt: bill.billNo || bill.id,
+        studentId: bill.studentId || '',
+        studentName: bill.studentName || '',
+        studentClass: bill.class || '-',
+        academicYear: bill.academicYear || '',
+        previousValue: `Active Bill NPR ${Math.round(Number(bill.totalAmount || 0))}`,
+        newValue: 'VOID',
+        reason: fullVoidReason,
+        adminName: resolvedOperator
+      });
 
       onSuccess(bill.id, shouldReissue);
       onClose();
@@ -145,7 +212,7 @@ export default function VoidRemitBillModal({
               Authorized Bill Void & Reissue
             </h3>
             <p className="text-xs text-slate-500 font-medium mt-0.5">
-              Strict audit trail. Voiding releases the covered months for re-issuance.
+              Strict audit trail. Only UNPAID bills can be voided; Primary Admin approval is required.
             </p>
           </div>
         </div>
@@ -165,10 +232,24 @@ export default function VoidRemitBillModal({
             <span className="font-bold text-slate-700">{bill.billingPeriod}</span>
           </div>
           <div className="flex items-center justify-between pt-1 border-t border-slate-200">
-            <span className="text-[10px] font-black uppercase text-slate-500">Bill Amount:</span>
-            <span className="font-black text-slate-900 text-sm">NRs. {Number(bill?.totalAmount || 0).toLocaleString()}</span>
+            <span className="text-[10px] font-black uppercase text-slate-500">Bill Amount / Paid:</span>
+            <span className="font-black text-slate-900 text-sm">
+              NRs. {Math.round(Number(bill?.totalAmount || 0)).toLocaleString()} (Paid: NRs. {paidAmount.toLocaleString()})
+            </span>
           </div>
         </div>
+
+        {isPaidOrPartial && (
+          <div className="bg-rose-50 border-2 border-rose-300 text-rose-800 p-3.5 rounded-xl text-xs font-bold flex items-start gap-2.5">
+            <AlertTriangle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
+            <div>
+              <p className="uppercase tracking-wider text-[11px] font-black text-rose-900">Voiding Blocked — Payment Recorded</p>
+              <p className="mt-1 font-medium text-rose-700">
+                This bill has NRs. {paidAmount.toLocaleString()} paid against it. To protect cash reconciliation, voiding a paid or partially paid bill is prohibited. Please process a Refund or Cancel the linked payment first.
+              </p>
+            </div>
+          </div>
+        )}
 
         {errorMsg && (
           <div className="bg-rose-50 border border-rose-200 text-rose-700 p-3 rounded-xl text-xs font-bold flex items-center gap-2">
@@ -186,7 +267,8 @@ export default function VoidRemitBillModal({
             <select
               value={voidReasonCategory}
               onChange={e => setVoidReasonCategory(e.target.value)}
-              className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl font-bold text-slate-800 outline-none focus:border-[#1B4F72]"
+              disabled={isPaidOrPartial}
+              className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl font-bold text-slate-800 outline-none focus:border-[#1B4F72] disabled:opacity-50"
             >
               <option value="Wrong fee structure or rate applied">Wrong fee structure or rate applied</option>
               <option value="Incorrect scholarship / concession deduction">Incorrect scholarship / concession deduction</option>
@@ -206,33 +288,51 @@ export default function VoidRemitBillModal({
               rows={2}
               value={customExplanation}
               onChange={e => setCustomExplanation(e.target.value)}
-              placeholder="e.g. Correcting missing 15% scholarship deduction as per Principal authorization"
-              className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl font-medium text-slate-700 outline-none focus:border-[#1B4F72]"
+              disabled={isPaidOrPartial}
+              placeholder="e.g. Correcting missing scholarship deduction as per Principal authorization"
+              className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl font-medium text-slate-700 outline-none focus:border-[#1B4F72] disabled:opacity-50"
             />
           </div>
 
-          <div className="space-y-1">
-            <label className="text-[10px] font-black uppercase text-slate-400 tracking-wider">
-              Authorized By
-            </label>
-            <input
-              type="text"
-              readOnly
-              disabled
-              value={operatorName || 'Authorized Accountant'}
-              className="w-full px-3 py-2 bg-slate-100 border border-slate-200 rounded-xl font-bold text-slate-500 cursor-not-allowed"
-            />
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="space-y-1">
+              <label className="text-[10px] font-black uppercase text-slate-400 tracking-wider">
+                Requested By (Admin)
+              </label>
+              <input
+                type="text"
+                readOnly
+                disabled
+                value={resolvedOperator}
+                className="w-full px-3 py-2 bg-slate-100 border border-slate-200 rounded-xl font-bold text-slate-500 cursor-not-allowed"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-[10px] font-black uppercase text-slate-400 tracking-wider">
+                Primary Admin Approval PIN (Sub-Admin)
+              </label>
+              <input
+                type="password"
+                value={approvalPin}
+                onChange={e => setApprovalPin(e.target.value)}
+                disabled={isPaidOrPartial}
+                placeholder="Blank if signed in as Primary Admin"
+                className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl font-bold text-slate-800 outline-none focus:border-[#1B4F72] disabled:opacity-50"
+              />
+            </div>
           </div>
 
           <label className="flex items-start gap-2.5 pt-1 cursor-pointer">
             <input
               type="checkbox"
               checked={confirmedAgreement}
+              disabled={isPaidOrPartial}
               onChange={e => setConfirmedAgreement(e.target.checked)}
               className="w-4 h-4 rounded border-slate-300 text-rose-600 focus:ring-rose-500 mt-0.5 cursor-pointer"
             />
             <span className="text-[11px] text-slate-600 font-semibold leading-relaxed">
-              I verify that voiding this bill marks it permanently as <strong>VOID</strong> in institutional audit history and releases these Nepali months for clean re-generation.
+              I verify that voiding this unpaid bill marks it permanently as <strong>VOID</strong> in institutional audit history, flags physical register posting as <strong>Correction Required</strong>, and releases these Nepali months for clean re-generation.
             </span>
           </label>
         </div>
@@ -250,7 +350,7 @@ export default function VoidRemitBillModal({
 
           <button
             type="button"
-            disabled={processing || !confirmedAgreement}
+            disabled={processing || !confirmedAgreement || isPaidOrPartial}
             onClick={() => handleExecuteVoid(false)}
             className="flex-1 py-3 bg-rose-600 hover:bg-rose-700 text-white font-bold uppercase tracking-wider rounded-xl text-xs transition shadow-md shadow-rose-500/20 flex items-center justify-center gap-1.5 disabled:opacity-50 cursor-pointer"
           >
@@ -260,7 +360,7 @@ export default function VoidRemitBillModal({
 
           <button
             type="button"
-            disabled={processing || !confirmedAgreement}
+            disabled={processing || !confirmedAgreement || isPaidOrPartial}
             onClick={() => handleExecuteVoid(true)}
             className="flex-1 py-3 bg-[#1B4F72] hover:bg-[#143c57] text-white font-bold uppercase tracking-wider rounded-xl text-xs transition shadow-md shadow-slate-300 flex items-center justify-center gap-1.5 disabled:opacity-50 cursor-pointer"
           >

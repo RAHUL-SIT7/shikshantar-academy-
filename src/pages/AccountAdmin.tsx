@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { CreditCard, Wallet, TrendingUp, AlertTriangle, Users, BookOpen, Clock, LogOut, GraduationCap, ArrowDownRight, ArrowUpRight } from 'lucide-react';
 import { db } from '../firebase';
-import { collection, query, where, onSnapshot, doc } from 'firebase/firestore';
+import { collection, query, where, onSnapshot, doc, limit } from 'firebase/firestore';
 import { formatBSDate, formatBSDateYMD } from '../lib/nepaliDate';
 import { useAuth } from '../contexts/AuthContext';
 
@@ -14,6 +14,7 @@ import RemitBillsGeneratorTab from '../components/fee_management/RemitBillsGener
 import TransactionHistoryTab from '../components/fee_management/TransactionHistoryTab';
 import LedgerAuditLogTab from '../components/fee_management/LedgerAuditLogTab';
 import FamilyConsolidatedBillingTab from '../components/fee_management/FamilyConsolidatedBillingTab';
+import FeeControlCenterTab from '../components/fee_management/FeeControlCenterTab';
 
 export default function AccountAdmin() {
   const [searchParams] = useSearchParams();
@@ -118,7 +119,7 @@ export default function AccountAdmin() {
                                  ? Math.max(0, Number(s.monthlyFee) || 0)
                                  : struct?.tuition
                                  ? Math.max(0, Number(String(struct.tuition).replace(/[^0-9.]/g, '')) || 0)
-                                 : 1000;
+                                 : 0;
                          const originalTuition = baseFee;
 
                          if (s.scholarshipStatus === 'Provided' && s.scholarshipAmount) {
@@ -290,22 +291,22 @@ export default function AccountAdmin() {
                  updateData();
              }, (err) => { console.error('Error fetching students:', err); });
 
-             unsubTx = onSnapshot(collection(db, 'transactions'), (snap) => {
+             unsubTx = onSnapshot(query(collection(db, 'transactions'), limit(2500)), (snap) => {
                  currentTx = snap.docs.map(d => ({ id: d.id, ...d.data() }));
                  updateData();
              }, (err) => { console.error('Error fetching transactions:', err); });
 
-             unsubFees = onSnapshot(collection(db, 'studentFees'), (snap) => {
+             unsubFees = onSnapshot(query(collection(db, 'studentFees'), limit(3000)), (snap) => {
                  currentFees = snap.docs.map(d => ({ id: d.id, ...d.data() }));
                  updateData();
              }, (err) => { console.error('Error fetching fees:', err); });
 
-             unsubCash = onSnapshot(collection(db, 'cash_ledger'), (snap) => {
+             unsubCash = onSnapshot(query(collection(db, 'cash_ledger'), limit(2000)), (snap) => {
                  currentCashEntries = snap.docs.map(d => ({ id: d.id, ...d.data() }));
                  updateData();
              }, (err) => { console.error('Error fetching cash ledger:', err); });
 
-             unsubRemitBills = onSnapshot(collection(db, 'remitBills'), (snap) => {
+             unsubRemitBills = onSnapshot(query(collection(db, 'remitBills'), limit(3000)), (snap) => {
                  currentRemitBills = snap.docs.map(d => ({ id: d.id, ...d.data() }));
                  updateData();
              }, (err) => { console.error('Error fetching remitBills:', err); });
@@ -337,6 +338,7 @@ export default function AccountAdmin() {
      { id: 'transaction_history', label: 'Daily Register & Undo Log', roles: ['admin'] },
      { id: 'audit_log', label: 'Ledger Audit Log', roles: ['admin'] },
      { id: 'reports', label: 'Collection Summary', roles: ['admin'] },
+     { id: 'control_center', label: 'Governance, Closing & Backup', roles: ['admin'] },
   ];
 
   const TABS = ALL_TABS.filter(t => t.roles.includes(userRole));
@@ -586,6 +588,16 @@ export default function AccountAdmin() {
                           setActiveTab('simple_ledger');
                         }}
                       />
+                 )}
+
+                 {activeTab === 'control_center' && (
+                     <FeeControlCenterTab
+                        students={studentsData}
+                        transactions={transactionsData}
+                        remitBills={remitBillsData}
+                        cashEntries={cashEntriesData}
+                        academicYear={academicYear}
+                     />
                  )}
              </>
          )}

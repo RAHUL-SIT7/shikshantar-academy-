@@ -24,11 +24,14 @@ export default function CashReceiptModal({ isOpen, onClose, receipt }: CashRecei
   if (!isOpen || !receipt) return null;
 
   const totalPayable = receipt.netPayable !== undefined ? receipt.netPayable : receipt.totalPayable;
-  const cashReceived = receipt.cashReceived;
-  const amountApplied = receipt.amountApplied !== undefined ? receipt.amountApplied : Math.min(cashReceived, totalPayable);
+  const cashReceived = Math.round(Number(receipt.cashReceived || 0));
+  const existingAdvanceUsed = Math.round(Number((receipt as any).existingAdvanceConsumed || 0));
+  const amountApplied = receipt.amountApplied !== undefined ? receipt.amountApplied : Math.min(cashReceived + existingAdvanceUsed, totalPayable);
   const remainingOutstanding = receipt.remainingOutstanding !== undefined ? receipt.remainingOutstanding : Math.max(0, totalPayable - amountApplied);
-  const advanceCreated = receipt.advanceCreated || 0;
-  const excessReturned = receipt.excessReturned || 0;
+  const advanceCreated = Math.round(Number(receipt.advanceCreated || 0));
+  const excessReturned = Math.round(Number(receipt.excessReturned || 0));
+  const permanentStudentId = String((receipt as any).permanentStudentId || '');
+  const physicalRegisterRef = String((receipt as any).physicalRegisterRef || '');
 
   const handlePrint = () => {
     window.print();
@@ -103,6 +106,16 @@ export default function CashReceiptModal({ isOpen, onClose, receipt }: CashRecei
           <span className="text-[10px] font-bold text-slate-400 block uppercase">Class & Roll</span>
           <span className="font-black text-slate-900 print:text-black">{receipt.className} {receipt.rollNo ? `(#${receipt.rollNo})` : ''}</span>
         </div>
+        {(permanentStudentId || physicalRegisterRef) && (
+          <div className="col-span-2 sm:col-span-4 flex flex-wrap gap-4 pt-1 border-t border-slate-100 text-[11px]">
+            {permanentStudentId && (
+              <span><strong className="text-slate-500 uppercase">Ledger ID:</strong> <span className="font-mono font-black text-[#0A3D62]">{permanentStudentId}</span></span>
+            )}
+            {physicalRegisterRef && (
+              <span><strong className="text-slate-500 uppercase">Physical Register:</strong> <span className="font-bold text-slate-800">{physicalRegisterRef}</span></span>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Financial Breakdown Table */}
@@ -158,14 +171,20 @@ export default function CashReceiptModal({ isOpen, onClose, receipt }: CashRecei
             <tr className="bg-emerald-50/80 font-black print:bg-white">
               <td className="p-2 pl-3 text-emerald-950 uppercase print:text-black flex items-center gap-1">
                 <DollarSign className="w-3.5 h-3.5 text-emerald-700 print:hidden" />
-                <span>Physical Cash Collected:</span>
+                <span>Physical Cash Tendered:</span>
               </td>
               <td className="p-2 pr-3 text-right font-mono text-emerald-900 text-sm print:text-black">
                 NRs. {cashReceived.toLocaleString()}
               </td>
             </tr>
+            {existingAdvanceUsed > 0 && (
+              <tr className="bg-indigo-50/60 font-bold text-indigo-900 print:bg-white print:text-black">
+                <td className="p-2 pl-3">Existing Advance Consumed:</td>
+                <td className="p-2 pr-3 text-right font-mono">NRs. {existingAdvanceUsed.toLocaleString()}</td>
+              </tr>
+            )}
             <tr className="bg-white font-bold text-slate-700 print:text-black">
-              <td className="p-2 pl-3">Amount Applied to Dues:</td>
+              <td className="p-2 pl-3">Total Applied to Dues:</td>
               <td className="p-2 pr-3 text-right font-mono text-slate-900 print:text-black">
                 NRs. {amountApplied.toLocaleString()}
               </td>
@@ -215,7 +234,7 @@ export default function CashReceiptModal({ isOpen, onClose, receipt }: CashRecei
         <div>
           <div className="h-6"></div>
           <p className="border-t border-slate-300 print:border-black pt-1 font-bold text-slate-700 print:text-black text-[10px]">
-            Cashier / Bursar ({receipt.cashierName || 'Counter'})
+            Accounts Admin ({receipt.cashierName || 'Counter'})
           </p>
         </div>
         <div className="flex flex-col items-center justify-center">

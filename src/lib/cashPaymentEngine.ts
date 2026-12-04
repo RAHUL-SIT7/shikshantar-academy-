@@ -14,6 +14,7 @@ import {
 } from 'firebase/firestore';
 import { formatBSDate, getBSYearMonthDate } from './nepaliDate';
 import { recordLedgerAuditLog, getAuthoritativeActor } from './auditLogger';
+import { notifyStudentFeeEvent } from './feePolicyEngine';
 
 export const NEPALI_MONTHS = [
   'Baisakh', 'Jestha', 'Ashadh', 'Shrawan', 'Bhadra', 'Ashwin',
@@ -147,25 +148,37 @@ export const parseIntegerAmount = (val: any): number => {
   return isNaN(parsed) ? 0 : Math.max(0, parsed);
 };
 
+export interface ConsumedAdvanceAllocation {
+  advanceId: string;
+  receiptNo?: string;
+  amount: number;
+  previousRemaining: number;
+  newRemaining: number;
+}
+
 export interface FeeAllocationItem {
   feeId: string;
   month: string;
   type: string;
   allocatedAmount: number;
+  amount?: number; // legacy compatibility mirror of allocatedAmount
   previousDue: number;
   remainingDue: number;
   status: 'paid' | 'partial' | 'due';
+  fromAdvance?: boolean;
+  advanceId?: string;
 }
 
 export interface PaymentBreakdownResult {
   netPayable: number;
   cashTendered: number;
   cashCollection?: number; // alias for backwards compatibility
+  existingAdvanceConsumed: number;
   amountApplied: number;
   remainingOutstanding: number;
   excessAmount: number;
   changeReturned: number;
-  advanceCreated?: number;
+  advanceCreated: number;
   excessDecision?: 'ADVANCE' | 'RETURN' | null;
   isExcess: boolean;
   isExact: boolean;
@@ -185,7 +198,8 @@ export const calculatePaymentBreakdown = (
   netPayableInput: number | string,
   cashTenderedInput: number | string,
   customAmountAppliedOrExcessDecision?: number | string | 'ADVANCE' | 'RETURN' | null,
-  excessDecisionParam?: 'ADVANCE' | 'RETURN' | null
+  excessDecisionParam?: 'ADVANCE' | 'RETURN' | null,
+  existingAdvanceInput?: number | string
 ): PaymentBreakdownResult => {
   let customAmountAppliedInput: number | string | null | undefined = undefined;
   let excessDecision: 'ADVANCE' | 'RETURN' | null = excessDecisionParam || null;
@@ -196,7 +210,7 @@ export const calculatePaymentBreakdown = (
     customAmountAppliedInput = customAmountAppliedOrExcessDecision;
   }
 
-  // Strict validation of cash inputs
+  // Strict validation of cash inputs (whole integer NPR only)
   if (!isValidIntegerCashInput(netPayableInput)) {
     throw new Error(`Invalid Net Payable input: "${String(netPayableInput)}". Cash amounts must be whole integer Nepalese Rupees without decimals, commas, spaces, or non-numeric characters.`);
   }
@@ -208,54 +222,63 @@ export const calculatePaymentBreakdown = (
       throw new Error(`Invalid Amount Applied input: "${String(customAmountAppliedInput)}". Amount applied must be a whole integer.`);
     }
   }
+  if (existingAdvanceInput !== undefined && existingAdvanceInput !== null && existingAdvanceInput !== '') {
+    if (!isValidIntegerCashInput(existingAdvanceInput)) {
+      throw new Error(`Invalid Advance Amount input: "${String(existingAdvanceInput)}". Advance amounts must be whole integer Nepalese Rupees.`);
+    }
+  }
 
   const netPayable = parseIntegerAmount(netPayableInput);
   const cashTendered = parseIntegerAmount(cashTenderedInput);
+  const requestedAdvance = parseIntegerAmount(existingAdvanceInput || 0);
 
-  const excessAmount = Math.max(0, cashTendered - netPayable);
-  const isExcess = cashTendered > netPayable;
-  const isExact = cashTendered === netPayable && netPayable > 0;
-  const isPartial = cashTendered > 0 && cashTendered < netPayable;
-  const isZero = cashTendered === 0;
+  // Existing advance consumed cannot exceed netPayable
+  const existingAdvanceConsumed = Math.min(requestedAdvance, netPayable);
+  const netPayableAfterAdvance = Math.max(0, netPayable - existingAdvanceConsumed);
 
-  let amountApplied: number;
+  const excessAmount = Math.max(0, cashTendered - netPayableAfterAdvance);
+  const isExcess = cashTendered > netPayableAfterAdvance;
+  const isExact = (cashTendered + existingAdvanceConsumed) === netPayable && netPayable > 0;
+  const isPartial = (cashTendered + existingAdvanceConsumed) > 0 && (cashTendered + existingAdvanceConsumed) < netPayable;
+  const isZero = cashTendered === 0 && existingAdvanceConsumed === 0;
+
+  let cashAppliedToDues: number;
   let changeReturned: number;
 
   if (isExcess) {
     // Crucial Accounting Rule: Amount applied to existing dues CANNOT exceed Net Payable.
-    // Dues are settled 100% (netPayable), while excess is credited as advance or returned as change.
-    amountApplied = netPayable;
+    cashAppliedToDues = netPayableAfterAdvance;
     if (excessDecision === 'ADVANCE') {
-      // Option B: Full physical cash kept in register; excess is held as advance credit
       changeReturned = 0;
     } else {
-      // Option A (Return) or Default: Excess is returned as physical change to parent
       changeReturned = excessAmount;
     }
   } else {
-    // When tendered <= netPayable:
-    // If cashier explicitly entered a partial amount applied <= cashTendered and <= netPayable
     if (customAmountAppliedInput !== undefined && customAmountAppliedInput !== null && customAmountAppliedInput !== '') {
       const customApplied = parseIntegerAmount(customAmountAppliedInput);
-      amountApplied = Math.min(customApplied, cashTendered, netPayable);
+      // Total applied cannot exceed cashTendered + existingAdvanceConsumed or netPayable
+      const targetCashApplied = Math.max(0, customApplied - existingAdvanceConsumed);
+      cashAppliedToDues = Math.min(targetCashApplied, cashTendered, netPayableAfterAdvance);
     } else {
-      amountApplied = Math.min(cashTendered, netPayable);
+      cashAppliedToDues = Math.min(cashTendered, netPayableAfterAdvance);
     }
-    changeReturned = Math.max(0, cashTendered - amountApplied);
+    changeReturned = Math.max(0, cashTendered - cashAppliedToDues);
   }
 
-  const duesSettled = Math.min(amountApplied, netPayable);
-  const remainingOutstanding = Math.max(0, netPayable - duesSettled);
+  const amountApplied = Math.min(netPayable, existingAdvanceConsumed + cashAppliedToDues);
+  const remainingOutstanding = Math.max(0, netPayable - amountApplied);
+  const advanceCreated = isExcess && excessDecision === 'ADVANCE' ? excessAmount : 0;
 
   return {
     netPayable,
     cashTendered,
     cashCollection: cashTendered,
+    existingAdvanceConsumed,
     amountApplied,
     remainingOutstanding,
     excessAmount,
     changeReturned,
-    advanceCreated: isExcess && excessDecision === 'ADVANCE' ? excessAmount : 0,
+    advanceCreated,
     excessDecision,
     isExcess,
     isExact,
@@ -314,23 +337,28 @@ export interface CashPaymentExecutionParams {
     billingPeriod?: string;
     coveredMonths?: string[];
     itemizedCharges?: any[];
+    academicYear?: string;
   } | null;
+  academicYear?: string;
+  applyExistingAdvance?: boolean;
+  existingAdvanceToConsume?: number | string;
   excessDecision?: 'ADVANCE' | 'RETURN' | null;
-  accountantRemarks?: string;
-  accountantName?: string;
-  accountantUid?: string;
+  adminRemarks?: string;
+  accountantRemarks?: string; // legacy alias
+  accountantName?: string; // legacy alias
+  accountantUid?: string; // legacy alias
+  primaryApprovalToken?: string;
   customDb?: any;
 }
 
 /**
  * Atomic Firestore Transaction for Physical Cash Fee Payment.
  * Enforces:
- * - Digits-only integer arithmetic.
- * - Idempotency protection.
- * - Concurrency checks.
- * - Real-time waterfall fee allocation (Priorities: Oldest Arrears -> Oldest Month -> Fee Types).
- * - Advance or Return disposition when cash collection exceeds net payable.
- * - Cash ledger and audit log generation.
+ * - Physical Cash ONLY (digits-only integer NPR arithmetic).
+ * - Multi-advance consumption with per-advance tracking (`consumedAdvances[]`).
+ * - Distinct tracking of cashTendered, amountApplied, changeReturned, advanceCreated, existingAdvanceConsumed.
+ * - Year-scoped studentFees doc IDs (BUG-FEE-002) & Daily Cash Closing lock verification.
+ * - Immutable server-side audit logging via /api/audit/log (BUG-FEE-001).
  */
 export async function executeCashFeePayment(params: CashPaymentExecutionParams) {
   const rawCash = params.cashTendered !== undefined ? params.cashTendered : params.cashCollection;
@@ -347,29 +375,27 @@ export async function executeCashFeePayment(params: CashPaymentExecutionParams) 
       throw new Error(`Invalid Amount Applied: "${String(params.amountApplied)}". Amount applied must be a valid whole integer amount in Nepalese Rupees.`);
     }
   }
+  if (params.existingAdvanceToConsume !== undefined && params.existingAdvanceToConsume !== null && params.existingAdvanceToConsume !== '') {
+    if (!isValidIntegerCashInput(params.existingAdvanceToConsume)) {
+      throw new Error(`Invalid Existing Advance Amount: "${String(params.existingAdvanceToConsume)}". Must be a whole integer NPR amount.`);
+    }
+  }
 
   const cashTendered = parseIntegerAmount(rawCash);
   const netPayable = parseIntegerAmount(params.netPayable);
+  const requestedExistingAdvance = params.applyExistingAdvance
+    ? parseIntegerAmount(params.existingAdvanceToConsume ?? params.student?.advanceBalance ?? 0)
+    : parseIntegerAmount(params.existingAdvanceToConsume ?? 0);
 
-  if (cashTendered <= 0) {
-    throw new Error('Cash Tendered must be a positive number greater than 0.');
-  }
-
-  const breakdown = calculatePaymentBreakdown(
-    netPayable,
-    cashTendered,
-    params.amountApplied,
-    params.excessDecision
-  );
-
-  if (breakdown.isExcess && !params.excessDecision) {
-    throw new Error('Cash tendered exceeds Net Payable. Please select an overpayment decision (Return as Change or Credit as Advance) before confirming payment.');
+  if (cashTendered <= 0 && requestedExistingAdvance <= 0) {
+    throw new Error('Cash Tendered (or Existing Advance Applied) must be a positive whole integer greater than 0.');
   }
 
   const now = new Date();
   const bsDate = formatBSDate(now);
   const bsYear = getBSYearMonthDate(now).year;
-  const operatorName = params.operatorName || 'Cashier Desk';
+  const cleanYear = String(params.academicYear || params.prefilledBillData?.academicYear || bsYear).replace(/\D/g, '') || String(bsYear);
+  const operatorName = params.operatorName || 'Admin Fee Desk';
   const operatorUid = params.operatorUid || auth.currentUser?.uid || 'system';
 
   const cleanReceipt = canonicalizeReceiptNo(params.receiptNo);
@@ -383,21 +409,52 @@ export async function executeCashFeePayment(params: CashPaymentExecutionParams) 
   const txDocRef = doc(firestoreDb, 'transactions', txId);
   const receiptLockRef = doc(firestoreDb, 'payment_receipt_locks', cleanReceipt);
   const cashLedgerDocRef = doc(firestoreDb, 'cash_ledger', `LEDGER_${cleanReceipt}`);
+  const dailyCloseRef = doc(firestoreDb, 'daily_cash_closings', bsDate);
 
   // Security & Authority: Fail closed if authoritative actor cannot be resolved from Firestore
   const authoritativeActor = await getAuthoritativeActor();
 
+  // Pre-discover active student advances for multi-advance FIFO consumption (BUG-FEE-007)
+  const studentId = params.student.id;
+  const activeAdvanceRefs: Array<{ id: string; ref: any; createdAtMs: number }> = [];
+  if (requestedExistingAdvance > 0) {
+    try {
+      const advQ = query(
+        collection(firestoreDb, 'student_advances'),
+        where('studentId', '==', studentId),
+        where('status', '==', 'ACTIVE')
+      );
+      const advSnap = await getDocs(advQ);
+      advSnap.forEach((d) => {
+        const data = d.data() as any;
+        const rem = parseIntegerAmount(data.remainingCredit ?? data.amount ?? 0);
+        if (rem > 0) {
+          const tsMs = data.createdAt?.seconds ? data.createdAt.seconds * 1000 : new Date(data.dateBS || 0).getTime() || 0;
+          activeAdvanceRefs.push({ id: d.id, ref: d.ref, createdAtMs: tsMs });
+        }
+      });
+      activeAdvanceRefs.sort((a, b) => a.createdAtMs - b.createdAtMs);
+    } catch (advErr) {
+      console.warn('Could not pre-query active student advances:', advErr);
+    }
+  }
+
+  let postCommitAuditPayload: Parameters<typeof recordLedgerAuditLog>[0] | null = null;
+
   // Run atomic transaction
-  return await runTransaction(firestoreDb, async (transaction) => {
-    // 1. Idempotency & Concurrency Mutex Check
+  const txResult = await runTransaction(firestoreDb, async (transaction) => {
+    // 1. Idempotency, Concurrency Mutex & Daily Cash Closing Lock Check
     const existingTxSnap = await transaction.get(txDocRef);
     const existingLockSnap = await transaction.get(receiptLockRef);
+    const dailyCloseSnap = await transaction.get(dailyCloseRef);
     if (existingTxSnap.exists() || existingLockSnap.exists()) {
       throw new Error(`Duplicate transaction detected for Receipt ${params.receiptNo}. Operation cancelled.`);
     }
+    if (dailyCloseSnap.exists() && dailyCloseSnap.data()?.status === 'CLOSED' && !params.primaryApprovalToken) {
+      throw new Error(`DAILY_CASH_CLOSED: The cash register for ${bsDate} is already CLOSED. Re-opening by Primary Admin is required before recording additional cash transactions for this date.`);
+    }
 
-    // 2. Fetch existing fees and remit bill to allocate against (ALL READS FIRST)
-    const studentId = params.student.id;
+    // 2. Fetch student, remit bill, and active advances INSIDE transaction (ALL READS FIRST)
     const studentDocRef = doc(firestoreDb, 'users', studentId);
     const studentSnap = await transaction.get(studentDocRef);
     const studentData = studentSnap.exists() ? studentSnap.data() : {};
@@ -405,6 +462,53 @@ export async function executeCashFeePayment(params: CashPaymentExecutionParams) 
     const billDocRef = (params.prefilledBillData && params.prefilledBillData.id) ? doc(firestoreDb, 'remitBills', params.prefilledBillData.id) : null;
     const billDocSnap = billDocRef ? await transaction.get(billDocRef) : null;
     const liveBillData = billDocSnap && billDocSnap.exists() ? billDocSnap.data() : null;
+
+    const liveAdvances: Array<{ id: string; ref: any; data: any; remainingCredit: number }> = [];
+    let totalLiveAdvanceAvailable = 0;
+    for (const adv of activeAdvanceRefs) {
+      const aSnap = await transaction.get(adv.ref);
+      if (aSnap.exists()) {
+        const aData = aSnap.data() as any;
+        const rem = parseIntegerAmount(aData.remainingCredit ?? aData.amount ?? 0);
+        if (aData.status === 'ACTIVE' && rem > 0) {
+          liveAdvances.push({ id: adv.id, ref: adv.ref, data: aData, remainingCredit: rem });
+          totalLiveAdvanceAvailable += rem;
+        }
+      }
+    }
+
+    // Determine exact existing advance to consume (cannot exceed live available or netPayable)
+    const effectiveAdvanceToConsume = Math.min(requestedExistingAdvance, totalLiveAdvanceAvailable, netPayable);
+
+    const breakdown = calculatePaymentBreakdown(
+      netPayable,
+      cashTendered,
+      params.amountApplied,
+      params.excessDecision,
+      effectiveAdvanceToConsume
+    );
+
+    if (breakdown.isExcess && !params.excessDecision) {
+      throw new Error('Cash tendered exceeds Net Payable. Please select an overpayment decision (Return as Change or Credit as Advance) before confirming payment.');
+    }
+
+    // Consume individual active advances in FIFO order (BUG-FEE-007 per-advance tracking)
+    const consumedAdvances: ConsumedAdvanceAllocation[] = [];
+    let advanceStillNeeded = breakdown.existingAdvanceConsumed;
+    for (const adv of liveAdvances) {
+      if (advanceStillNeeded <= 0) break;
+      const take = Math.min(adv.remainingCredit, advanceStillNeeded);
+      if (take <= 0) continue;
+      const newRem = adv.remainingCredit - take;
+      consumedAdvances.push({
+        advanceId: adv.id,
+        receiptNo: adv.data.receiptNo || '',
+        amount: take,
+        previousRemaining: adv.remainingCredit,
+        newRemaining: newRem
+      });
+      advanceStillNeeded -= take;
+    }
 
     // 3. Waterfall allocation
     let remainingToApply = Math.min(breakdown.amountApplied, netPayable);
@@ -465,12 +569,14 @@ export async function executeCashFeePayment(params: CashPaymentExecutionParams) 
             if (existing) {
               dueFeesToAllocate.push(existing);
             } else {
+              // BUG-FEE-002 FIX: Always scope monthly studentFees doc IDs by academicYear
               dueFeesToAllocate.push({
-                id: `${studentId}_${mName.replace(/\s+/g, '')}_${fType.replace(/\s+/g, '')}`,
+                id: `${studentId}_${cleanYear}_${mName.replace(/\s+/g, '')}_${fType.replace(/\s+/g, '')}`,
                 month: mName,
+                academicYear: cleanYear,
                 type: fType,
-                totalFee: monthlyRate,
-                dueAmount: monthlyRate,
+                totalFee: Math.round(monthlyRate),
+                dueAmount: Math.round(monthlyRate),
                 paidAmount: 0,
                 status: 'due',
                 remitBillId: params.prefilledBillData?.id
@@ -482,26 +588,30 @@ export async function executeCashFeePayment(params: CashPaymentExecutionParams) 
     } else {
       dueFeesToAllocate = sortedFees.filter((f: any) => f.status === 'due' || f.status === 'partial');
       
-      // Fallback: If no existing due fee objects exist, generate them dynamically for the selected month(s)
+      // BUG-FEE-003 FIX: Never invent a hardcoded 1000 fallback tuition rate
       if (dueFeesToAllocate.length === 0) {
-        const tuitionRate = Number(params.student.monthlyFee || params.baseAmount || 1000);
-        const transportRate = Number(params.student.transportFee || 0);
+        const tuitionRate = parseIntegerAmount(params.student.monthlyFee || params.baseAmount || 0);
+        const transportRate = parseIntegerAmount(params.student.transportFee || 0);
         const targetMonths = params.selectedMonth ? [params.selectedMonth] : ['Baisakh'];
         
         targetMonths.forEach(mName => {
-          dueFeesToAllocate.push({
-            id: `${studentId}_${mName.replace(/\s+/g, '')}_TuitionFee`,
-            month: mName,
-            type: 'Tuition Fee',
-            totalFee: tuitionRate,
-            dueAmount: tuitionRate,
-            paidAmount: 0,
-            status: 'due'
-          });
+          if (tuitionRate > 0) {
+            dueFeesToAllocate.push({
+              id: `${studentId}_${cleanYear}_${mName.replace(/\s+/g, '')}_TuitionFee`,
+              month: mName,
+              academicYear: cleanYear,
+              type: 'Tuition Fee',
+              totalFee: tuitionRate,
+              dueAmount: tuitionRate,
+              paidAmount: 0,
+              status: 'due'
+            });
+          }
           if (transportRate > 0) {
             dueFeesToAllocate.push({
-              id: `${studentId}_${mName.replace(/\s+/g, '')}_TransportationFee`,
+              id: `${studentId}_${cleanYear}_${mName.replace(/\s+/g, '')}_TransportationFee`,
               month: mName,
+              academicYear: cleanYear,
               type: 'Transportation Fee',
               totalFee: transportRate,
               dueAmount: transportRate,
@@ -513,6 +623,8 @@ export async function executeCashFeePayment(params: CashPaymentExecutionParams) 
       }
     }
 
+    const permanentStudentId = studentData.permanentStudentId || studentData.studentId || params.student.permanentStudentId || params.student.studentId || null;
+
     for (const fee of dueFeesToAllocate) {
       if (remainingToApply <= 0) break;
       const feeDue = parseIntegerAmount(fee.dueAmount !== undefined ? fee.dueAmount : fee.totalFee);
@@ -521,7 +633,8 @@ export async function executeCashFeePayment(params: CashPaymentExecutionParams) 
       const allocated = Math.min(feeDue, remainingToApply);
       remainingToApply -= allocated;
 
-      const feeDocId = fee.id || `${studentId}_${(fee.month || 'Current').replace(/\s+/g, '')}_${(fee.type || 'TuitionFee').replace(/\s+/g, '')}`;
+      const feeYear = String(fee.academicYear || cleanYear).replace(/\D/g, '') || cleanYear;
+      const feeDocId = fee.id || `${studentId}_${feeYear}_${(fee.month || 'Current').replace(/\s+/g, '')}_${(fee.type || 'TuitionFee').replace(/\s+/g, '')}`;
       const feeRef = doc(firestoreDb, 'studentFees', feeDocId);
 
       const newPaid = parseIntegerAmount(fee.paidAmount || 0) + allocated;
@@ -533,6 +646,7 @@ export async function executeCashFeePayment(params: CashPaymentExecutionParams) 
         month: fee.month || 'Current',
         type: fee.type || 'Tuition Fee',
         allocatedAmount: allocated,
+        amount: allocated,
         previousDue: feeDue,
         remainingDue: newDue,
         status: newStatus
@@ -540,6 +654,8 @@ export async function executeCashFeePayment(params: CashPaymentExecutionParams) 
 
       transaction.set(feeRef, {
         studentId: studentId,
+        permanentStudentId: permanentStudentId,
+        academicYear: feeYear,
         studentName: params.student.fullName || params.student.name,
         month: fee.month || 'Current',
         type: fee.type || 'Tuition Fee',
@@ -550,7 +666,7 @@ export async function executeCashFeePayment(params: CashPaymentExecutionParams) 
         transactionId: txId,
         receiptNo: params.receiptNo,
         remitBillId: params.prefilledBillData?.id || fee.remitBillId || null,
-        ledgerPageNo: params.handwrittenLedgerNo || 'MAIN-LEDGER',
+        ledgerPageNo: params.handwrittenLedgerNo || studentData.physicalFolioPageNo || 'MAIN-LEDGER',
         isHandwrittenMode: !!params.isHandwrittenMode,
         handwrittenReceiptSerial: params.handwrittenReceiptSerial || '',
         handwrittenSignVerified: !!params.handwrittenSignVerified,
@@ -577,55 +693,72 @@ export async function executeCashFeePayment(params: CashPaymentExecutionParams) 
       });
     }
 
-    // 4. Handle Advance or Excess Return
+    // 4. Write Consumed Advance Updates & Handle New Advance or Excess Return
+    const currentAdv = parseIntegerAmount(studentData.advanceBalance || 0);
+    let advanceDelta = -breakdown.existingAdvanceConsumed;
+
+    for (const ca of consumedAdvances) {
+      const advItem = liveAdvances.find((a) => a.id === ca.advanceId);
+      if (advItem) {
+        transaction.update(advItem.ref, {
+          remainingCredit: ca.newRemaining,
+          status: ca.newRemaining === 0 ? 'CONSUMED' : 'ACTIVE',
+          lastConsumedAt: serverTimestamp(),
+          lastConsumedByTransactionId: txId,
+          updatedAt: serverTimestamp()
+        });
+      }
+    }
+
     let advanceDocId: string | null = null;
     let refundDocId: string | null = null;
+    const approverName = params.accountantName || operatorName;
+    const approverRemarks = params.adminRemarks || params.accountantRemarks || '';
 
     if (breakdown.isExcess) {
       if (params.excessDecision === 'ADVANCE') {
         const advRef = doc(firestoreDb, 'student_advances', `ADV_${cleanReceipt}`);
         advanceDocId = advRef.id;
-        const currentAdv = parseIntegerAmount(studentData.advanceBalance || 0);
+        advanceDelta += breakdown.excessAmount;
 
         transaction.set(advRef, {
           studentId: studentId,
+          permanentStudentId: permanentStudentId,
           studentName: params.student.fullName || params.student.name,
           class: params.student.class,
           rollNumber: params.student.rollNumber || params.student.roll || '-',
+          academicYear: cleanYear,
           amount: breakdown.excessAmount,
           remainingCredit: breakdown.excessAmount,
           sourceTransactionId: txId,
           paymentGroupId: paymentGroupId,
           receiptNo: params.receiptNo,
           status: 'ACTIVE',
-          accountantName: params.accountantName || operatorName,
-          accountantRemarks: params.accountantRemarks || 'Excess cash payment credited to advance ledger',
+          approvedByName: approverName,
+          adminRemarks: approverRemarks || 'Excess cash payment credited to advance ledger',
           dateBS: bsDate,
+          physicalPostingStatus: 'Pending',
           createdAt: serverTimestamp()
         });
-
-        // Update student doc advance balance safely (set with merge to prevent failure if doc doesn't exist)
-        transaction.set(studentDocRef, {
-          advanceBalance: currentAdv + breakdown.excessAmount,
-          updatedAt: serverTimestamp()
-        }, { merge: true });
-
       } else if (params.excessDecision === 'RETURN') {
         const refDoc = doc(firestoreDb, 'refund_records', `REF_${cleanReceipt}`);
         refundDocId = refDoc.id;
 
         transaction.set(refDoc, {
           studentId: studentId,
+          permanentStudentId: permanentStudentId,
           studentName: params.student.fullName || params.student.name,
           class: params.student.class,
+          academicYear: cleanYear,
           amount: breakdown.excessAmount,
           sourceTransactionId: txId,
           receiptNo: params.receiptNo,
           type: 'EXCESS_CASH_RETURN',
           status: 'RETURNED_TO_GUARDIAN',
-          approvedBy: params.accountantName || operatorName,
-          reason: params.accountantRemarks || 'Excess cash returned to guardian at counter',
+          approvedBy: approverName,
+          reason: approverRemarks || 'Excess cash returned to guardian at counter',
           dateBS: bsDate,
+          physicalPostingStatus: 'Pending',
           timestamp: serverTimestamp()
         });
 
@@ -634,15 +767,26 @@ export async function executeCashFeePayment(params: CashPaymentExecutionParams) 
         transaction.set(refundLedgerRef, {
           type: 'Expense',
           date: bsDate,
+          academicYear: cleanYear,
           amount: breakdown.excessAmount,
           category: 'Excess Return to Guardian',
-          remarks: `Excess Cash Refund for Receipt #${params.receiptNo} (${params.student.fullName || params.student.name}) | Approved by: ${params.accountantName || operatorName}`,
+          remarks: `Excess Cash Returned for Receipt #${params.receiptNo} (${params.student.fullName || params.student.name}) | Approved by: ${approverName}`,
           recordedBy: operatorName,
           operatorUid: operatorUid,
           transactionId: txId,
+          paymentGroupId: paymentGroupId,
+          receiptNo: params.receiptNo,
+          physicalPostingStatus: 'Pending',
           timestamp: serverTimestamp()
         });
       }
+    }
+
+    if (advanceDelta !== 0) {
+      transaction.set(studentDocRef, {
+        advanceBalance: Math.max(0, currentAdv + advanceDelta),
+        updatedAt: serverTimestamp()
+      }, { merge: true });
     }
 
     // Set deterministic receipt lock
@@ -668,25 +812,31 @@ export async function executeCashFeePayment(params: CashPaymentExecutionParams) 
       paymentGroupId: paymentGroupId,
       sourceTransactionId: txId,
       transactionType: 'FEE_PAYMENT',
+      academicYear: cleanYear,
       date: bsDate,
+      dateBS: bsDate,
       receipt: params.receiptNo,
       receiptNo: params.receiptNo,
       studentId: studentId,
+      permanentStudentId: permanentStudentId,
       studentName: params.student.fullName || params.student.name,
       class: params.student.class,
       rollNo: params.student.rollNumber || params.student.roll || '-',
-      // Physical Cash Tendered and Amount Applied
+      // Distinct Cash & Advance Breakdown (Integer NPR)
       amount: breakdown.amountApplied,
       cashTendered: cashTendered,
       cashReceived: cashTendered,
       changeReturned: breakdown.changeReturned,
+      existingAdvanceConsumed: breakdown.existingAdvanceConsumed,
+      advanceConsumed: breakdown.existingAdvanceConsumed,
+      consumedAdvances: consumedAdvances,
       // Clear breakdown metrics
       netPayable: netPayable,
       amountApplied: breakdown.amountApplied,
       remainingOutstanding: breakdown.remainingOutstanding,
       excessAmount: breakdown.excessAmount,
       excessDecision: params.excessDecision || null,
-      advanceCreated: params.excessDecision === 'ADVANCE' ? breakdown.excessAmount : 0,
+      advanceCreated: breakdown.advanceCreated,
       excessReturned: params.excessDecision === 'RETURN' ? breakdown.excessAmount : 0,
       advanceDocId: advanceDocId,
       refundDocId: refundDocId,
@@ -704,67 +854,47 @@ export async function executeCashFeePayment(params: CashPaymentExecutionParams) 
       status: 'SUCCESS',
       allocations: allocations,
       remarks: fullRemarks,
-      ledgerPageNo: params.handwrittenLedgerNo || '',
+      ledgerPageNo: params.handwrittenLedgerNo || studentData.physicalFolioPageNo || '',
+      physicalRegisterNo: studentData.physicalRegisterNo || null,
+      physicalFolioPageNo: studentData.physicalFolioPageNo || null,
+      physicalPostingStatus: 'Pending',
       isHandwrittenMode: !!params.isHandwrittenMode,
       handwrittenReceiptSerial: params.handwrittenReceiptSerial || '',
       handwrittenSignVerified: !!params.handwrittenSignVerified,
       remitBillId: params.prefilledBillData?.id || null,
+      createdAtIso: now.toISOString(),
       timestamp: serverTimestamp()
     });
 
-    // 6. Record Cash Inflow in Cash Ledger
-    // Inflow into school drawer: Gross physical cash received at counter (cashTendered).
-    const netCashInflow = cashTendered;
-    transaction.set(cashLedgerDocRef, {
-      type: 'Income',
-      date: bsDate,
-      amount: netCashInflow,
-      category: 'Fee Collection',
-      transactionId: txId,
-      sourceTransactionId: txId,
-      paymentGroupId: paymentGroupId,
-      relatedTransactionId: params.receiptNo,
-      receiptNo: params.receiptNo,
-      remarks: `Receipt #${params.receiptNo} for ${params.student.fullName || params.student.name} (Class ${params.student.class}) • Tendered: NRs. ${cashTendered.toLocaleString()} • Applied: NRs. ${breakdown.amountApplied.toLocaleString()}${params.excessDecision === 'ADVANCE' ? ` (includes Advance Credit: NRs. ${breakdown.excessAmount.toLocaleString()})` : (params.excessDecision === 'RETURN' ? ` (Change/Excess Returned: NRs. ${breakdown.excessAmount.toLocaleString()})` : '')}`,
-      collectedBy: operatorName,
-      recordedBy: operatorName,
-      operatorUid: operatorUid,
-      timestamp: serverTimestamp()
-    });
+    // 6. Record Cash Inflow in Cash Ledger (only if physical cash was tendered > 0)
+    if (cashTendered > 0) {
+      transaction.set(cashLedgerDocRef, {
+        type: 'Income',
+        date: bsDate,
+        academicYear: cleanYear,
+        amount: cashTendered,
+        category: 'Fee Collection',
+        status: 'ACTIVE',
+        transactionId: txId,
+        sourceTransactionId: txId,
+        paymentGroupId: paymentGroupId,
+        relatedTransactionId: params.receiptNo,
+        receiptNo: params.receiptNo,
+        studentId: studentId,
+        permanentStudentId: permanentStudentId,
+        physicalPostingStatus: 'Pending',
+        remarks: `Receipt #${params.receiptNo} for ${params.student.fullName || params.student.name} (Class ${params.student.class}) • Tendered: NRs. ${cashTendered.toLocaleString()} • Applied: NRs. ${breakdown.amountApplied.toLocaleString()}${breakdown.existingAdvanceConsumed > 0 ? ` • Advance Used: NRs. ${breakdown.existingAdvanceConsumed.toLocaleString()}` : ''}${params.excessDecision === 'ADVANCE' ? ` • Advance Created: NRs. ${breakdown.excessAmount.toLocaleString()}` : (params.excessDecision === 'RETURN' ? ` • Change Returned: NRs. ${breakdown.excessAmount.toLocaleString()}` : '')}`,
+        collectedBy: operatorName,
+        recordedBy: operatorName,
+        operatorUid: operatorUid,
+        timestamp: serverTimestamp()
+      });
+    }
 
-    // 7. Atomic Audit Log Creation (recorded inside the same transaction)
+    // 7. Prepare Immutable Server-Side Audit Log (BUG-FEE-001 FIX)
     const opId = params.paymentGroupId || `OP_PAY_${txId}`;
-    const auditLogRef = doc(firestoreDb, 'ledger_audit_logs', opId);
-    const systemAuditLogRef = doc(firestoreDb, 'audit_logs', opId);
-    const auditLogId = opId;
-
-    const beforeState = {
-      studentId: studentId,
-      studentName: params.student.fullName || params.student.name,
-      class: params.student.class,
-      advanceBalance: parseIntegerAmount(studentData.advanceBalance || 0),
-      netPayable: netPayable
-    };
-
-    const afterState = {
-      transactionId: txId,
-      receiptNo: params.receiptNo,
-      amountApplied: breakdown.amountApplied,
-      cashTendered: cashTendered,
-      changeReturned: breakdown.changeReturned,
-      excessAmount: breakdown.excessAmount,
-      advanceCreated: params.excessDecision === 'ADVANCE' ? breakdown.excessAmount : 0,
-      excessReturned: params.excessDecision === 'RETURN' ? breakdown.excessAmount : 0,
-      remainingOutstanding: breakdown.remainingOutstanding,
-      allocationsCount: allocations.length,
-      status: 'SUCCESS'
-    };
-
-    const auditPayload = {
-      id: auditLogId,
-      auditLogId: auditLogId,
+    postCommitAuditPayload = {
       operationId: opId,
-      correlationId: paymentGroupId,
       category: 'financial',
       action: 'FEE_PAYMENT',
       actionType: 'PAYMENT_ENTRY',
@@ -772,49 +902,77 @@ export async function executeCashFeePayment(params: CashPaymentExecutionParams) 
       targetId: txId,
       transactionId: txId,
       receipt: params.receiptNo,
-      receiptNo: params.receiptNo,
-      paymentGroupId: paymentGroupId,
       studentId: studentId,
-      studentUid: studentId,
       studentName: params.student.fullName || params.student.name,
       studentClass: params.student.class,
-      academicYear: `${getBSYearMonthDate().year} BS`,
-      beforeState: beforeState,
-      afterState: afterState,
-      previousValue: `Net Payable: NRs. ${netPayable.toLocaleString()} | Advance Balance: NRs. ${beforeState.advanceBalance.toLocaleString()}`,
-      newValue: `Cash Tendered: NRs. ${cashTendered.toLocaleString()} | Applied: NRs. ${breakdown.amountApplied.toLocaleString()} | Change Returned: NRs. ${breakdown.changeReturned.toLocaleString()}${breakdown.isExcess ? ` | Excess (${params.excessDecision}): NRs. ${breakdown.excessAmount.toLocaleString()}` : ''}`,
+      beforeState: {
+        studentId,
+        advanceBalance: currentAdv,
+        netPayable
+      },
+      afterState: {
+        transactionId: txId,
+        receiptNo: params.receiptNo,
+        academicYear: cleanYear,
+        cashTendered,
+        existingAdvanceConsumed: breakdown.existingAdvanceConsumed,
+        amountApplied: breakdown.amountApplied,
+        changeReturned: breakdown.changeReturned,
+        advanceCreated: breakdown.advanceCreated,
+        remainingOutstanding: breakdown.remainingOutstanding,
+        consumedAdvancesCount: consumedAdvances.length,
+        allocationsCount: allocations.length,
+        status: 'SUCCESS'
+      },
+      previousValue: `Net Payable: NRs. ${netPayable.toLocaleString()} | Advance Balance: NRs. ${currentAdv.toLocaleString()}`,
+      newValue: `Cash Tendered: NRs. ${cashTendered.toLocaleString()} | Advance Used: NRs. ${breakdown.existingAdvanceConsumed.toLocaleString()} | Applied: NRs. ${breakdown.amountApplied.toLocaleString()} | Change: NRs. ${breakdown.changeReturned.toLocaleString()}${breakdown.advanceCreated > 0 ? ` | New Advance: NRs. ${breakdown.advanceCreated.toLocaleString()}` : ''}`,
       reason: fullRemarks,
-      result: 'SUCCESS',
-      actorUid: authoritativeActor.actorUid || operatorUid,
-      adminUid: authoritativeActor.adminUid || operatorUid,
-      actorName: authoritativeActor.actorName || operatorName,
-      adminName: authoritativeActor.adminName || operatorName,
-      actorRole: authoritativeActor.actorRole || 'admin',
-      adminTier: authoritativeActor.adminTier || 'primary',
-      date: bsDate,
-      dateBS: bsDate,
-      timestampStr: `${new Date().toLocaleDateString()} ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`,
-      timestamp: serverTimestamp(),
-      createdAt: serverTimestamp()
+      adminName: authoritativeActor.adminName || operatorName
     };
-
-    transaction.set(auditLogRef, auditPayload);
-    transaction.set(systemAuditLogRef, auditPayload);
 
     return {
       transactionId: txId,
       receiptNo: params.receiptNo,
       breakdown,
       allocations,
+      consumedAdvances,
       advanceDocId,
       refundDocId,
-      auditLogId
+      auditLogId: opId
     };
   });
+
+  if (postCommitAuditPayload) {
+    await recordLedgerAuditLog(postCommitAuditPayload).catch((err) => {
+      console.warn('[CashPayment] Server audit log warning:', err);
+    });
+  }
+
+  // Non-blocking student in-app notification (deduplicated by receiptNo; failure never affects committed payment)
+  if (typeof window !== 'undefined' && studentId) {
+    notifyStudentFeeEvent({
+      studentUid: studentId,
+      eventType: 'PAYMENT_RECEIPT',
+      referenceNo: txResult.receiptNo,
+      amount: txResult.breakdown.amountApplied,
+      academicYear: cleanYear
+    }).catch(() => {});
+    if (txResult.breakdown.advanceCreated > 0) {
+      notifyStudentFeeEvent({
+        studentUid: studentId,
+        eventType: 'ADVANCE_CREDITED',
+        referenceNo: `${txResult.receiptNo}_ADV`,
+        amount: txResult.breakdown.advanceCreated,
+        academicYear: cleanYear
+      }).catch(() => {});
+    }
+  }
+
+  return txResult;
 }
 
 /**
- * Creates an Excess Payment Request when cash collection > net payable and accountant decision is pending.
+ * Creates an Excess Payment Request when cash collection > net payable and Admin decision is pending.
  */
 export async function createExcessPaymentRequest(params: CashPaymentExecutionParams) {
   const cashCollection = parseIntegerAmount(params.cashCollection);
@@ -824,6 +982,7 @@ export async function createExcessPaymentRequest(params: CashPaymentExecutionPar
   const reqDocRef = await addDoc(collection(db, 'excess_payment_requests'), {
     receiptNoDraft: params.receiptNo,
     studentId: params.student.id,
+    permanentStudentId: params.student.permanentStudentId || params.student.studentId || null,
     studentName: params.student.fullName || params.student.name,
     class: params.student.class,
     rollNumber: params.student.rollNumber || params.student.roll || '-',
@@ -831,10 +990,10 @@ export async function createExcessPaymentRequest(params: CashPaymentExecutionPar
     netPayable: netPayable,
     cashCollection: cashCollection,
     excessAmount: excessAmount,
-    cashierId: params.operatorUid || 'cashier',
-    cashierName: params.operatorName || 'Cashier',
+    cashierId: params.operatorUid || 'admin',
+    cashierName: params.operatorName || 'Admin Fee Desk',
     paymentParams: JSON.parse(JSON.stringify(params)),
-    status: 'PENDING_ACCOUNTANT_DECISION',
+    status: 'PENDING_ADMIN_DECISION',
     createdAt: new Date().toISOString(),
     createdAtBS: formatBSDate(new Date()),
     timestamp: serverTimestamp()
@@ -844,21 +1003,22 @@ export async function createExcessPaymentRequest(params: CashPaymentExecutionPar
 }
 
 /**
- * Processes an approved accountant decision on an excess payment request.
+ * Processes an approved Admin decision on an excess payment request.
  */
-export async function processAccountantExcessDecision(
+export async function processAdminExcessDecision(
   requestId: string,
   decision: 'ADVANCE' | 'RETURN',
-  accountantName: string,
-  accountantUid: string,
+  adminName: string,
+  adminUid: string,
   remarks: string,
   cachedPaymentParams: CashPaymentExecutionParams
 ) {
   const finalParams: CashPaymentExecutionParams = {
     ...cachedPaymentParams,
     excessDecision: decision,
-    accountantName,
-    accountantUid,
+    accountantName: adminName,
+    accountantUid: adminUid,
+    adminRemarks: remarks,
     accountantRemarks: remarks
   };
 
@@ -868,8 +1028,8 @@ export async function processAccountantExcessDecision(
   const reqRef = doc(db, 'excess_payment_requests', requestId);
   await updateDoc(reqRef, {
     status: decision === 'ADVANCE' ? 'APPROVED_AS_ADVANCE' : 'APPROVED_FOR_RETURN',
-    decisionBy: accountantName,
-    decisionUid: accountantUid,
+    decisionBy: adminName,
+    decisionUid: adminUid,
     decisionRemarks: remarks,
     decisionAt: new Date().toISOString(),
     completedTransactionId: result.transactionId
@@ -883,10 +1043,13 @@ export async function processAccountantExcessDecision(
     studentClass: finalParams.student.class,
     actionType: decision === 'ADVANCE' ? 'EXCESS_APPROVED_ADVANCE' : 'EXCESS_APPROVED_RETURN',
     previousValue: `Pending Excess Decision: NRs. ${result.breakdown.excessAmount.toLocaleString()}`,
-    newValue: `Processed as ${decision === 'ADVANCE' ? 'Student Advance Credit' : 'Returned Cash to Guardian'} | Decision by ${accountantName}`,
-    reason: remarks || 'Accountant decision executed',
-    adminName: accountantName
+    newValue: `Processed as ${decision === 'ADVANCE' ? 'Student Advance Credit' : 'Returned Cash to Guardian'} | Decision by ${adminName}`,
+    reason: remarks || 'Admin decision executed',
+    adminName
   });
 
   return result;
 }
+
+/** Backwards-compatible alias — strictly Admin role only */
+export const processAccountantExcessDecision = processAdminExcessDecision;

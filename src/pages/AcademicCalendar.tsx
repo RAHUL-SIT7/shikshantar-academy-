@@ -1475,8 +1475,8 @@ export default function AcademicCalendar() {
   return (
     <div className="w-full max-w-7xl mx-auto p-4 lg:p-6 flex flex-col items-center">
       <Helmet>
-        <title>{`Academic Calendar ${selectedYear} | Shikshantar Academy`}</title>
-        <meta name="description" content="View the annual academic calendar, holiday schedules, examination dates, and event list for Shikshantar Academy." />
+        <title>{`Academic Calendar ${selectedYear} | Shikshantar Academy School - Bastipur, Siraha`}</title>
+        <meta name="description" content="Official B.S. academic calendar for Shikshantar Academy School in Bastipur, Karjanha, Siraha, showing term exams, festivals, and public holidays." />
         <link rel="canonical" href="https://www.shikshantaracademy.edu.np/calendar" />
       </Helmet>
 

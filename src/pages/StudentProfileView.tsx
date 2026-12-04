@@ -37,6 +37,7 @@ export default function StudentProfileView() {
 
   const [student, setStudent] = useState<any | null>(null);
   const [enrollments, setEnrollments] = useState<AcademicEnrollment[]>([]);
+  const [physicalRegisters, setPhysicalRegisters] = useState<Array<{ academicYear: string; registerNo: string; folioPageNo: string; physicalRegisterRef?: string }>>([]);
   const { userRole, isAuthenticated, loading: authLoading } = useAuth();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -99,6 +100,25 @@ export default function StudentProfileView() {
           } catch (e) {
             console.warn('Could not load enrollment history:', e);
           }
+          try {
+            const regSnap = await getDocs(
+              query(collection(db, 'student_physical_registers'), where('studentId', '==', foundData.id || cleanId))
+            );
+            const regs = regSnap.docs
+              .map((d) => {
+                const rd = d.data() as any;
+                return {
+                  academicYear: String(rd.academicYear || ''),
+                  registerNo: String(rd.registerNo || ''),
+                  folioPageNo: String(rd.folioPageNo || ''),
+                  physicalRegisterRef: String(rd.physicalRegisterRef || (rd.registerNo && rd.folioPageNo ? `Reg ${rd.registerNo} / Page ${rd.folioPageNo}` : '')),
+                };
+              })
+              .sort((a, b) => b.academicYear.localeCompare(a.academicYear));
+            setPhysicalRegisters(regs);
+          } catch (e) {
+            console.warn('Could not load physical register mapping:', e);
+          }
         }
       } catch (err: any) {
         console.error('Error fetching student profile:', err);
@@ -145,8 +165,10 @@ export default function StudentProfileView() {
     );
   }
 
-  const rawPermanentId = student.permanentStudentId || student.studentId || `STU${student.id.substring(0, 6).toUpperCase()}`;
-  const permanentId = String(rawPermanentId).replace(/^(STU)[-_]+/i, 'STU').toUpperCase();
+  const rawPermanentId = String(student.permanentStudentId || student.studentId || '').trim();
+  const normalizedPermanentId = rawPermanentId.replace(/^(STU)[-_]+/i, 'STU').toUpperCase();
+  const permanentId = /^STU[A-Z0-9]{4,}$/.test(normalizedPermanentId) ? normalizedPermanentId : 'Pending Assignment';
+  const latestPhysicalRegister = physicalRegisters[0] || null;
   const emis = student.emisNumber || student.studentEmis || 'N/A';
   const displayClass = student.class ? `Class ${student.class}` : 'Unassigned Class';
   const displaySection = student.section ? `Section ${student.section}` : '';
@@ -263,6 +285,11 @@ export default function StudentProfileView() {
               <span className="inline-flex items-center gap-1.5 font-mono text-blue-600 dark:text-blue-400 font-bold bg-blue-50 dark:bg-blue-950/40 px-2.5 py-1 rounded-lg border border-blue-100 dark:border-blue-900">
                 <BadgeCheck className="w-4 h-4 text-blue-500" /> {permanentId}
               </span>
+              {latestPhysicalRegister?.physicalRegisterRef && (
+                <span className="inline-flex items-center gap-1.5 font-mono text-indigo-700 dark:text-indigo-300 font-bold bg-indigo-50 dark:bg-indigo-950/40 px-2.5 py-1 rounded-lg border border-indigo-200 dark:border-indigo-800">
+                  Physical Folio ({latestPhysicalRegister.academicYear} BS): {latestPhysicalRegister.physicalRegisterRef}
+                </span>
+              )}
               {emis !== 'N/A' && (
                 <span className="inline-flex items-center gap-1.5 font-mono text-slate-700 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 px-2.5 py-1 rounded-lg">
                   EMIS: <strong>{emis}</strong>

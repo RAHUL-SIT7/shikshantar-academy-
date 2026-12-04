@@ -373,8 +373,8 @@ export default function NoticeBoard() {
   return (
     <div className="relative h-full flex flex-col pb-20 md:pb-8">
       <Helmet>
-        <title>Notice Board | Shikshantar Academy</title>
-        <meta name="description" content="Stay updated with the latest notices, announcements, and news from Shikshantar Academy." />
+        <title>Notice Board &amp; Circulars | Shikshantar Academy School, Siraha</title>
+        <meta name="description" content="Latest official notices, examination schedules, circulars, and announcements from Shikshantar Academy School in Bastipur, Karjanha, Siraha." />
         <link rel="canonical" href="https://www.shikshantaracademy.edu.np/notices" />
       </Helmet>
       

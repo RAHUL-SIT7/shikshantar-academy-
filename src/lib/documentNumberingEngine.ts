@@ -86,7 +86,7 @@ export function parseDocumentNumber(documentNo: string): {
  * Scans existing Firestore documents to find the highest sequence currently used for an academic year.
  * Used for initial seeding of the sequence counter document.
  */
-async function scanHighestExistingSequence(
+export async function scanHighestExistingSequence(
   docType: FinancialDocumentType,
   bsYear: number
 ): Promise<number> {
@@ -156,6 +156,19 @@ export async function allocateBatchDocumentNumbers(
   const sequenceDocId = `${docType}_${bsYear}`;
   const sequenceRef = doc(db, 'document_sequences', sequenceDocId);
 
+  // BUG-FEE-008 FIX: If sequence document is missing, scan existing collections FIRST
+  // so sequence numbers can NEVER reset to 1 and collide with historical documents.
+  let scannedBaseline = 0;
+  try {
+    const preSnap = await getDocs(collection(db, 'document_sequences')).catch(() => null);
+    const hasDoc = preSnap ? preSnap.docs.some((d) => d.id === sequenceDocId) : false;
+    if (!hasDoc) {
+      scannedBaseline = await scanHighestExistingSequence(docType, bsYear);
+    }
+  } catch {
+    scannedBaseline = await scanHighestExistingSequence(docType, bsYear).catch(() => 0);
+  }
+
   const MAX_RETRIES = 12;
   let attempt = 0;
 
@@ -164,11 +177,15 @@ export async function allocateBatchDocumentNumbers(
       return await runTransaction(db, async (transaction) => {
         const seqSnap = await transaction.get(sequenceRef);
 
-        let currentLastSequence = 0;
+        let currentLastSequence = scannedBaseline;
 
         if (seqSnap.exists()) {
-          const data = seqSnap.data() as DocumentSequenceRecord;
-          currentLastSequence = Number(data.lastIssuedSequence || 0);
+          const data = seqSnap.data() as DocumentSequenceRecord & { lastNumber?: number };
+          currentLastSequence = Math.max(
+            scannedBaseline,
+            Number(data.lastIssuedSequence || 0),
+            Number(data.lastNumber || 0)
+          );
         }
 
         const startSequence = currentLastSequence + 1;
@@ -184,6 +201,7 @@ export async function allocateBatchDocumentNumbers(
           academicYear: `${bsYear}-${bsYear + 1} BS`,
           bsYear,
           lastIssuedSequence: endSequence,
+          lastNumber: endSequence,
           lastAllocatedNumbers: allocatedNumbers.slice(-10), // keep last 10 for quick audit inspection
           updatedAt: serverTimestamp()
         }, { merge: true });

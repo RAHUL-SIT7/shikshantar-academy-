@@ -32,6 +32,9 @@ export interface CashReceiptData {
   cashierName?: string;
   remarks?: string;
   handwrittenLedgerNo?: string;
+  permanentStudentId?: string;
+  physicalRegisterRef?: string;
+  existingAdvanceConsumed?: number;
 }
 
 export interface StudentStatementPDFData {

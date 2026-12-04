@@ -12,63 +12,63 @@ const SITE_URL = 'https://www.shikshantaracademy.edu.np';
 
 const SEO_MAP: Record<string, MetaConfig> = {
   '/': {
-    title: 'Shikshantar Academy | Bastipur, Karjanha, Siraha',
-    description: 'Official website of Shikshantar Academy, premier English-medium school located in Bastipur, Karjanha-05, Siraha, Nepal. Directed by Founder Principal Pappu Kumar Jha.',
+    title: 'Shikshantar Academy School | Bastipur, Karjanha, Siraha',
+    description: 'Official website of Shikshantar Academy School in Bastipur, Karjanha-05, Siraha, Nepal. English-medium school (PG to Class 10) led by Founder Principal Pappu Kumar Jha.',
     canonical: `${SITE_URL}/`,
   },
   '/about': {
-    title: 'About Us | Shikshantar Academy - Bastipur, Karjanha, Siraha',
-    description: 'Learn about Shikshantar Academy in Bastipur, Karjanha-05, Siraha. Founded and directed by Principal Pappu Kumar Jha, offering quality schooling from Playgroup to Class 10.',
+    title: 'About Shikshantar Academy School | Bastipur, Karjanha, Siraha',
+    description: 'Learn about Shikshantar Academy School in Bastipur, Karjanha-05, Siraha. Founded by Principal Pappu Kumar Jha, offering English-medium education from Playgroup to Class 10.',
     canonical: `${SITE_URL}/about`,
   },
   '/facilities': {
-    title: 'School Facilities & Campus | Shikshantar Academy, Karjanha, Bastipur',
-    description: 'Explore campus facilities at Shikshantar Academy in Bastipur, Karjanha, Siraha: computer lab, science laboratory, library, playground, and student bus transport.',
+    title: 'Campus & Facilities | Shikshantar Academy School, Bastipur, Siraha',
+    description: 'Explore school facilities at Shikshantar Academy in Bastipur, Karjanha, Siraha: computer lab, science laboratory, library, playground, and school bus transport.',
     canonical: `${SITE_URL}/facilities`,
   },
   '/gallery': {
-    title: 'Photo Gallery | Shikshantar Academy - Bastipur, Siraha',
-    description: 'Browse photos of campus life, annual functions, sports events, science exhibitions, and classroom activities at Shikshantar Academy Bastipur, Siraha.',
+    title: 'Photo Gallery | Shikshantar Academy School - Bastipur, Siraha',
+    description: 'Browse photos of campus life, annual functions, sports events, science exhibitions, and classrooms at Shikshantar Academy School in Bastipur, Karjanha, Siraha.',
     canonical: `${SITE_URL}/gallery`,
   },
   '/calendar': {
-    title: 'Academic Calendar | Shikshantar Academy - Bastipur, Siraha',
-    description: 'Official B.S. academic calendar for Shikshantar Academy in Bastipur, Karjanha, Siraha, showing term exams, festivals, and public holidays.',
+    title: 'Academic Calendar | Shikshantar Academy School - Bastipur, Siraha',
+    description: 'Official B.S. academic calendar for Shikshantar Academy School in Bastipur, Karjanha, Siraha, showing term exams, festivals, and public holidays.',
     canonical: `${SITE_URL}/calendar`,
   },
   '/events': {
-    title: 'Events & Activities | Shikshantar Academy - Bastipur, Siraha',
-    description: 'Extracurricular events, sports competitions, science exhibitions, and cultural functions at Shikshantar Academy in Bastipur, Siraha.',
+    title: 'Events & Activities | Shikshantar Academy School - Bastipur, Siraha',
+    description: 'Extracurricular events, sports competitions, science exhibitions, and cultural functions at Shikshantar Academy School in Bastipur, Karjanha, Siraha.',
     canonical: `${SITE_URL}/events`,
   },
   '/admission': {
-    title: 'Admission | Shikshantar Academy, Bastipur, Karjanha, Siraha',
-    description: 'Online admissions open at Shikshantar Academy, premier school in Bastipur, Karjanha, Siraha. Apply online for Playgroup to Class 10 with ease.',
+    title: 'Admission | Shikshantar Academy School, Bastipur, Karjanha, Siraha',
+    description: 'Admissions open at Shikshantar Academy School in Bastipur, Karjanha, Siraha. Apply online for Playgroup to Class 10 English-medium education in Siraha.',
     canonical: `${SITE_URL}/admission`,
   },
   '/fee-structure': {
-    title: 'Fee Structure & Scholarships | Shikshantar Academy Bastipur, Siraha',
-    description: 'Transparent class-wise monthly fees, merit scholarships, and school bus transportation fare chart at Shikshantar Academy in Bastipur, Karjanha, Siraha.',
+    title: 'Fee Structure & Scholarships | Shikshantar Academy School, Siraha',
+    description: 'Transparent class-wise monthly fees, merit scholarships, and bus fares at Shikshantar Academy School in Bastipur, Karjanha, Siraha.',
     canonical: `${SITE_URL}/fee-structure`,
   },
   '/notices': {
-    title: 'Notice Board & Circulars | Shikshantar Academy Bastipur, Siraha',
-    description: 'Latest official notices, examination schedules, circulars, and announcements from Shikshantar Academy in Bastipur, Karjanha, Siraha.',
+    title: 'Notice Board & Circulars | Shikshantar Academy School, Siraha',
+    description: 'Latest official notices, examination schedules, circulars, and announcements from Shikshantar Academy School in Bastipur, Karjanha, Siraha.',
     canonical: `${SITE_URL}/notices`,
   },
   '/contact': {
-    title: 'Contact Shikshantar Academy | Bastipur, Karjanha, Siraha',
-    description: 'Official contact details of Shikshantar Academy in Bastipur, Karjanha-05, Siraha. Phone: +977 9709867048, +977 9807790805. Email: academyshikshantar@gmail.com.',
+    title: 'Contact Shikshantar Academy School | Bastipur, Karjanha, Siraha',
+    description: 'Contact Shikshantar Academy School in Bastipur, Karjanha-05, Siraha, Nepal. Call +977 9709867048 / +977 9807790805, WhatsApp +977 9713688926, or view Google Map directions.',
     canonical: `${SITE_URL}/contact`,
   },
   '/faq': {
-    title: 'FAQ & Help | Shikshantar Academy - Bastipur, Karjanha, Siraha',
-    description: 'Frequently asked questions about Shikshantar Academy in Bastipur, Karjanha, Siraha: admissions, leadership by Principal Pappu Kumar Jha, contact info, and fees.',
+    title: 'FAQ & Help | Shikshantar Academy School - Bastipur, Karjanha, Siraha',
+    description: 'Frequently asked questions about Shikshantar Academy School in Bastipur, Karjanha, Siraha: admissions, Principal Pappu Kumar Jha, fees, contact info, and school bus.',
     canonical: `${SITE_URL}/faq`,
   },
   '/alumni': {
-    title: 'Alumni & Achievements | Shikshantar Academy Bastipur, Siraha',
-    description: 'Connect with alumni of Shikshantar Academy in Bastipur, Siraha, and explore graduate milestones, higher studies, and success stories.',
+    title: 'Alumni & Achievements | Shikshantar Academy School, Bastipur, Siraha',
+    description: 'Connect with alumni of Shikshantar Academy School in Bastipur, Karjanha, Siraha, and explore SEE graduate milestones, higher studies, and success stories.',
     canonical: `${SITE_URL}/alumni`,
   },
   // Private / Authenticated Portals
@@ -122,10 +122,10 @@ export default function SEOHead() {
   useEffect(() => {
     const pathname = location.pathname.toLowerCase().replace(/\/$/, '') || '/';
     const config = SEO_MAP[pathname] || {
-      title: 'Shikshantar Academy | Bastipur, Karjanha, Siraha',
-      description: 'Shikshantar Academy in Bastipur, Karjanha-05, Siraha, offering quality English-medium education from PG to Class 10 under Principal Pappu Kumar Jha.',
-      canonical: `${SITE_URL}${pathname}`,
-      isPrivate: pathname.startsWith('/admin') || pathname.startsWith('/student-profile') || pathname.startsWith('/user-approvals'),
+      title: 'Shikshantar Academy School | Bastipur, Karjanha, Siraha',
+      description: 'Official website of Shikshantar Academy School in Bastipur, Karjanha-05, Siraha, Nepal.',
+      canonical: `${SITE_URL}/`,
+      isPrivate: true,
     };
 
     // 1. Update Document Title

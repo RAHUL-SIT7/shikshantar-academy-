@@ -111,8 +111,16 @@ export interface ClassReportSummary {
 export interface DailyCollectionReportSummary {
   dateBS: string;
   academicYear: string;
+  /** Net cash collection for this B.S. date (grossCollection - refundsOnDate) */
   totalCollection: number;
+  /** Gross physical cash received on this exact B.S. date (preserved even if refunded later) */
+  grossCollection: number;
+  /** Total refunds paid out on this B.S. date */
+  refundsOutflow: number;
+  /** Net cash collection on this date = grossCollection - refundsOutflow */
+  netCollection: number;
   transactionCount: number;
+  refundCount: number;
   transactions: Array<{
     id: string;
     receiptNo: string;
@@ -123,13 +131,26 @@ export interface DailyCollectionReportSummary {
     method: string;
     status: string;
   }>;
+  refunds: Array<{
+    id: string;
+    receiptNo: string;
+    studentId: string;
+    studentName: string;
+    amount: number;
+    originalDateBS?: string;
+    reason?: string;
+  }>;
 }
 
 export interface MonthlyCollectionReportSummary {
   monthName: string;
   academicYear: string;
   totalCollection: number;
+  grossCollection: number;
+  refundsOutflow: number;
+  netCollection: number;
   transactionCount: number;
+  refundCount: number;
   dailyBreakdown: Record<string, number>;
   transactions: Array<{
     id: string;
@@ -243,8 +264,8 @@ export function canAccessFinancialReports(
 ): { allowed: boolean; reason?: string } {
   const normRole = (role || '').toLowerCase().trim();
 
-  // Admin and Accountants have full access
-  if (normRole === 'admin' || normRole === 'super_admin' || normRole === 'accountant') {
+  // Policy: Strictly THREE roles (Admin, Teacher, Student). No Accountant role.
+  if (normRole === 'admin' || normRole === 'super_admin') {
     return { allowed: true };
   }
 
@@ -461,30 +482,102 @@ export function generateClassFinancialReport(
 }
 
 /**
+ * Helper determining whether a transaction represents gross physical cash collected on its original date.
+ * BUG-FEE-011 FIX: A payment collected on Day 1 and refunded on Day 2 STILL occurred as physical cash inflow
+ * on Day 1; the refund is recorded as a cash outflow on Day 2! Cancelled same-day undo entries are excluded.
+ */
+export function isGrossCashCollectionOnOriginalDate(tx: any): boolean {
+  if (!tx) return false;
+  const st = String(tx.status || '').trim().toUpperCase();
+  if (['CANCELLED', 'VOID', 'VOIDED', 'PENDING', 'FAILED'].includes(st)) {
+    return false;
+  }
+  // Both SUCCESS/OVERRIDE_SUCCESS and REFUNDED (collected on original date, refunded later) count in gross on original date
+  return true;
+}
+
+/**
  * Generates an authoritative Daily Collection Report
+ * Preserves gross cash collected on original collection date, records refunds on refund date,
+ * and reports Gross, Refunds, and Net separately (BUG-FEE-011).
  */
 export function generateDailyCollectionReport(
   dateBS: string,
   transactions: any[],
-  academicYear: string = '2083'
+  academicYear: string = '2083',
+  refundRecords: any[] = []
 ): DailyCollectionReportSummary {
   const normTargetDate = normalizeBSDateStr(dateBS);
 
-  const dailyTx = transactions.filter(t => {
-    if (!isTransactionActive(t)) return false;
+  const dailyGrossTx = transactions.filter(t => {
+    if (!isGrossCashCollectionOnOriginalDate(t)) return false;
     const txDateBS = formatBSDate(t.date || t.createdAt);
     const txDateYMD = normalizeBSDateStr(t.dateBS || formatBSDate(t.date || t.createdAt));
     return txDateYMD === normTargetDate || txDateBS === dateBS;
   });
 
-  const totalCollection = dailyTx.reduce((sum, t) => sum + parseIntegerAmount(t.amount || 0), 0);
+  // Refunds posted on THIS date (from explicit refundRecords/cash_ledger refund entries, or refunded tx fallback)
+  const dailyRefunds: Array<{ id: string; receiptNo: string; studentId: string; studentName: string; amount: number; originalDateBS?: string; reason?: string }> = [];
+  const seenRefundTx = new Set<string>();
+
+  for (const r of refundRecords || []) {
+    const isRefundEntry =
+      r.entryKind === 'REFUND_OUTFLOW' ||
+      r.category === 'Fee Refund' ||
+      r.type === 'FULL_PAYMENT_REFUND' ||
+      r.type === 'REFUND';
+    if (!isRefundEntry) continue;
+    const rDateYMD = normalizeBSDateStr(r.refundDateBS || r.dateBS || r.date || formatBSDate(r.createdAt));
+    if (rDateYMD === normTargetDate || (r.refundDateBS || r.dateBS || r.date) === dateBS) {
+      const refKey = r.sourceTransactionId || r.transactionId || r.id;
+      seenRefundTx.add(refKey);
+      dailyRefunds.push({
+        id: r.id || refKey,
+        receiptNo: r.receiptNo || r.receipt || '',
+        studentId: r.studentId || '',
+        studentName: r.studentName || '',
+        amount: parseIntegerAmount(r.amount || 0),
+        originalDateBS: r.originalCollectionDateBS || '',
+        reason: r.reason || r.remarks || ''
+      });
+    }
+  }
+
+  // Fallback for refunded transactions that carry refundDateBS if refundRecords wasn't passed separately
+  for (const t of transactions) {
+    if (String(t.status || '').toUpperCase() !== 'REFUNDED') continue;
+    const tId = t.id || t.transactionId;
+    if (seenRefundTx.has(tId)) continue;
+    const rDateRaw = t.refundDateBS || (t.refundedAt ? formatBSDate(t.refundedAt) : '');
+    if (!rDateRaw) continue;
+    const rDateYMD = normalizeBSDateStr(rDateRaw);
+    if (rDateYMD === normTargetDate || rDateRaw === dateBS) {
+      dailyRefunds.push({
+        id: t.refundRecordId || `REF_${tId}`,
+        receiptNo: t.receiptNo || t.receipt || '',
+        studentId: t.studentId || '',
+        studentName: t.studentName || '',
+        amount: parseIntegerAmount(t.amount || 0),
+        originalDateBS: t.dateBS || t.date || '',
+        reason: t.refundReason || ''
+      });
+    }
+  }
+
+  const grossCollection = dailyGrossTx.reduce((sum, t) => sum + parseIntegerAmount(t.cashTendered ?? t.amount ?? 0) - parseIntegerAmount(t.changeReturned ?? 0), 0);
+  const refundsOutflow = dailyRefunds.reduce((sum, r) => sum + parseIntegerAmount(r.amount || 0), 0);
+  const netCollection = grossCollection - refundsOutflow;
 
   return {
     dateBS,
     academicYear,
-    totalCollection,
-    transactionCount: dailyTx.length,
-    transactions: dailyTx.map(t => ({
+    totalCollection: netCollection,
+    grossCollection,
+    refundsOutflow,
+    netCollection,
+    transactionCount: dailyGrossTx.length,
+    refundCount: dailyRefunds.length,
+    transactions: dailyGrossTx.map(t => ({
       id: t.id || t.transactionId,
       receiptNo: t.receiptNo || t.receipt || '',
       studentId: t.studentId || '',
@@ -493,43 +586,70 @@ export function generateDailyCollectionReport(
       amount: parseIntegerAmount(t.amount || 0),
       method: t.paymentMethod || t.method || 'CASH',
       status: t.status
-    }))
+    })),
+    refunds: dailyRefunds
   };
 }
 
 /**
- * Generates an authoritative Monthly Collection Report
+ * Generates an authoritative Monthly Collection Report with separate Gross, Refunds, and Net figures.
  */
 export function generateMonthlyCollectionReport(
   monthName: string,
   transactions: any[],
-  academicYear: string = '2083'
+  academicYear: string = '2083',
+  refundRecords: any[] = []
 ): MonthlyCollectionReportSummary {
   const normTargetMonth = normalizeBSMonth(monthName);
   const dailyBreakdown: Record<string, number> = {};
 
   const monthlyTx = transactions.filter(t => {
-    if (!isTransactionActive(t)) return false;
-    const txMonth = normalizeBSMonth(t.monthBS || extractBSMonthName(t.date || t.createdAt));
-    const txYear = extractBSYear(t.date || t.createdAt, academicYear);
+    if (!isGrossCashCollectionOnOriginalDate(t)) return false;
+    const txMonth = normalizeBSMonth(t.monthBS || extractBSMonthName(t.dateBS || t.date || t.createdAt));
+    const txYear = extractBSYear(t.dateBS || t.date || t.createdAt, academicYear);
 
     if (academicYear && txYear !== academicYear) return false;
     return txMonth === normTargetMonth;
   });
 
-  let totalCollection = 0;
+  let grossCollection = 0;
   monthlyTx.forEach(t => {
     const amt = parseIntegerAmount(t.amount || 0);
-    totalCollection += amt;
+    grossCollection += amt;
     const dateKey = normalizeBSDateStr(t.dateBS || formatBSDate(t.date || t.createdAt));
     dailyBreakdown[dateKey] = (dailyBreakdown[dateKey] || 0) + amt;
   });
 
+  let refundsOutflow = 0;
+  let refundCount = 0;
+  for (const r of refundRecords || []) {
+    const isRefundEntry =
+      r.entryKind === 'REFUND_OUTFLOW' ||
+      r.category === 'Fee Refund' ||
+      r.type === 'FULL_PAYMENT_REFUND' ||
+      r.type === 'REFUND';
+    if (!isRefundEntry) continue;
+    const rDate = r.refundDateBS || r.dateBS || r.date || r.createdAt;
+    const rMonth = normalizeBSMonth(extractBSMonthName(rDate));
+    const rYear = extractBSYear(rDate, academicYear);
+    if (academicYear && rYear !== academicYear) continue;
+    if (rMonth === normTargetMonth) {
+      refundsOutflow += parseIntegerAmount(r.amount || 0);
+      refundCount++;
+    }
+  }
+
+  const netCollection = grossCollection - refundsOutflow;
+
   return {
     monthName: normTargetMonth,
     academicYear,
-    totalCollection,
+    totalCollection: netCollection,
+    grossCollection,
+    refundsOutflow,
+    netCollection,
     transactionCount: monthlyTx.length,
+    refundCount,
     dailyBreakdown,
     transactions: monthlyTx.map(t => ({
       id: t.id || t.transactionId,
@@ -603,7 +723,7 @@ export function generateSchoolFinancialAnalytics(
       return;
     }
 
-    const txMonth = normalizeBSMonth(t.monthBS || extractBSMonthName(t.date || t.createdAt));
+    const txMonth = normalizeBSMonth(t.monthBS || extractBSMonthName(t.dateBS || t.date || t.createdAt));
     if (monthCollectionBreakdown[txMonth] !== undefined) {
       monthCollectionBreakdown[txMonth] += amt;
     }

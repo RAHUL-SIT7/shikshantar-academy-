@@ -531,8 +531,8 @@ Submitted via Digital Admission Portal.`;
     return (
       <div className="flex flex-col items-center justify-center py-20">
       <Helmet>
-        <title>Admissions | Shikshantar Academy</title>
-        <meta name="description" content="Apply for admission to Shikshantar Academy. Check fee structures, requirements, and enroll online." />
+        <title>Admission | Shikshantar Academy School, Bastipur, Karjanha, Siraha</title>
+        <meta name="description" content="Admissions open at Shikshantar Academy School in Bastipur, Karjanha, Siraha. Apply online for Playgroup to Class 10 English-medium education in Siraha." />
         <link rel="canonical" href="https://www.shikshantaracademy.edu.np/admission" />
       </Helmet>
       

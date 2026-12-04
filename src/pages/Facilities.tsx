@@ -212,8 +212,8 @@ export default function Facilities() {
   return (
     <div className="flex flex-col gap-6 p-2 sm:p-4 md:p-6 text-primary min-h-screen overflow-x-hidden">
       <Helmet>
-        <title>Facilities | Shikshantar Academy</title>
-        <meta name="description" content="Explore the modern facilities, science labs, computer labs, and library at Shikshantar Academy." />
+        <title>Campus &amp; Facilities | Shikshantar Academy School, Bastipur, Siraha</title>
+        <meta name="description" content="Explore school facilities at Shikshantar Academy in Bastipur, Karjanha, Siraha: computer lab, science laboratory, library, playground, and school bus transport." />
         <link rel="canonical" href="https://www.shikshantaracademy.edu.np/facilities" />
       </Helmet>
       

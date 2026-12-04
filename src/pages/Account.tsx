@@ -37,6 +37,7 @@ import {
   SiblingChildSummary,
   SIBLING_SWITCH_EVENT,
 } from '../lib/siblingFamilyAccountEngine';
+import { buildStudentYearWiseLedger } from '../lib/yearWiseLedgerEngine';
 
 // Standard 12 Nepali Academic Months in Canonical Order
 const NEPALI_ACADEMIC_MONTHS = [
@@ -135,6 +136,8 @@ export default function Account() {
   const [activeSiblingUid, setActiveSiblingUid] = useState<string>('');
   const [familyId, setFamilyId] = useState<string | null>(null);
   const [familyDuesByUid, setFamilyDuesByUid] = useState<Record<string, number>>({});
+  const [physicalRegisterRefs, setPhysicalRegisterRefs] = useState<Array<{ academicYear: string; physicalRegisterRef: string }>>([]);
+  const [selectedLedgerYear, setSelectedLedgerYear] = useState<string>('');
 
   const toggleMonthExpand = (month: string) => {
     setExpandedMonths(prev => ({ ...prev, [month]: !prev[month] }));
@@ -256,6 +259,21 @@ export default function Account() {
         }, (err) => {
           console.warn('Account: userDocRef subscription warning:', err?.message);
         });
+
+        // 1b. Fetch student's own physical register folio reference (read-only, IDOR-safe)
+        getDocs(query(collection(db, 'student_physical_registers'), where('studentId', '==', studentId)))
+          .then((regSnap) => {
+            const list = regSnap.docs
+              .map((d) => {
+                const rd = d.data() as any;
+                const refStr = rd.physicalRegisterRef || (rd.registerNo && rd.folioPageNo ? `Reg ${rd.registerNo} / Page ${rd.folioPageNo}` : '');
+                return { academicYear: String(rd.academicYear || ''), physicalRegisterRef: String(refStr) };
+              })
+              .filter((r) => r.physicalRegisterRef)
+              .sort((a, b) => b.academicYear.localeCompare(a.academicYear));
+            setPhysicalRegisterRefs(list);
+          })
+          .catch(() => setPhysicalRegisterRefs([]));
 
         // 2. Listen to settings/fee_structure
         unsubSettings = onSnapshot(doc(db, 'settings', 'fee_structure'), (settingsSnap) => {
@@ -427,12 +445,12 @@ export default function Account() {
   const detailedLedger = React.useMemo(() => {
     if (!studentRecord) return [];
 
-    const tuitionFee = Number(studentRecord.monthlyFee || feeStructure?.tuitionFee || 1000);
-    const examFee = Number(studentRecord.examFee || 0);
-    const otherFee = Number(studentRecord.otherFee || 0);
+    const tuitionFee = Math.round(Number(studentRecord.monthlyFee || feeStructure?.tuitionFee || 0));
+    const examFee = Math.round(Number(studentRecord.examFee || 0));
+    const otherFee = Math.round(Number(studentRecord.otherFee || 0));
 
     const isTransportIncluded = studentRecord.hasTransportation === 'Yes' || (studentRecord.transportRoute && studentRecord.transportRoute !== '') || Number(studentRecord.transportFee) > 0;
-    const resolvedTransportFee = isTransportIncluded ? Number(studentRecord.transportFee || 400) : 0;
+    const resolvedTransportFee = isTransportIncluded ? Math.round(Number(studentRecord.transportFee || 0)) : 0;
 
     const realFees = studentRecord.fees || [];
     const studentRemitBills = studentRecord.remitBills || [];
@@ -445,7 +463,7 @@ export default function Account() {
       return hasComp && b.status === 'paid';
     });
 
-    const monthlyComputerFee = hasPaidComputerFeeInAnyMonth ? Number(studentRecord.computerFee || feeStructure?.computerFee || 500) : 0;
+    const monthlyComputerFee = hasPaidComputerFeeInAnyMonth ? Math.round(Number(studentRecord.computerFee || feeStructure?.computerFee || 0)) : 0;
     const hasScholarship = studentRecord.scholarshipStatus === 'Provided';
     const scholarshipAmount = hasScholarship ? Number(studentRecord.scholarshipAmount || 0) : 0;
 
@@ -575,16 +593,19 @@ export default function Account() {
     const seen = new Set<string>();
 
     const sId = (studentRecord.id || studentRecord.studentId || '').trim();
-    const sName = (studentRecord.name || '').trim().toLowerCase();
-    const sRoll = String(studentRecord.rollNumber || studentRecord.roll || '').trim();
-    const sClass = String(studentRecord.class || '').trim().toLowerCase();
+    const sPermId = String(studentRecord.permanentStudentId || '').trim();
+    const sLegacyId = String(studentRecord.studentId || '').trim();
 
     transactions.forEach((tx: any) => {
-      const matchId = tx.studentId && String(tx.studentId).trim() === sId;
-      const matchName = tx.studentName && String(tx.studentName).trim().toLowerCase() === sName;
-      const matchRoll = sRoll && tx.rollNo && String(tx.rollNo).trim() === sRoll && (!tx.className || String(tx.className).trim().toLowerCase() === sClass);
+      // Strict ID-only matching (never match by name or roll number to prevent cross-student IDOR exposure)
+      const txStudentId = String(tx.studentId || '').trim();
+      const txPermId = String(tx.permanentStudentId || '').trim();
+      const matchId = Boolean(
+        (txStudentId && (txStudentId === sId || (sLegacyId && txStudentId === sLegacyId) || (sPermId && txStudentId === sPermId))) ||
+        (txPermId && sPermId && txPermId === sPermId)
+      );
 
-      if (matchId || matchName || matchRoll) {
+      if (matchId) {
         const key = tx.receipt || tx.receiptNo || tx.id;
         if (!seen.has(key)) {
           seen.add(key);
@@ -667,6 +688,28 @@ export default function Account() {
     return Number(studentRecord?.previousDue || studentRecord?.previousYearBalance || studentRecord?.backDues || 0);
   }, [studentRecord]);
 
+  // Year-Wise Ledger Summary (Current / Previous / Archive — zero double counting)
+  const studentYearWiseLedger = React.useMemo(() => {
+    if (!studentRecord?.id) return null;
+    const cleanYr = String(feeStructure?.academicYear || '2083').replace(/[^0-9]/g, '') || '2083';
+    return buildStudentYearWiseLedger({
+      studentId: studentRecord.id,
+      currentAcademicYear: cleanYr,
+      bills: remitBills,
+      transactions: studentTransactions,
+      advances: advances.map((a: any) => ({
+        ...a,
+        remainingAmount: a.remainingAmount ?? a.remainingCredit ?? a.amount ?? 0
+      })),
+    });
+  }, [studentRecord, feeStructure, remitBills, studentTransactions, advances]);
+
+  const activeStudentYearBucket = React.useMemo(() => {
+    if (!studentYearWiseLedger || studentYearWiseLedger.years.length === 0) return null;
+    const target = selectedLedgerYear || studentYearWiseLedger.currentAcademicYear;
+    return studentYearWiseLedger.years.find((y) => y.academicYear === target) || studentYearWiseLedger.years[0];
+  }, [studentYearWiseLedger, selectedLedgerYear]);
+
   // Open Receipt Handler for CashReceiptModal
   const handleOpenReceipt = (txRaw: any) => {
     const linkedBill = remitBills.find(b => b.id === txRaw.remitBillId || b.billNo === txRaw.remitBillId || b.billNo === txRaw.billNo);
@@ -723,9 +766,12 @@ export default function Account() {
       advanceCreated: Number(txRaw.advanceCreated || 0),
       excessReturned: Number(txRaw.excessReturned || txRaw.changeReturned || 0),
       changeReturned: Number(txRaw.changeReturned || 0),
-      cashierName: txRaw.cashierName || txRaw.collectedBy || 'School Accountant',
+      cashierName: txRaw.cashierName || txRaw.collectedBy || 'Accounts Administration',
       remarks: txRaw.remarks || txRaw.particulars || 'Fee Payment Settlement',
-      handwrittenLedgerNo: txRaw.handwrittenLedgerNo || txRaw.ledgerPageNo || ''
+      handwrittenLedgerNo: txRaw.handwrittenLedgerNo || txRaw.ledgerPageNo || '',
+      permanentStudentId: studentRecord?.permanentStudentId || txRaw.permanentStudentId,
+      physicalRegisterRef: txRaw.physicalRegisterRef,
+      existingAdvanceConsumed: Number(txRaw.existingAdvanceConsumed || 0),
     };
 
     setSelectedReceipt(receiptModalData);
@@ -1026,6 +1072,68 @@ export default function Account() {
           </div>
         </div>
       )}
+
+      {/* 0. PERMANENT LEDGER IDENTITY & YEAR-WISE ARCHIVE SUMMARY */}
+      <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 shadow-xs space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs font-black text-slate-900 uppercase tracking-wide">
+              {studentRecord?.name || studentRecord?.fullName || 'Student Account'}
+            </span>
+            <span className="px-2.5 py-0.5 rounded-lg bg-blue-50 border border-blue-200 text-blue-800 font-mono text-[11px] font-black">
+              Ledger ID: {studentRecord?.permanentStudentId || studentRecord?.studentId || 'Pending Assignment'}
+            </span>
+            {physicalRegisterRefs[0]?.physicalRegisterRef && (
+              <span className="px-2.5 py-0.5 rounded-lg bg-indigo-50 border border-indigo-200 text-indigo-800 font-mono text-[11px] font-bold">
+                Physical Folio ({physicalRegisterRefs[0].academicYear} BS): {physicalRegisterRefs[0].physicalRegisterRef}
+              </span>
+            )}
+          </div>
+          {studentYearWiseLedger && studentYearWiseLedger.years.length > 0 && (
+            <div className="flex flex-wrap gap-1.5">
+              {studentYearWiseLedger.years.map((yb) => (
+                <button
+                  key={yb.academicYear}
+                  type="button"
+                  onClick={() => setSelectedLedgerYear(yb.academicYear)}
+                  className={`px-2.5 py-1 rounded-lg text-[10px] font-black uppercase transition cursor-pointer ${
+                    activeStudentYearBucket?.academicYear === yb.academicYear
+                      ? 'bg-slate-900 text-white'
+                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  }`}
+                >
+                  {yb.academicYear} BS ({yb.bucket})
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {activeStudentYearBucket && (
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 text-xs pt-2 border-t border-slate-100">
+            <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200">
+              <span className="text-[9px] font-black uppercase text-amber-700 block">Opening Due</span>
+              <strong className="font-mono text-sm text-amber-950">NRs. {activeStudentYearBucket.openingDueBalance.toLocaleString()}</strong>
+            </div>
+            <div className="p-2.5 rounded-xl bg-blue-50 border border-blue-200">
+              <span className="text-[9px] font-black uppercase text-blue-700 block">Opening Advance</span>
+              <strong className="font-mono text-sm text-blue-950">NRs. {activeStudentYearBucket.openingAdvanceBalance.toLocaleString()}</strong>
+            </div>
+            <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200">
+              <span className="text-[9px] font-black uppercase text-slate-500 block">{activeStudentYearBucket.academicYear} Billed</span>
+              <strong className="font-mono text-sm text-slate-900">NRs. {activeStudentYearBucket.currentYearBilled.toLocaleString()}</strong>
+            </div>
+            <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200">
+              <span className="text-[9px] font-black uppercase text-emerald-700 block">{activeStudentYearBucket.academicYear} Paid</span>
+              <strong className="font-mono text-sm text-emerald-900">NRs. {activeStudentYearBucket.currentYearCollected.toLocaleString()}</strong>
+            </div>
+            <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200">
+              <span className="text-[9px] font-black uppercase text-rose-700 block">Total Payable</span>
+              <strong className="font-mono text-sm text-rose-900">NRs. {activeStudentYearBucket.totalPayableIncludingOpening.toLocaleString()}</strong>
+            </div>
+          </div>
+        )}
+      </div>
 
       {/* 1. TOP DUE ALERT / ZERO-DEBT STATUS & CASH-ONLY SCHOOL POLICY BANNER */}
       <div className="flex flex-col gap-3">

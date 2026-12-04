@@ -485,6 +485,9 @@ export default function UserApprovals() {
       const opId = `OP_USER_EDIT_${id}_${stableRequestId}`;
       const userRef = doc(db, 'users', id);
 
+      let capturedBeforeState: Record<string, any> | null = null;
+      let capturedAfterState: Record<string, any> | null = null;
+
       await runTransaction(db, async (tx) => {
         const userSnap = await tx.get(userRef);
         if (!userSnap.exists()) {
@@ -514,9 +517,15 @@ export default function UserApprovals() {
           return;
         }
 
+        capturedBeforeState = beforeState;
+        capturedAfterState = afterState;
         tx.update(userRef, updateData);
+      });
 
-        const auditPayload = await buildAuthoritativeAuditPayload({
+      if (capturedBeforeState && capturedAfterState) {
+        const bState = capturedBeforeState as Record<string, any>;
+        const aState = capturedAfterState as Record<string, any>;
+        void recordAuditLog({
           category: 'security',
           actionType: 'USER_PROFILE_UPDATED',
           action: 'USER_PROFILE_UPDATED',
@@ -524,16 +533,14 @@ export default function UserApprovals() {
           targetId: id,
           studentId: id,
           studentName: editingUser.fullName || editingUser.email || 'User',
-          beforeState,
-          afterState,
-          previousValue: `Class: ${beforeState.class || '-'}, Roll: ${beforeState.rollNumber || '-'}, Name: ${beforeState.fullName}`,
-          newValue: `Class: ${afterState.class || '-'}, Roll: ${afterState.rollNumber || '-'}, Name: ${afterState.fullName}`,
+          beforeState: bState,
+          afterState: aState,
+          previousValue: `Class: ${bState.class || '-'}, Roll: ${bState.rollNumber || '-'}, Name: ${bState.fullName}`,
+          newValue: `Class: ${aState.class || '-'}, Roll: ${aState.rollNumber || '-'}, Name: ${aState.fullName}`,
           reason: 'Administrator updated user profile information',
           operationId: opId
-        }, opId);
-
-        tx.set(doc(db, 'audit_logs', opId), auditPayload);
-      });
+        });
+      }
 
       setStatus({ type: 'success', message: `User ${editingUser.fullName || editingUser.email} updated successfully.` });
       setEditingUser(null);
@@ -564,6 +571,7 @@ export default function UserApprovals() {
       const opId = `OP_ROLE_CHANGE_${userId}_${stableRequestId}`;
       const userRef = doc(db, 'users', userId);
 
+      let roleAuditMeta: { currentRole: string; currentTier: any; newTier: any; targetName: string } | null = null;
       await runTransaction(db, async (tx) => {
         const userSnap = await tx.get(userRef);
         if (!userSnap.exists()) {
@@ -585,25 +593,33 @@ export default function UserApprovals() {
           tx.update(userRef, { role: newRole, adminTier: null });
         }
 
-        const auditPayload = await buildAuthoritativeAuditPayload({
+        roleAuditMeta = {
+          currentRole,
+          currentTier,
+          newTier,
+          targetName: currentData.fullName || currentData.email || 'User'
+        };
+      });
+
+      if (roleAuditMeta) {
+        const meta = roleAuditMeta as { currentRole: string; currentTier: any; newTier: any; targetName: string };
+        void recordAuditLog({
           category: 'security',
           actionType: 'ROLE_CHANGED',
           action: 'ROLE_CHANGED',
           targetType: 'user',
           targetId: userId,
           studentId: userId,
-          studentName: currentData.fullName || currentData.email || 'User',
-          beforeState: { role: currentRole, adminTier: currentTier },
-          afterState: { role: newRole, adminTier: newTier },
-          previousValue: `Role: ${currentRole}`,
+          studentName: meta.targetName,
+          beforeState: { role: meta.currentRole, adminTier: meta.currentTier },
+          afterState: { role: newRole, adminTier: meta.newTier },
+          previousValue: `Role: ${meta.currentRole}`,
           newValue: `Role: ${newRole} (Tier: ${newRole === 'admin' ? 'secondary' : 'none'})`,
           reason: `Administrator updated role to ${newRole}`,
           operationId: opId,
-          meta: { userId, previousRole: currentRole, newRole }
-        }, opId);
-
-        tx.set(doc(db, 'audit_logs', opId), auditPayload);
-      });
+          meta: { userId, previousRole: meta.currentRole, newRole }
+        });
+      }
 
       setStatus({ type: 'success', message: `Role changed to ${newRole}.` });
     } catch (error: any) {
@@ -627,6 +643,7 @@ export default function UserApprovals() {
       const opId = `OP_TIER_CHANGE_${userId}_${stableRequestId}`;
       const userRef = doc(db, 'users', userId);
 
+      let tierAuditMeta: { currentTier: string; targetName: string } | null = null;
       await runTransaction(db, async (tx) => {
         const userSnap = await tx.get(userRef);
         if (!userSnap.exists()) {
@@ -641,26 +658,31 @@ export default function UserApprovals() {
         }
 
         tx.update(userRef, { adminTier: tier });
+        tierAuditMeta = {
+          currentTier,
+          targetName: currentData.fullName || currentData.email || 'Administrator'
+        };
+      });
 
-        const auditPayload = await buildAuthoritativeAuditPayload({
+      if (tierAuditMeta) {
+        const meta = tierAuditMeta as { currentTier: string; targetName: string };
+        void recordAuditLog({
           category: 'security',
           actionType: 'ADMIN_TIER_CHANGED',
           action: 'ADMIN_TIER_CHANGED',
           targetType: 'user',
           targetId: userId,
           studentId: userId,
-          studentName: currentData.fullName || currentData.email || 'Administrator',
-          beforeState: { adminTier: currentTier },
+          studentName: meta.targetName,
+          beforeState: { adminTier: meta.currentTier },
           afterState: { adminTier: tier },
-          previousValue: `Admin Tier: ${currentTier} (${currentTier === 'primary' ? '1° Admin' : '2° Admin'})`,
+          previousValue: `Admin Tier: ${meta.currentTier} (${meta.currentTier === 'primary' ? '1° Admin' : '2° Admin'})`,
           newValue: `Admin Tier: ${tier} (${tier === 'primary' ? '1° Admin' : '2° Admin'})`,
           reason: `Primary Administrator changed governance tier to ${tier === 'primary' ? '1° Admin (Primary)' : '2° Admin (Secondary)'}`,
           operationId: opId,
-          meta: { userId, previousTier: currentTier, newTier: tier }
-        }, opId);
-
-        tx.set(doc(db, 'audit_logs', opId), auditPayload);
-      });
+          meta: { userId, previousTier: meta.currentTier, newTier: tier }
+        });
+      }
 
       setStatus({ type: 'success', message: `Admin tier updated to ${tier}.` });
     } catch (error: any) {
@@ -727,34 +749,32 @@ export default function UserApprovals() {
           deletionRequestedAt: serverTimestamp(),
           lastAttemptAt: serverTimestamp()
         });
+      });
 
-        const reqAuditPayload = await buildAuthoritativeAuditPayload({
-          category: 'security',
-          actionType: 'USER_DELETION_REQUESTED',
-          action: 'USER_DELETION_REQUESTED',
-          targetType: 'user',
-          targetId: userToDelete.id,
-          studentId: userToDelete.id,
-          studentName: preData.fullName || preData.email || 'User',
-          beforeState: {
-            id: userToDelete.id,
-            email: preData.email || '',
-            fullName: preData.fullName || '',
-            role: preData.role || '',
-            adminTier: preData.adminTier || null,
-            status: preData.status || 'active'
-          },
-          afterState: {
-            status: 'DELETION_PENDING',
-            deletionOperationId: opId
-          },
-          previousValue: `Status: ${preData.status || 'active'} | User: ${preData.fullName || preData.email}`,
-          newValue: 'Status: DELETION_PENDING (Phase 1 initiated)',
-          reason: 'Administrator requested user account deletion',
-          operationId: `${opId}_REQ`
-        }, `${opId}_REQ`);
-
-        tx.set(doc(db, 'audit_logs', `${opId}_REQ`), reqAuditPayload);
+      void recordAuditLog({
+        category: 'security',
+        actionType: 'USER_DELETION_REQUESTED',
+        action: 'USER_DELETION_REQUESTED',
+        targetType: 'user',
+        targetId: userToDelete.id,
+        studentId: userToDelete.id,
+        studentName: preData.fullName || preData.email || 'User',
+        beforeState: {
+          id: userToDelete.id,
+          email: preData.email || '',
+          fullName: preData.fullName || '',
+          role: preData.role || '',
+          adminTier: preData.adminTier || null,
+          status: preData.status || 'active'
+        },
+        afterState: {
+          status: 'DELETION_PENDING',
+          deletionOperationId: opId
+        },
+        previousValue: `Status: ${preData.status || 'active'} | User: ${preData.fullName || preData.email}`,
+        newValue: 'Status: DELETION_PENDING (Phase 1 initiated)',
+        reason: 'Administrator requested user account deletion',
+        operationId: `${opId}_REQ`
       });
 
       // PHASE 2: Delete Firebase Authentication account via backend API
@@ -797,24 +817,21 @@ export default function UserApprovals() {
               deletionError: finalErrorMsg,
               lastAttemptAt: serverTimestamp()
             });
-
-            const failAuditPayload = await buildAuthoritativeAuditPayload({
-              category: 'security',
-              actionType: 'USER_AUTH_DELETE_FAILED',
-              action: 'USER_AUTH_DELETE_FAILED',
-              targetType: 'user',
-              targetId: userToDelete.id,
-              studentId: userToDelete.id,
-              studentName: preData.fullName || preData.email || 'User',
-              beforeState: { status: 'DELETION_PENDING' },
-              afterState: { status: 'DELETION_FAILED', error: finalErrorMsg },
-              previousValue: 'Status: DELETION_PENDING',
-              newValue: `Status: DELETION_FAILED (${finalErrorMsg})`,
-              reason: `Firebase Auth deletion failed: ${finalErrorMsg}`,
-              operationId: `${opId}_FAIL`
-            }, `${opId}_FAIL`);
-
-            tx.set(doc(db, 'audit_logs', `${opId}_FAIL`), failAuditPayload);
+          });
+          void recordAuditLog({
+            category: 'security',
+            actionType: 'USER_AUTH_DELETE_FAILED',
+            action: 'USER_AUTH_DELETE_FAILED',
+            targetType: 'user',
+            targetId: userToDelete.id,
+            studentId: userToDelete.id,
+            studentName: preData.fullName || preData.email || 'User',
+            beforeState: { status: 'DELETION_PENDING' },
+            afterState: { status: 'DELETION_FAILED', error: finalErrorMsg },
+            previousValue: 'Status: DELETION_PENDING',
+            newValue: `Status: DELETION_FAILED (${finalErrorMsg})`,
+            reason: `Firebase Auth deletion failed: ${finalErrorMsg}`,
+            operationId: `${opId}_FAIL`
           });
         } catch (dbErr) {
           console.warn("Could not record DELETION_FAILED state in Firestore:", dbErr);
@@ -852,36 +869,34 @@ export default function UserApprovals() {
           reconciliationRequired: false,
           updatedAt: serverTimestamp()
         }, { merge: false });
+      });
 
-        const auditPayload = await buildAuthoritativeAuditPayload({
-          category: 'security',
-          actionType: 'USER_DELETED',
-          action: 'USER_DELETED',
-          targetType: 'user',
-          targetId: userToDelete.id,
-          studentId: userToDelete.id,
-          studentName: preData.fullName || preData.email || 'User',
-          beforeState: {
-            id: userToDelete.id,
-            email: preData.email || '',
-            fullName: preData.fullName || '',
-            role: preData.role || '',
-            adminTier: preData.adminTier || null,
-            status: preData.status || 'active'
-          },
-          afterState: { 
-            status: 'DELETED', 
-            deleted: true, 
-            authDeleted: true,
-            deletionOperationId: opId 
-          },
-          previousValue: `User: ${preData.fullName || preData.email} | Role: ${preData.role} | Tier: ${preData.adminTier || 'none'}`,
-          newValue: 'Account deleted from Firebase Auth and tombstoned in Firestore',
-          reason: 'Administrator confirmed deletion of user account and profile',
-          operationId: opId
-        }, opId);
-
-        tx.set(doc(db, 'audit_logs', opId), auditPayload);
+      void recordAuditLog({
+        category: 'security',
+        actionType: 'USER_DELETED',
+        action: 'USER_DELETED',
+        targetType: 'user',
+        targetId: userToDelete.id,
+        studentId: userToDelete.id,
+        studentName: preData.fullName || preData.email || 'User',
+        beforeState: {
+          id: userToDelete.id,
+          email: preData.email || '',
+          fullName: preData.fullName || '',
+          role: preData.role || '',
+          adminTier: preData.adminTier || null,
+          status: preData.status || 'active'
+        },
+        afterState: { 
+          status: 'DELETED', 
+          deleted: true, 
+          authDeleted: true,
+          deletionOperationId: opId 
+        },
+        previousValue: `User: ${preData.fullName || preData.email} | Role: ${preData.role} | Tier: ${preData.adminTier || 'none'}`,
+        newValue: 'Account deleted from Firebase Auth and tombstoned in Firestore',
+        reason: 'Administrator confirmed deletion of user account and profile',
+        operationId: opId
       });
 
       setStatus({ type: 'success', message: 'User account and profile deleted successfully.' });

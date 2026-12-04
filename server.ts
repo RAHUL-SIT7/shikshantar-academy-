@@ -56,6 +56,20 @@ import {
   shouldSkipAdminFirestore,
   markAdminCredentialsUnavailable
 } from './api/_lib/firestoreRest.js';
+import {
+  hashApprovalPin,
+  verifyApprovalPin,
+  validateApprovalPinFormat,
+  computeServerApprovalPayloadHash,
+  generateSingleUseApprovalToken,
+  hashApprovalToken,
+  validateBoundApprovalConsumption,
+  formatPermanentStudentLedgerId,
+  parsePermanentStudentLedgerSequence,
+  DEFAULT_APPROVAL_TOKEN_TTL_MS,
+  DEFAULT_MAX_PIN_FAILURES,
+  DEFAULT_PIN_LOCKOUT_MS
+} from './api/_lib/feeGovernanceCrypto.js';
 
 function parseCookieHeader(req: Request): Record<string, string> {
   const rawCookieHeader = String(req.headers.cookie || '');
@@ -9782,19 +9796,35 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
 
     // 2. Nodemailer SMTP transport (with automatic Gmail port 465 <-> 587 TLS retry)
     const smtpSender = smtpConfig.fromSecurity || smtpConfig.user || 'securityalerts@shikshantaracademy.edu.np';
+    const isGmailSmtp = smtpConfig.host.toLowerCase().includes('gmail');
+    const smtpFromAddr = isGmailSmtp ? (smtpConfig.user || smtpSender) : smtpSender;
     if (!smtpConfig.configured || !smtpConfig.transportOptions) {
       console.log(`[${params.logPrefix} SIMULATED] Mail for ${maskEmailAddress(params.toEmail)} from ${smtpSender}`);
       return { success: true, simulated: true, senderEmail: smtpSender };
     }
 
-    if (!params.bypassCooldown && (sendLoginAlertEmail as any)._authCooldownUntilMs > Date.now()) {
+    const smtpCredFingerprint = crypto
+      .createHash('sha256')
+      .update(`${smtpConfig.host}|${smtpConfig.port}|${smtpConfig.user}|${String(smtpConfig.transportOptions?.auth?.pass || '')}`)
+      .digest('hex')
+      .slice(0, 16);
+    const cooldownState = (sendLoginAlertEmail as any)._authCooldownState as
+      | { fingerprint: string; untilMs: number }
+      | undefined;
+
+    if (
+      !params.bypassCooldown &&
+      cooldownState &&
+      cooldownState.fingerprint === smtpCredFingerprint &&
+      cooldownState.untilMs > Date.now()
+    ) {
       return {
         success: false,
         simulated: false,
         authFailed: true,
-        senderEmail: smtpSender,
+        senderEmail: smtpFromAddr,
         errorCode: 'SMTP_AUTH_FAILED',
-        errorHint: 'Mail server rejected SMTP_USER / SMTP_PASSWORD. Verify your 16-character Google App Password in Vercel Environment Variables.'
+        errorHint: 'Mail server rejected SMTP_USER / SMTP_PASSWORD. Configure RESEND_API_KEY or update SMTP_USER and a valid 16-character Google App Password (SMTP_PASSWORD) in Settings / Environment Variables.'
       };
     }
 
@@ -9811,16 +9841,16 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
     };
 
     try {
-      await sendWithOptions(smtpConfig.transportOptions, smtpSender);
-      (sendLoginAlertEmail as any)._authCooldownUntilMs = 0;
-      console.log(`[${params.logPrefix}] Sent via SMTP (${smtpSender}) to ${maskEmailAddress(params.toEmail)}`);
-      return { success: true, senderEmail: smtpSender };
+      await sendWithOptions(smtpConfig.transportOptions, smtpFromAddr);
+      (sendLoginAlertEmail as any)._authCooldownState = undefined;
+      console.log(`[${params.logPrefix}] Sent via SMTP (${smtpFromAddr}) to ${maskEmailAddress(params.toEmail)}`);
+      return { success: true, senderEmail: smtpFromAddr };
     } catch (firstErr: any) {
       const errMsg = String(firstErr?.message || '');
       const isAuth = isSmtpAuthError(firstErr);
 
       // If Gmail/SMTP failed on TLS/port (not auth), immediately retry on alternate TLS port (465 <-> 587)
-      if (!isAuth && smtpConfig.host.toLowerCase().includes('gmail')) {
+      if (!isAuth && isGmailSmtp) {
         const altPort = smtpConfig.port === 465 ? 587 : 465;
         const altSecure = altPort === 465;
         const altOpts = {
@@ -9830,36 +9860,39 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
           ...(altPort === 587 ? { requireTLS: true } : { requireTLS: undefined })
         };
         try {
-          await sendWithOptions(altOpts, smtpConfig.user || smtpSender);
-          (sendLoginAlertEmail as any)._authCooldownUntilMs = 0;
+          await sendWithOptions(altOpts, smtpFromAddr);
+          (sendLoginAlertEmail as any)._authCooldownState = undefined;
           console.log(`[${params.logPrefix}] Sent via SMTP fallback port ${altPort} to ${maskEmailAddress(params.toEmail)}`);
-          return { success: true, senderEmail: smtpConfig.user || smtpSender };
+          return { success: true, senderEmail: smtpFromAddr };
         } catch (retryErr: any) {
-          console.error(`[${params.logPrefix}] SMTP fallback port ${altPort} failed:`, retryErr?.code || retryErr?.message);
+          console.warn(`[${params.logPrefix}] SMTP fallback port ${altPort} failed:`, retryErr?.code || retryErr?.message);
           firstErr = retryErr;
         }
       }
 
       if (isSmtpAuthError(firstErr)) {
-        (sendLoginAlertEmail as any)._authCooldownUntilMs = Date.now() + 2 * 60 * 1000;
-        console.error(`[${params.logPrefix}] SMTP auth rejected by mail provider (${firstErr?.code || 'EAUTH'}).`);
+        (sendLoginAlertEmail as any)._authCooldownState = {
+          fingerprint: smtpCredFingerprint,
+          untilMs: Date.now() + 2 * 60 * 1000
+        };
+        console.info(`[${params.logPrefix}] Outbound SMTP credentials not accepted by mail provider. Update RESEND_API_KEY or SMTP_PASSWORD in Settings.`);
         return {
           success: false,
           authFailed: true,
-          senderEmail: smtpSender,
+          senderEmail: smtpFromAddr,
           errorCode: 'SMTP_AUTH_FAILED',
-          errorHint: 'Gmail rejected SMTP login credentials. Generate a fresh 16-character Google App Password for SMTP_PASSWORD in Vercel and redeploy.',
+          errorHint: 'Mail server rejected SMTP login credentials. Configure RESEND_API_KEY or set a fresh 16-character Google App Password for SMTP_PASSWORD in Settings / Environment Variables.',
           error: 'SMTP credentials rejected by mail provider.'
         };
       }
 
       const code = String(firstErr?.code || 'SMTP_ERROR');
-      console.error(`[${params.logPrefix}] SMTP delivery failed (${code}):`, errMsg);
+      console.info(`[${params.logPrefix}] Outbound SMTP delivery deferred (${code}).`);
       return {
         success: false,
-        senderEmail: smtpSender,
+        senderEmail: smtpFromAddr,
         errorCode: code,
-        errorHint: `Email server could not deliver the code (${code}). Please click Resend Code or check SMTP settings.`,
+        errorHint: `Email server could not deliver the code (${code}). Please click Resend Code or check mail settings.`,
         error: errMsg || 'Failed to dispatch verification email.'
       };
     }
@@ -10178,7 +10211,10 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
 
         if (activeChallenge) {
           const remainingSec = Math.max(1, Math.ceil((Number(activeChallenge.expiresAtMs) - nowMs) / 1000));
-          const cooldownLeft = Math.max(0, Math.ceil(((Number(activeChallenge.lastSentAtMs || 0) + 60000) - nowMs) / 1000));
+          const cooldownLeft =
+            activeChallenge.emailDispatched === true
+              ? Math.max(0, Math.ceil(((Number(activeChallenge.lastSentAtMs || 0) + 60000) - nowMs) / 1000))
+              : 0;
           return res.json({
             success: true,
             requiresDeviceVerification: true,
@@ -10224,6 +10260,7 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
 
       const currentLocKey = normalizeLocationKey(location);
       let matchedTrustDocId: string | null = null;
+      let locationDriftTrustDocId: string | null = null;
       let upgradedTrustToken: string | null = null;
       let verificationReason: 'NEW_BROWSER_OR_DEVICE' | 'NEW_LOCATION' | 'DEVICE_MISMATCH' | null = null;
 
@@ -10346,6 +10383,7 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
               verificationReason = 'DEVICE_MISMATCH';
             } else if (locationChanged) {
               verificationReason = 'NEW_LOCATION';
+              locationDriftTrustDocId = candidateDoc.id;
             } else {
               matchedTrustDocId = candidateDoc.id;
             }
@@ -10368,6 +10406,16 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
               verificationReason = 'DEVICE_MISMATCH';
             } else if (locationChanged) {
               verificationReason = 'NEW_LOCATION';
+              locationDriftTrustDocId = candidateDoc.id;
+              upgradedTrustToken = issueSignedTrustToken({
+                uid: authUser.uid,
+                deviceId: candidateDoc.id,
+                browser: device.browser,
+                os: device.os,
+                locationKey: currentLocKey,
+                nowMs,
+                ttlMs: TRUST_TTL_MS
+              }).token;
             } else {
               matchedTrustDocId = candidateDoc.id;
               upgradedTrustToken = issueSignedTrustToken({
@@ -10538,6 +10586,105 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
         const realOtpDispatched = otpEmailResult.success === true && otpEmailResult.simulated !== true;
         const smtpNotConfigured = otpEmailResult.simulated === true;
 
+        // Trusted-Device Continuity Fallback:
+        // If this browser ALREADY holds a valid, unexpired, non-revoked server-verified trusted device token
+        // matching the exact browser & OS, and ONLY the resolved geolocation country drifted (NEW_LOCATION),
+        // do NOT lock the user out when outbound mail transport itself fails (SMTP_AUTH_FAILED / unconfigured).
+        // Unrecognized devices (NEW_BROWSER_OR_DEVICE) and DEVICE_MISMATCH remain strictly fail-closed.
+        if (
+          !realOtpDispatched &&
+          finalReason === 'NEW_LOCATION' &&
+          locationDriftTrustDocId &&
+          (otpEmailResult.authFailed === true || smtpNotConfigured)
+        ) {
+          await hybridSetDoc(
+            db,
+            authUser.rawToken,
+            'trusted_devices',
+            locationDriftTrustDocId,
+            {
+              userUid: authUser.uid,
+              lastUsedAt: nowIso,
+              lastIp: ip,
+              signedTrust: true,
+              ...(currentLocKey ? { lastLocation: location } : {}),
+              expiresAtMs: nowMs + TRUST_TTL_MS
+            },
+            { merge: true }
+          );
+
+          await syncUserSessionState(db, authUser.rawToken, authUser.uid, {
+            addSessionId: cleanSessionId,
+            enforceDeviceVerification: requiresDeviceOtp
+          });
+
+          const continuitySessionData = {
+            sessionId: cleanSessionId,
+            userUid: authUser.uid,
+            loginEventId: cleanLoginEventId,
+            email: authUser.email,
+            userName,
+            role: userRole,
+            loginAt: existingSession?.loginAt || nowIso,
+            lastActiveAt: nowIso,
+            revokedAt: null,
+            logoutAt: null,
+            status: 'ACTIVE',
+            sessionSeal: currentSessionSeal,
+            ipAddress: ip,
+            approximateLocation: location,
+            userAgent: ua,
+            deviceType: device.deviceType,
+            deviceName: device.deviceName,
+            browser: device.browser,
+            operatingSystem: (device as any).operatingSystem || device.os,
+            compositeName: device.compositeName,
+            trustedDeviceMatched: true,
+            locationDriftContinuity: true,
+            emailSent: false,
+            emailSentAt: null,
+            createdAt: existingSession?.createdAt || nowIso,
+            updatedAt: nowIso
+          };
+          await hybridSetDoc(db, authUser.rawToken, 'user_sessions', cleanSessionId, continuitySessionData, { merge: true });
+
+          await recordServerAuditLog({
+            actorUid: authUser.uid,
+            actorEmail: authUser.email,
+            actorName: userName,
+            actorRole: userRole,
+            adminTier: authUser.adminTier,
+            targetUid: authUser.uid,
+            action: 'USER_LOGIN',
+            result: 'SUCCESS',
+            reason: `Trusted device sign-in across new location (${location}, IP: ${ip}) — outbound mail deferred (${smtpNotConfigured ? 'mail_unconfigured' : 'mail_auth_required'})`
+          });
+
+          const refreshedTrustToken = issueSignedTrustToken({
+            uid: authUser.uid,
+            deviceId: locationDriftTrustDocId,
+            browser: device.browser,
+            os: device.os,
+            locationKey: currentLocKey,
+            nowMs,
+            ttlMs: TRUST_TTL_MS
+          }).token;
+          res.cookie('shikshantar_sid', cleanSessionId, cookieOpts);
+          res.cookie('shikshantar_dt', refreshedTrustToken, cookieOpts);
+
+          return res.json({
+            success: true,
+            requiresDeviceVerification: false,
+            trustedDeviceMatched: true,
+            deviceTrustToken: refreshedTrustToken,
+            sessionId: cleanSessionId,
+            session: continuitySessionData
+          });
+        }
+
+        const effectiveLastSentAtMs = realOtpDispatched ? nowMs : nowMs - 55000;
+        const effectiveResendCooldownSec = realOtpDispatched ? 60 : 5;
+
         const signedChallengeToken = issueSignedOtpChallengeToken({
           uid: authUser.uid,
           sid: cleanSessionId,
@@ -10550,7 +10697,7 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
           loc: location,
           ip,
           rc: 0,
-          ls: nowMs,
+          ls: effectiveLastSentAtMs,
           exp: expiresAtMs,
           ed: realOtpDispatched,
           sn: smtpNotConfigured
@@ -10579,7 +10726,7 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
               ipAddress: ip,
               emailDispatched: realOtpDispatched,
               smtpNotConfigured,
-              lastSentAtMs: nowMs,
+              lastSentAtMs: effectiveLastSentAtMs,
               expiresAtMs,
               createdAt: nowIso,
               updatedAt: nowIso
@@ -10625,7 +10772,7 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
             location,
             ipAddress: ip,
             expiresInSeconds: expiresMinutes * 60,
-            resendCooldownSeconds: 60,
+            resendCooldownSeconds: effectiveResendCooldownSec,
             emailDispatched: realOtpDispatched,
             smtpNotConfigured,
             emailAuthFailed: otpEmailResult.authFailed === true,
@@ -11165,7 +11312,9 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
 
       const realOtpDispatched = emailResult.success === true && emailResult.simulated !== true;
       const smtpNotConfigured = emailResult.simulated === true;
-      const nextResendCount = resendCount + 1;
+      const nextResendCount = realOtpDispatched ? resendCount + 1 : resendCount;
+      const effectiveLastSentAtMs = realOtpDispatched ? nowMs : nowMs - 55000;
+      const effectiveResendCooldownSec = realOtpDispatched ? 60 : 5;
 
       const nextChallengeToken = issueSignedOtpChallengeToken({
         uid: authUser.uid,
@@ -11179,7 +11328,7 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
         loc: String(ch.location || 'Unknown Location'),
         ip: String(ch.ipAddress || ''),
         rc: nextResendCount,
-        ls: nowMs,
+        ls: effectiveLastSentAtMs,
         exp: expiresAtMs,
         ed: realOtpDispatched,
         sn: smtpNotConfigured
@@ -11193,7 +11342,7 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
           attempts: 0,
           status: 'PENDING',
           resendCount: nextResendCount,
-          lastSentAtMs: nowMs,
+          lastSentAtMs: effectiveLastSentAtMs,
           expiresAtMs,
           emailDispatched: realOtpDispatched,
           smtpNotConfigured,
@@ -11218,7 +11367,7 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
         emailErrorHint: realOtpDispatched || smtpNotConfigured ? undefined : emailResult.errorHint,
         senderEmail: emailResult.senderEmail,
         expiresInSeconds: expiresMinutes * 60,
-        resendCooldownSeconds: 60,
+        resendCooldownSeconds: effectiveResendCooldownSec,
         challengeToken: nextChallengeToken
       });
     } catch (err: any) {
@@ -12022,6 +12171,1172 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
     }
     return stats;
   }
+
+  // ============================================================================
+  // INSTITUTIONAL FEE GOVERNANCE, PRIMARY ADMIN APPROVALS, PERMANENT STUDENT ID,
+  // SANITIZED STUDENT FEE PORTAL & ONE-WAY GOOGLE SHEETS BACKUP ROUTES
+  // ============================================================================
+
+  const DEFAULT_SERVER_FEE_POLICY = {
+    concessionApprovalThreshold: 500,
+    pettyCashReviewThreshold: 5000,
+    undoWindowHours: 3,
+    cashOnlyMode: true,
+    approvalTokenTtlMinutes: 15,
+    maxPinFailures: DEFAULT_MAX_PIN_FAILURES,
+    pinLockoutMinutes: Math.round(DEFAULT_PIN_LOCKOUT_MS / 60000),
+    academicYear: '2083'
+  };
+
+  const VALID_FEE_APPROVAL_OPS = new Set([
+    'CONCESSION_ABOVE_THRESHOLD',
+    'BILL_VOID',
+    'PAYMENT_REFUND',
+    'UNDO_OUTSIDE_WINDOW',
+    'DAILY_CLOSING_VARIANCE',
+    'BACKDATED_MUTATION',
+    'PETTY_CASH_ABOVE_THRESHOLD',
+    'FEE_STRUCTURE_UPDATE',
+    'PHYSICAL_REGISTER_CORRECTION',
+    'SCHOLARSHIP_OVERRIDE',
+    'YEAR_ROLLOVER',
+    'RECONCILIATION_REPAIR'
+  ]);
+
+  const BACKUP_SENSITIVE_KEY_REGEX = /(password|passhash|pinhash|salth|salt|token|secret|privatekey|apikey|cookie|sessionseal|otp)/i;
+
+  function sanitizeRecordForBackup(rec: Record<string, any>): Record<string, any> {
+    const clean: Record<string, any> = {};
+    for (const [k, v] of Object.entries(rec || {})) {
+      if (BACKUP_SENSITIVE_KEY_REGEX.test(k)) continue;
+      if (v && typeof v === 'object' && typeof (v as any).toDate === 'function') {
+        clean[k] = (v as any).toDate().toISOString();
+      } else if (v && typeof v === 'object' && !Array.isArray(v)) {
+        clean[k] = sanitizeRecordForBackup(v as Record<string, any>);
+      } else if (Array.isArray(v)) {
+        clean[k] = v.slice(0, 100).map((item) =>
+          item && typeof item === 'object' ? sanitizeRecordForBackup(item as Record<string, any>) : item
+        );
+      } else {
+        clean[k] = v;
+      }
+    }
+    return clean;
+  }
+
+  function sanitizeStudentLedgerBill(docId: string, raw: Record<string, any>) {
+    return {
+      id: docId,
+      billNo: String(raw.billNo || raw.receiptNo || docId),
+      studentId: String(raw.studentId || ''),
+      permanentStudentId: String(raw.permanentStudentId || ''),
+      academicYear: String(raw.academicYear || ''),
+      billingPeriodLabel: String(raw.billingPeriodLabel || raw.month || ''),
+      monthsCovered: Array.isArray(raw.monthsCovered) ? raw.monthsCovered : [],
+      issueDateBS: String(raw.issueDateBS || raw.dateBS || ''),
+      dueDateBS: String(raw.dueDateBS || ''),
+      status: String(raw.status || 'unpaid'),
+      totalAmount: Math.round(Number(raw.totalAmount || 0)),
+      paidAmount: Math.round(Number(raw.paidAmount || 0)),
+      dueAmount: Math.max(0, Math.round(Number(raw.dueAmount ?? (Number(raw.totalAmount || 0) - Number(raw.paidAmount || 0))))),
+      discountAmount: Math.round(Number(raw.discountAmount || raw.scholarshipAmount || 0)),
+      feeStructureVersion: String(raw.feeStructureVersion || ''),
+      physicalRegisterRef: String(raw.physicalRegisterRef || ''),
+      items: Array.isArray(raw.items)
+        ? raw.items.map((it: any) => ({
+            title: String(it?.title || it?.name || 'Fee'),
+            category: String(it?.category || 'other'),
+            amount: Math.round(Number(it?.amount || 0))
+          }))
+        : []
+    };
+  }
+
+  function sanitizeStudentLedgerTx(docId: string, raw: Record<string, any>) {
+    return {
+      id: docId,
+      receiptNo: String(raw.receiptNo || raw.receipt || docId),
+      studentId: String(raw.studentId || ''),
+      academicYear: String(raw.academicYear || ''),
+      dateBS: String(raw.dateBS || raw.date || ''),
+      status: String(raw.status || 'paid'),
+      type: String(raw.type || 'Fee Payment'),
+      paymentMethod: 'Cash',
+      cashTendered: Math.round(Number(raw.cashTendered ?? raw.amountPaid ?? raw.amount ?? 0)),
+      amountApplied: Math.round(Number(raw.amountApplied ?? raw.amount ?? 0)),
+      existingAdvanceConsumed: Math.round(Number(raw.existingAdvanceConsumed || 0)),
+      changeReturned: Math.round(Number(raw.changeReturned || 0)),
+      advanceCreated: Math.round(Number(raw.advanceCreated || raw.advanceAmount || 0)),
+      refundedAmount: Math.round(Number(raw.refundedAmount || 0)),
+      monthsCovered: Array.isArray(raw.monthsCovered) ? raw.monthsCovered : (raw.month ? [String(raw.month)] : []),
+      physicalPostingStatus: String(raw.physicalPostingStatus || 'Pending')
+    };
+  }
+
+  // 1. Configurable Fee Policy (Read: Any Admin, Update: Primary Admin Only)
+  app.get('/api/fees/policy', rateLimiter(120, 60000), async (req: Request, res: Response) => {
+    try {
+      const adminUser = await requireAdminAuth(req, res);
+      if (!adminUser) return;
+      const db = getAdminDb();
+      const snap = await hybridGetDoc(db, adminUser.rawToken, 'settings', 'fee_policy');
+      const policy = {
+        ...DEFAULT_SERVER_FEE_POLICY,
+        ...(snap.exists && snap.data ? snap.data : {})
+      };
+      return res.json({ success: true, policy });
+    } catch (err: any) {
+      console.error('[FEE_POLICY] GET error:', err);
+      return res.status(500).json({ error: 'Failed to load fee policy configuration.' });
+    }
+  });
+
+  app.post('/api/fees/policy', rateLimiter(20, 60000), async (req: Request, res: Response) => {
+    try {
+      const adminUser = await requireAdminAuth(req, res);
+      if (!adminUser) return;
+      if (adminUser.adminTier !== 'primary') {
+        return res.status(403).json({ error: 'Forbidden: Only Primary Admin may modify institutional fee policy thresholds.' });
+      }
+
+      const body = req.body || {};
+      const clampInt = (v: any, fallback: number, min: number, max: number) => {
+        const n = Math.round(Number(v));
+        if (!Number.isFinite(n)) return fallback;
+        return Math.min(max, Math.max(min, n));
+      };
+
+      const db = getAdminDb();
+      const prevSnap = await db.collection('settings').doc('fee_policy').get();
+      const prevData = prevSnap.exists ? prevSnap.data() : DEFAULT_SERVER_FEE_POLICY;
+
+      const updatedPolicy = {
+        concessionApprovalThreshold: clampInt(body.concessionApprovalThreshold, Number(prevData?.concessionApprovalThreshold ?? 500), 0, 500000),
+        pettyCashReviewThreshold: clampInt(body.pettyCashReviewThreshold, Number(prevData?.pettyCashReviewThreshold ?? 5000), 0, 1000000),
+        undoWindowHours: clampInt(body.undoWindowHours, Number(prevData?.undoWindowHours ?? 3), 1, 72),
+        cashOnlyMode: body.cashOnlyMode !== false,
+        approvalTokenTtlMinutes: clampInt(body.approvalTokenTtlMinutes, Number(prevData?.approvalTokenTtlMinutes ?? 15), 2, 60),
+        maxPinFailures: clampInt(body.maxPinFailures, Number(prevData?.maxPinFailures ?? DEFAULT_MAX_PIN_FAILURES), 3, 10),
+        pinLockoutMinutes: clampInt(body.pinLockoutMinutes, Number(prevData?.pinLockoutMinutes ?? 15), 5, 120),
+        academicYear: String(body.academicYear || prevData?.academicYear || '2083').trim().slice(0, 16),
+        updatedAtIso: new Date().toISOString(),
+        updatedAt: FieldValue.serverTimestamp(),
+        updatedByUid: adminUser.uid,
+        updatedByEmail: adminUser.email,
+        updatedByName: adminUser.userData?.fullName || adminUser.email
+      };
+
+      await db.collection('settings').doc('fee_policy').set(updatedPolicy, { merge: true });
+      await recordServerAuditLog({
+        actorUid: adminUser.uid,
+        actorEmail: adminUser.email,
+        actorName: adminUser.userData?.fullName || adminUser.email,
+        actorRole: adminUser.role,
+        adminTier: adminUser.adminTier,
+        targetType: 'fee_policy',
+        targetId: 'settings/fee_policy',
+        action: 'FEE_POLICY_UPDATED',
+        category: 'fee_governance',
+        beforeState: prevData,
+        afterState: updatedPolicy,
+        result: 'SUCCESS',
+        reason: 'Primary Admin updated institutional fee policy thresholds',
+        includeLedger: true
+      });
+
+      return res.json({ success: true, policy: updatedPolicy });
+    } catch (err: any) {
+      console.error('[FEE_POLICY] POST error:', err);
+      return res.status(500).json({ error: 'Failed to update fee policy configuration.' });
+    }
+  });
+
+  // 2. Primary Admin Approval PIN Setup & Status (salted scrypt, never plaintext, never login password)
+  app.get('/api/fees/primary-pin/status', rateLimiter(60, 60000), async (req: Request, res: Response) => {
+    try {
+      const adminUser = await requireAdminAuth(req, res);
+      if (!adminUser) return;
+      const db = getAdminDb();
+      const [pinSnap, policySnap] = await Promise.all([
+        db.collection('settings').doc('primary_approval_security').get(),
+        db.collection('settings').doc('fee_policy').get()
+      ]);
+      const data = pinSnap.exists ? pinSnap.data() || {} : {};
+      const policy = policySnap.exists ? policySnap.data() || {} : {};
+      const nowMs = Date.now();
+      const lockedUntilMs = Number(data.lockedUntilMs || 0);
+      return res.json({
+        configured: Boolean(data.hashHex && data.saltHex),
+        locked: lockedUntilMs > nowMs,
+        remainingLockMs: lockedUntilMs > nowMs ? lockedUntilMs - nowMs : 0,
+        failedAttempts: Number(data.failedAttempts || 0),
+        maxPinFailures: Number(policy.maxPinFailures || DEFAULT_MAX_PIN_FAILURES),
+        setAtIso: data.setAtIso || undefined,
+        setByEmail: data.setByEmail || undefined
+      });
+    } catch (err: any) {
+      console.error('[PRIMARY_PIN] status error:', err);
+      return res.status(500).json({ error: 'Failed to check Primary Admin Approval PIN status.' });
+    }
+  });
+
+  app.post('/api/fees/primary-pin/set', rateLimiter(10, 60000), async (req: Request, res: Response) => {
+    try {
+      const adminUser = await requireAdminAuth(req, res);
+      if (!adminUser) return;
+      if (adminUser.adminTier !== 'primary') {
+        return res.status(403).json({ error: 'Forbidden: Only Primary Admin may configure or rotate the Approval PIN.' });
+      }
+      const pin = String(req.body?.pin || '').trim();
+      const confirmPin = String(req.body?.confirmPin ?? pin).trim();
+      if (pin !== confirmPin) {
+        return res.status(400).json({ error: 'Approval PIN and confirmation PIN do not match.' });
+      }
+      const formatCheck = validateApprovalPinFormat(pin);
+      if (!formatCheck.valid) {
+        return res.status(400).json({ error: formatCheck.error });
+      }
+
+      const pinRecord = hashApprovalPin(pin, {
+        setByUid: adminUser.uid,
+        setByEmail: adminUser.email
+      });
+
+      const db = getAdminDb();
+      await db.collection('settings').doc('primary_approval_security').set({
+        ...pinRecord,
+        updatedAt: FieldValue.serverTimestamp()
+      });
+
+      await recordServerAuditLog({
+        actorUid: adminUser.uid,
+        actorEmail: adminUser.email,
+        actorName: adminUser.userData?.fullName || adminUser.email,
+        actorRole: adminUser.role,
+        adminTier: adminUser.adminTier,
+        targetType: 'primary_approval_security',
+        targetId: 'settings/primary_approval_security',
+        action: 'PRIMARY_APPROVAL_PIN_CONFIGURED',
+        category: 'fee_governance',
+        result: 'SUCCESS',
+        reason: 'Primary Admin configured/rotated dedicated salted-scrypt Approval PIN',
+        includeLedger: true
+      });
+
+      return res.json({ success: true, configured: true, setAtIso: pinRecord.setAtIso });
+    } catch (err: any) {
+      console.error('[PRIMARY_PIN] set error:', err);
+      return res.status(500).json({ error: 'Failed to save Primary Admin Approval PIN.' });
+    }
+  });
+
+  // 3. Bound Primary Admin Approval Workflow (Request -> Approve -> Reject -> Atomic Consume)
+  app.post('/api/fees/approvals/request', rateLimiter(60, 60000), async (req: Request, res: Response) => {
+    try {
+      const adminUser = await requireAdminAuth(req, res);
+      if (!adminUser) return;
+      const body = req.body || {};
+      const operationType = String(body.operationType || '').trim().toUpperCase();
+      const reason = String(body.reason || '').trim();
+      const studentId = String(body.studentId || '').trim().slice(0, 128);
+      const studentName = String(body.studentName || '').trim().slice(0, 120);
+      const targetId = String(body.targetId || '').trim().slice(0, 128);
+      const amount = Math.round(Number(body.amount || 0));
+      const extra = typeof body.extra === 'object' && body.extra && !Array.isArray(body.extra) ? body.extra : {};
+
+      if (!VALID_FEE_APPROVAL_OPS.has(operationType)) {
+        return res.status(400).json({ error: `Unsupported approval operationType: ${operationType}` });
+      }
+      if (reason.length < 3 || reason.length > 500) {
+        return res.status(400).json({ error: 'A clear audit reason (3-500 characters) is required.' });
+      }
+      if (!Number.isFinite(amount) || amount < 0) {
+        return res.status(400).json({ error: 'Amount must be a non-negative whole NPR integer.' });
+      }
+
+      const payloadHash = computeServerApprovalPayloadHash({
+        operationType,
+        studentId,
+        amount,
+        targetId,
+        extra
+      });
+
+      const db = getAdminDb();
+      const reqId = `APRREQ_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+      const nowIso = new Date().toISOString();
+      const actorName = adminUser.userData?.fullName || adminUser.email;
+
+      const requestDoc = {
+        id: reqId,
+        operationType,
+        studentId,
+        studentName,
+        targetId,
+        amount,
+        reason,
+        payloadHash,
+        extra,
+        status: 'PENDING',
+        requestedByUid: adminUser.uid,
+        requestedByName: actorName,
+        requestedByEmail: adminUser.email,
+        requestedAtIso: nowIso,
+        createdAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp()
+      };
+
+      await db.collection('fee_approval_requests').doc(reqId).set(requestDoc);
+      await recordServerAuditLog({
+        actorUid: adminUser.uid,
+        actorEmail: adminUser.email,
+        actorName,
+        actorRole: adminUser.role,
+        adminTier: adminUser.adminTier,
+        targetType: 'fee_approval_request',
+        targetId: reqId,
+        studentId,
+        studentName,
+        action: `APPROVAL_REQUESTED_${operationType}`,
+        category: 'fee_governance',
+        afterState: { operationType, studentId, targetId, amount, payloadHash },
+        result: 'SUCCESS',
+        reason,
+        includeLedger: true
+      });
+
+      return res.json({ success: true, request: requestDoc });
+    } catch (err: any) {
+      console.error('[FEE_APPROVALS] request error:', err);
+      return res.status(500).json({ error: 'Failed to create approval request.' });
+    }
+  });
+
+  app.get('/api/fees/approvals/list', rateLimiter(120, 60000), async (req: Request, res: Response) => {
+    try {
+      const adminUser = await requireAdminAuth(req, res);
+      if (!adminUser) return;
+      const statusFilter = String(req.query.status || '').trim().toUpperCase();
+      const db = getAdminDb();
+      let q: FirebaseFirestore.Query = db.collection('fee_approval_requests');
+      if (statusFilter && ['PENDING', 'APPROVED', 'REJECTED', 'EXECUTED', 'EXPIRED'].includes(statusFilter)) {
+        q = q.where('status', '==', statusFilter);
+      }
+      const snap = await q.limit(100).get();
+      const requests = snap.docs
+        .map((d) => {
+          const data = d.data() || {};
+          // Never expose tokenHash to client
+          const { tokenHash: _omit, ...safe } = data;
+          return { id: d.id, ...safe };
+        })
+        .sort((a: any, b: any) => String(b.requestedAtIso || '').localeCompare(String(a.requestedAtIso || '')));
+
+      return res.json({ success: true, requests });
+    } catch (err: any) {
+      console.error('[FEE_APPROVALS] list error:', err);
+      return res.status(500).json({ error: 'Failed to list approval requests.' });
+    }
+  });
+
+  app.post('/api/fees/approvals/approve', rateLimiter(20, 60000), async (req: Request, res: Response) => {
+    try {
+      const adminUser = await requireAdminAuth(req, res);
+      if (!adminUser) return;
+
+      const requestId = String(req.body?.requestId || '').trim();
+      const approvalPin = String(req.body?.approvalPin || '').trim();
+      const approveViaPrimarySession = req.body?.approveViaPrimarySession === true;
+      const note = String(req.body?.note || '').trim().slice(0, 300);
+
+      if (!requestId) {
+        return res.status(400).json({ error: 'requestId is required.' });
+      }
+
+      const db = getAdminDb();
+      const [reqSnap, policySnap] = await Promise.all([
+        db.collection('fee_approval_requests').doc(requestId).get(),
+        db.collection('settings').doc('fee_policy').get()
+      ]);
+
+      if (!reqSnap.exists) {
+        return res.status(404).json({ error: 'Approval request not found.' });
+      }
+      const reqData = reqSnap.data() || {};
+      if (reqData.status !== 'PENDING') {
+        return res.status(409).json({ error: `Approval request is already ${reqData.status}.` });
+      }
+
+      const policy = { ...DEFAULT_SERVER_FEE_POLICY, ...(policySnap.exists ? policySnap.data() : {}) };
+      const ttlMs = Number(policy.approvalTokenTtlMinutes || 15) * 60 * 1000 || DEFAULT_APPROVAL_TOKEN_TTL_MS;
+      let approvalMethod: 'PRIMARY_SESSION' | 'PRIMARY_PIN' = 'PRIMARY_SESSION';
+
+      if (approveViaPrimarySession && adminUser.adminTier === 'primary') {
+        approvalMethod = 'PRIMARY_SESSION';
+      } else if (approvalPin) {
+        const pinRef = db.collection('settings').doc('primary_approval_security');
+        const pinSnap = await pinRef.get();
+        const pinData = pinSnap.exists ? (pinSnap.data() as any) : null;
+        const maxFails = Number(policy.maxPinFailures || DEFAULT_MAX_PIN_FAILURES);
+        const lockMs = Number(policy.pinLockoutMinutes || 15) * 60 * 1000;
+        const verification = verifyApprovalPin(approvalPin, pinData, Date.now(), maxFails, lockMs);
+
+        if (pinSnap.exists) {
+          await pinRef.set(
+            {
+              failedAttempts: verification.nextFailedAttempts,
+              lockedUntilMs: verification.nextLockedUntilMs,
+              lastAttemptAtIso: new Date().toISOString()
+            },
+            { merge: true }
+          );
+        }
+
+        if (!verification.valid) {
+          await recordServerAuditLog({
+            actorUid: adminUser.uid,
+            actorEmail: adminUser.email,
+            actorName: adminUser.userData?.fullName || adminUser.email,
+            actorRole: adminUser.role,
+            adminTier: adminUser.adminTier,
+            targetType: 'fee_approval_request',
+            targetId: requestId,
+            action: 'PRIMARY_APPROVAL_PIN_FAILED',
+            category: 'security',
+            result: verification.locked ? 'LOCKED' : 'DENIED',
+            reason: verification.error || 'Invalid Approval PIN',
+            includeLedger: true
+          });
+          return res.status(verification.locked ? 429 : 403).json({
+            error: verification.error || 'Invalid Primary Admin Approval PIN.',
+            locked: verification.locked,
+            remainingLockMs: verification.remainingLockMs
+          });
+        }
+        approvalMethod = 'PRIMARY_PIN';
+      } else {
+        return res.status(403).json({
+          error: 'Primary Admin approval required. Sign in as Primary Admin or enter the Primary Admin Approval PIN.'
+        });
+      }
+
+      const rawToken = generateSingleUseApprovalToken();
+      const tokenHash = hashApprovalToken(rawToken);
+      const nowMs = Date.now();
+      const expiresAtMs = nowMs + ttlMs;
+      const nowIso = new Date(nowMs).toISOString();
+      const approverName = adminUser.userData?.fullName || adminUser.email;
+
+      await db.collection('fee_approval_requests').doc(requestId).set(
+        {
+          status: 'APPROVED',
+          approvalMethod,
+          approvedByUid: adminUser.uid,
+          approvedByName: approverName,
+          approvedByEmail: adminUser.email,
+          approvedAtIso: nowIso,
+          approvalNote: note,
+          tokenHash,
+          tokenExpiresAtMs: expiresAtMs,
+          updatedAt: FieldValue.serverTimestamp()
+        },
+        { merge: true }
+      );
+
+      await recordServerAuditLog({
+        actorUid: adminUser.uid,
+        actorEmail: adminUser.email,
+        actorName: approverName,
+        actorRole: adminUser.role,
+        adminTier: adminUser.adminTier,
+        targetType: 'fee_approval_request',
+        targetId: requestId,
+        studentId: String(reqData.studentId || ''),
+        studentName: String(reqData.studentName || ''),
+        action: `APPROVAL_GRANTED_${reqData.operationType}`,
+        category: 'fee_governance',
+        afterState: { approvalMethod, expiresAtMs, amount: reqData.amount },
+        result: 'SUCCESS',
+        reason: note || String(reqData.reason || 'Approved by Primary Admin'),
+        includeLedger: true
+      });
+
+      return res.json({
+        success: true,
+        requestId,
+        approvalToken: rawToken,
+        expiresAtMs,
+        approvalMethod,
+        approvedByName: approverName
+      });
+    } catch (err: any) {
+      console.error('[FEE_APPROVALS] approve error:', err);
+      return res.status(500).json({ error: 'Failed to approve fee request.' });
+    }
+  });
+
+  app.post('/api/fees/approvals/reject', rateLimiter(30, 60000), async (req: Request, res: Response) => {
+    try {
+      const adminUser = await requireAdminAuth(req, res);
+      if (!adminUser) return;
+      if (adminUser.adminTier !== 'primary') {
+        return res.status(403).json({ error: 'Forbidden: Only Primary Admin may reject approval requests.' });
+      }
+      const requestId = String(req.body?.requestId || '').trim();
+      const reason = String(req.body?.reason || '').trim().slice(0, 400);
+      if (!requestId || reason.length < 3) {
+        return res.status(400).json({ error: 'requestId and rejection reason are required.' });
+      }
+
+      const db = getAdminDb();
+      const ref = db.collection('fee_approval_requests').doc(requestId);
+      const snap = await ref.get();
+      if (!snap.exists) return res.status(404).json({ error: 'Approval request not found.' });
+      if (snap.data()?.status !== 'PENDING') {
+        return res.status(409).json({ error: 'Only PENDING approval requests can be rejected.' });
+      }
+
+      await ref.set(
+        {
+          status: 'REJECTED',
+          rejectedByUid: adminUser.uid,
+          rejectedByEmail: adminUser.email,
+          rejectedReason: reason,
+          rejectedAtIso: new Date().toISOString(),
+          updatedAt: FieldValue.serverTimestamp()
+        },
+        { merge: true }
+      );
+
+      await recordServerAuditLog({
+        actorUid: adminUser.uid,
+        actorEmail: adminUser.email,
+        actorName: adminUser.userData?.fullName || adminUser.email,
+        actorRole: adminUser.role,
+        adminTier: adminUser.adminTier,
+        targetType: 'fee_approval_request',
+        targetId: requestId,
+        action: 'APPROVAL_REJECTED',
+        category: 'fee_governance',
+        result: 'REJECTED',
+        reason,
+        includeLedger: true
+      });
+
+      return res.json({ success: true });
+    } catch (err: any) {
+      console.error('[FEE_APPROVALS] reject error:', err);
+      return res.status(500).json({ error: 'Failed to reject approval request.' });
+    }
+  });
+
+  app.post('/api/fees/approvals/consume', rateLimiter(60, 60000), async (req: Request, res: Response) => {
+    try {
+      const adminUser = await requireAdminAuth(req, res);
+      if (!adminUser) return;
+      const body = req.body || {};
+      const requestId = String(body.requestId || '').trim();
+      const approvalToken = String(body.approvalToken || '').trim();
+      const operationType = String(body.operationType || '').trim().toUpperCase();
+      const studentId = String(body.studentId || '').trim();
+      const targetId = String(body.targetId || '').trim();
+      const amount = Math.round(Number(body.amount || 0));
+      const extra = typeof body.extra === 'object' && body.extra && !Array.isArray(body.extra) ? body.extra : {};
+
+      if (!requestId || !approvalToken || !operationType) {
+        return res.status(400).json({ error: 'requestId, approvalToken, and operationType are required.' });
+      }
+
+      const expectedHash = computeServerApprovalPayloadHash({
+        operationType,
+        studentId,
+        amount,
+        targetId,
+        extra
+      });
+
+      const db = getAdminDb();
+      const reqRef = db.collection('fee_approval_requests').doc(requestId);
+
+      const txResult = await db.runTransaction(async (tx) => {
+        const snap = await tx.get(reqRef);
+        if (!snap.exists) {
+          return { ok: false, status: 404, error: 'Approval request not found.' };
+        }
+        const rec = snap.data() as any;
+        const check = validateBoundApprovalConsumption({
+          record: rec,
+          rawToken: approvalToken,
+          operationType,
+          studentId,
+          amount,
+          targetId,
+          payloadHash: expectedHash,
+          nowMs: Date.now()
+        });
+
+        if (!check.valid) {
+          if (check.code === 'EXPIRED' && rec.status === 'APPROVED') {
+            tx.set(reqRef, { status: 'EXPIRED', updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+          }
+          return { ok: false, status: 403, error: check.error || 'Approval token rejected.', code: check.code };
+        }
+
+        const nowMs = Date.now();
+        const nowIso = new Date(nowMs).toISOString();
+        tx.set(
+          reqRef,
+          {
+            status: 'EXECUTED',
+            consumedAtMs: nowMs,
+            consumedAtIso: nowIso,
+            consumedByUid: adminUser.uid,
+            consumedByEmail: adminUser.email,
+            updatedAt: FieldValue.serverTimestamp()
+          },
+          { merge: true }
+        );
+
+        return {
+          ok: true,
+          status: 200,
+          verifiedApproval: {
+            requestId,
+            operationType: rec.operationType,
+            approvedByUid: rec.approvedByUid,
+            approvedByName: rec.approvedByName,
+            approvalMethod: rec.approvalMethod,
+            approvedAtIso: rec.approvedAtIso,
+            consumedAtIso: nowIso,
+            reason: rec.reason
+          }
+        };
+      });
+
+      if (!txResult.ok) {
+        return res.status(txResult.status).json({ error: txResult.error, code: (txResult as any).code });
+      }
+
+      await recordServerAuditLog({
+        actorUid: adminUser.uid,
+        actorEmail: adminUser.email,
+        actorName: adminUser.userData?.fullName || adminUser.email,
+        actorRole: adminUser.role,
+        adminTier: adminUser.adminTier,
+        targetType: 'fee_approval_request',
+        targetId: requestId,
+        studentId,
+        action: `APPROVAL_CONSUMED_${operationType}`,
+        category: 'fee_governance',
+        afterState: txResult.verifiedApproval,
+        result: 'SUCCESS',
+        reason: `Single-use approval token consumed for ${operationType}`,
+        includeLedger: true
+      });
+
+      return res.json({ success: true, verifiedApproval: txResult.verifiedApproval });
+    } catch (err: any) {
+      console.error('[FEE_APPROVALS] consume error:', err);
+      return res.status(500).json({ error: 'Failed to consume approval token.' });
+    }
+  });
+
+  // 4. Server-Authoritative Once-Only Permanent Student Ledger ID Assignment (STU000001)
+  app.post('/api/students/assign-permanent-id', rateLimiter(60, 60000), async (req: Request, res: Response) => {
+    try {
+      const adminUser = await requireAdminAuth(req, res);
+      if (!adminUser) return;
+
+      const studentUid = String(req.body?.studentUid || '').trim();
+      if (!studentUid || !/^[a-zA-Z0-9_-]{3,128}$/.test(studentUid)) {
+        return res.status(400).json({ error: 'Valid studentUid is required.' });
+      }
+
+      const db = getAdminDb();
+      const canonicalSeqRef = db.collection('document_sequences').doc('SEQ_STUDENT');
+      const legacySeqRef = db.collection('document_sequences').doc('PERMANENT_STUDENT_ID');
+      const userRef = db.collection('users').doc(studentUid);
+
+      // High-water scan only if neither sequence counter document exists yet
+      const [canonicalPreSnap, legacyPreSnap] = await Promise.all([canonicalSeqRef.get(), legacySeqRef.get()]);
+      let scannedMaxSeq = 0;
+      if (!canonicalPreSnap.exists && !legacyPreSnap.exists) {
+        const existingStudents = await db.collection('users').where('role', '==', 'student').get();
+        existingStudents.forEach((docSnap) => {
+          const d = docSnap.data() || {};
+          const parsed = Math.max(
+            parsePermanentStudentLedgerSequence(d.permanentStudentId),
+            parsePermanentStudentLedgerSequence(d.studentId)
+          );
+          if (parsed > scannedMaxSeq) scannedMaxSeq = parsed;
+        });
+      }
+
+      const result = await db.runTransaction(async (tx) => {
+        const [uSnap, cSnap, lSnap] = await Promise.all([
+          tx.get(userRef),
+          tx.get(canonicalSeqRef),
+          tx.get(legacySeqRef)
+        ]);
+        if (!uSnap.exists) {
+          return { ok: false, status: 404, error: 'Student profile not found.' };
+        }
+        const uData = uSnap.data() || {};
+        if (String(uData.role || '').toLowerCase() !== 'student') {
+          return { ok: false, status: 400, error: 'Permanent Student Ledger ID can only be assigned to student accounts.' };
+        }
+
+        // Strict once-only invariant: never overwrite an already assigned Permanent Student Ledger ID
+        const existingId = String(uData.permanentStudentId || uData.studentId || '').trim().toUpperCase();
+        if (existingId && /^STU\d{6,}$/.test(existingId)) {
+          if (uData.permanentStudentId !== existingId || uData.studentId !== existingId) {
+            tx.set(
+              userRef,
+              { permanentStudentId: existingId, studentId: existingId, permanentStudentIdImmutable: true },
+              { merge: true }
+            );
+          }
+          return { ok: true, status: 200, permanentStudentId: existingId, alreadyAssigned: true, studentName: uData.fullName || '' };
+        }
+
+        const cData = cSnap.exists ? cSnap.data() || {} : {};
+        const lData = lSnap.exists ? lSnap.data() || {} : {};
+        const currentSeq = Math.max(
+          scannedMaxSeq,
+          Number(cData.lastIssuedSequence || 0),
+          Number(cData.lastNumber || 0),
+          Number(cData.current || 0),
+          Number(lData.lastIssuedSequence || 0),
+          Number(lData.lastNumber || 0)
+        );
+        const nextSeq = currentSeq + 1;
+        const newPermanentId = formatPermanentStudentLedgerId(nextSeq);
+        const nowIso = new Date().toISOString();
+
+        const seqPayload = {
+          docType: 'PERMANENT_STUDENT_ID',
+          prefix: 'STU',
+          current: nextSeq,
+          lastIssuedSequence: nextSeq,
+          lastNumber: nextSeq,
+          lastAssignedStudentUid: studentUid,
+          lastAssignedId: newPermanentId,
+          updatedAtIso: nowIso,
+          updatedAt: FieldValue.serverTimestamp()
+        };
+
+        // Keep canonical SEQ_STUDENT and PERMANENT_STUDENT_ID strictly synchronized in one atomic tx
+        tx.set(canonicalSeqRef, seqPayload, { merge: true });
+        tx.set(legacySeqRef, seqPayload, { merge: true });
+
+        tx.set(
+          userRef,
+          {
+            permanentStudentId: newPermanentId,
+            studentId: newPermanentId,
+            permanentStudentIdAssignedAtIso: nowIso,
+            permanentStudentIdAssignedByUid: adminUser.uid,
+            permanentStudentIdImmutable: true
+          },
+          { merge: true }
+        );
+
+        return { ok: true, status: 200, permanentStudentId: newPermanentId, alreadyAssigned: false, studentName: uData.fullName || '' };
+      });
+
+      if (!result.ok) {
+        return res.status(result.status).json({ error: result.error });
+      }
+
+      if (!result.alreadyAssigned) {
+        await recordServerAuditLog({
+          actorUid: adminUser.uid,
+          actorEmail: adminUser.email,
+          actorName: adminUser.userData?.fullName || adminUser.email,
+          actorRole: adminUser.role,
+          adminTier: adminUser.adminTier,
+          targetType: 'student_permanent_id',
+          targetUid: studentUid,
+          targetId: studentUid,
+          studentUid,
+          studentId: result.permanentStudentId,
+          studentName: result.studentName,
+          action: 'PERMANENT_STUDENT_ID_ASSIGNED',
+          category: 'fee_governance',
+          newValue: result.permanentStudentId,
+          result: 'SUCCESS',
+          reason: 'Assigned immutable once-only Permanent Student Ledger ID',
+          includeLedger: true
+        });
+      }
+
+      return res.json({
+        success: true,
+        permanentStudentId: result.permanentStudentId,
+        alreadyAssigned: result.alreadyAssigned
+      });
+    } catch (err: any) {
+      console.error('[PERMANENT_STUDENT_ID] error:', err);
+      return res.status(500).json({ error: 'Failed to assign Permanent Student Ledger ID.' });
+    }
+  });
+
+  // 5. IDOR-Proof Sanitized Student Fee Ledger Endpoint (Own UID or Verified Sibling Family ID Only)
+  app.get('/api/student/fee-ledger', rateLimiter(120, 60000), async (req: Request, res: Response) => {
+    try {
+      const caller = await verifyUserAuth(req, res);
+      if (!caller) return;
+      if (caller.role !== 'student' && caller.role !== 'admin') {
+        return res.status(403).json({ error: 'Forbidden: Student fee ledger is restricted to students and administrators.' });
+      }
+
+      const db = getAdminDb();
+      const requestedStudentUid = String(req.query.studentUid || caller.uid).trim();
+      const requestedYear = String(req.query.academicYear || '').trim();
+
+      let targetStudentUid = caller.uid;
+      let targetUserData = caller.userData;
+
+      if (requestedStudentUid !== caller.uid) {
+        if (caller.role === 'admin') {
+          const tSnap = await db.collection('users').doc(requestedStudentUid).get();
+          if (!tSnap.exists) return res.status(404).json({ error: 'Student not found.' });
+          targetStudentUid = requestedStudentUid;
+          targetUserData = tSnap.data() || {};
+        } else {
+          // Strict sibling verification: BOTH students must share a non-empty verified familyId
+          const callerFamilyId = String(caller.userData?.familyId || '').trim();
+          if (!callerFamilyId) {
+            return res.status(403).json({ error: 'Forbidden: You can only view your own fee ledger.' });
+          }
+          const tSnap = await db.collection('users').doc(requestedStudentUid).get();
+          if (!tSnap.exists) {
+            return res.status(403).json({ error: 'Forbidden: Unauthorized student ledger access.' });
+          }
+          const siblingData = tSnap.data() || {};
+          if (
+            String(siblingData.role || '').toLowerCase() !== 'student' ||
+            String(siblingData.familyId || '').trim() !== callerFamilyId
+          ) {
+            return res.status(403).json({ error: 'Forbidden: Unauthorized student ledger access.' });
+          }
+          targetStudentUid = requestedStudentUid;
+          targetUserData = siblingData;
+        }
+      }
+
+      const [billsSnap, txSnap, advSnap, regSnap] = await Promise.all([
+        db.collection('remitBills').where('studentId', '==', targetStudentUid).get(),
+        db.collection('transactions').where('studentId', '==', targetStudentUid).get(),
+        db.collection('student_advances').where('studentId', '==', targetStudentUid).get(),
+        db.collection('student_physical_registers').where('studentId', '==', targetStudentUid).get()
+      ]);
+
+      const bills = billsSnap.docs
+        .map((d) => sanitizeStudentLedgerBill(d.id, d.data() || {}))
+        .filter((b) => !requestedYear || !b.academicYear || b.academicYear === requestedYear);
+
+      const transactions = txSnap.docs
+        .map((d) => sanitizeStudentLedgerTx(d.id, d.data() || {}))
+        .filter((t) => !requestedYear || !t.academicYear || t.academicYear === requestedYear);
+
+      const activeAdvances = advSnap.docs
+        .map((d) => {
+          const data = d.data() || {};
+          return {
+            id: d.id,
+            academicYear: String(data.academicYear || ''),
+            receiptNo: String(data.receiptNo || ''),
+            originalAmount: Math.round(Number(data.originalAmount || data.amount || 0)),
+            remainingAmount: Math.round(Number(data.remainingAmount || 0)),
+            status: String(data.status || 'ACTIVE'),
+            dateBS: String(data.dateBS || '')
+          };
+        })
+        .filter((a) => a.status === 'ACTIVE' && a.remainingAmount > 0);
+
+      const physicalRegisters = regSnap.docs.map((d) => {
+        const data = d.data() || {};
+        return {
+          academicYear: String(data.academicYear || ''),
+          registerNo: String(data.registerNo || ''),
+          folioPageNo: String(data.folioPageNo || '')
+        };
+      });
+
+      // Verified siblings list (minimal non-sensitive fields only)
+      const verifiedFamilyId = String(targetUserData?.familyId || '').trim();
+      let verifiedSiblings: Array<{ uid: string; fullName: string; class: string; permanentStudentId: string }> = [];
+      if (verifiedFamilyId) {
+        const sibSnap = await db.collection('users').where('familyId', '==', verifiedFamilyId).get();
+        verifiedSiblings = sibSnap.docs
+          .filter((d) => String(d.data()?.role || '').toLowerCase() === 'student')
+          .map((d) => ({
+            uid: d.id,
+            fullName: String(d.data()?.fullName || 'Student'),
+            class: String(d.data()?.class || ''),
+            permanentStudentId: String(d.data()?.permanentStudentId || '')
+          }));
+      }
+
+      const activeBills = bills.filter((b) => !['void', 'cancelled', 'deleted'].includes(b.status.toLowerCase()));
+      const totalBilled = activeBills.reduce((s, b) => s + b.totalAmount, 0);
+      const totalPaid = activeBills.reduce((s, b) => s + b.paidAmount, 0);
+      const totalDue = activeBills.reduce((s, b) => s + b.dueAmount, 0);
+      const totalAdvanceAvailable = activeAdvances.reduce((s, a) => s + a.remainingAmount, 0);
+
+      return res.json({
+        success: true,
+        student: {
+          uid: targetStudentUid,
+          fullName: String(targetUserData?.fullName || ''),
+          class: String(targetUserData?.class || ''),
+          section: String(targetUserData?.section || ''),
+          rollNumber: String(targetUserData?.rollNumber || ''),
+          permanentStudentId: String(targetUserData?.permanentStudentId || ''),
+          feeLifecycleStatus: String(targetUserData?.feeLifecycleStatus || 'ACTIVE'),
+          familyId: verifiedFamilyId || null
+        },
+        physicalRegisters,
+        verifiedSiblings,
+        summary: {
+          totalBilled,
+          totalPaid,
+          totalDue,
+          totalAdvanceAvailable
+        },
+        bills,
+        transactions,
+        activeAdvances
+      });
+    } catch (err: any) {
+      console.error('[STUDENT_FEE_LEDGER] error:', err);
+      return res.status(500).json({ error: 'Failed to load student fee ledger.' });
+    }
+  });
+
+  // 5b. Deduplicated In-App Student Fee Event Notification Endpoint (Admin-only, strictly student-safe payload)
+  app.post('/api/fees/notify-student', rateLimiter(120, 60000), async (req: Request, res: Response) => {
+    try {
+      const adminUser = await requireAdminAuth(req, res);
+      if (!adminUser) return;
+
+      const studentUid = String(req.body?.studentUid || '').trim();
+      const eventType = String(req.body?.eventType || '').trim().toUpperCase();
+      const referenceNo = String(req.body?.referenceNo || '').trim().slice(0, 80);
+      const amount = Math.round(Number(req.body?.amount || 0));
+      const academicYear = String(req.body?.academicYear || '').trim().slice(0, 20);
+      const billingPeriod = String(req.body?.billingPeriod || '').trim().slice(0, 120);
+
+      const allowedTypes = new Set(['BILL_GENERATED', 'PAYMENT_RECEIPT', 'PAYMENT_REFUND', 'DUE_REMINDER', 'ADVANCE_CREDITED']);
+      if (!studentUid || !/^[a-zA-Z0-9_-]{3,128}$/.test(studentUid)) {
+        return res.status(400).json({ error: 'Valid studentUid is required.' });
+      }
+      if (!allowedTypes.has(eventType)) {
+        return res.status(400).json({ error: 'Unsupported fee notification eventType.' });
+      }
+
+      const db = getAdminDb();
+      const userSnap = await db.collection('users').doc(studentUid).get();
+      if (!userSnap.exists) {
+        return res.status(404).json({ error: 'Recipient student not found.' });
+      }
+      const userData = userSnap.data() || {};
+      if (String(userData.role || '').toLowerCase() !== 'student') {
+        return res.status(400).json({ error: 'Fee notifications can only target student accounts.' });
+      }
+
+      const deterministicKey = JSON.stringify(['FEE_NOTIFICATION', eventType, studentUid, referenceNo || Date.now().toString()]);
+      const notificationId = crypto.createHash('sha256').update(deterministicKey).digest('hex');
+      const notifRef = db.collection('notifications').doc(notificationId);
+      const existing = await notifRef.get();
+      if (existing.exists) {
+        return res.json({ success: true, deduplicated: true, notificationId });
+      }
+
+      let title = 'Fee Account Update';
+      let message = `Your fee account has been updated (NPR ${amount.toLocaleString()}).`;
+      if (eventType === 'BILL_GENERATED') {
+        title = `New Fee Bill Issued (${referenceNo || 'Bill'})`;
+        message = `A fee bill of NPR ${amount.toLocaleString()} has been issued${billingPeriod ? ` for ${billingPeriod}` : ''}${academicYear ? ` (${academicYear} BS)` : ''}. Please check your Account section for details.`;
+      } else if (eventType === 'PAYMENT_RECEIPT') {
+        title = `Cash Fee Receipt Confirmed (${referenceNo || 'Receipt'})`;
+        message = `Cash payment of NPR ${amount.toLocaleString()} has been received and applied to your fee account. Receipt ${referenceNo || ''} is now available in your portal.`;
+      } else if (eventType === 'PAYMENT_REFUND') {
+        title = `Fee Refund Processed (${referenceNo || 'Refund'})`;
+        message = `A cash fee refund of NPR ${amount.toLocaleString()} has been recorded on your ledger. Check your Account history for updated dues.`;
+      } else if (eventType === 'ADVANCE_CREDITED') {
+        title = `Advance Credit Added (${referenceNo || 'Credit'})`;
+        message = `An advance credit of NPR ${amount.toLocaleString()} has been added to your student fee account for upcoming bills.`;
+      } else if (eventType === 'DUE_REMINDER') {
+        title = `Fee Due Reminder${academicYear ? ` (${academicYear} BS)` : ''}`;
+        message = `You have an outstanding fee balance of NPR ${amount.toLocaleString()}. Please settle at the school office in cash.`;
+      }
+
+      await notifRef.set({
+        notificationId,
+        recipientUid: studentUid,
+        recipientRole: 'student',
+        type: `FEE_${eventType}`,
+        eventType: `FEE_${eventType}`,
+        eventId: referenceNo || notificationId,
+        referenceNo,
+        amount,
+        academicYear,
+        title,
+        message,
+        link: '/account',
+        read: false,
+        isRead: false,
+        createdAt: FieldValue.serverTimestamp(),
+        createdAtIso: new Date().toISOString()
+      });
+
+      return res.json({ success: true, deduplicated: false, notificationId });
+    } catch (err: any) {
+      console.error('[FEE_NOTIFY_STUDENT] error:', err);
+      return res.status(500).json({ error: 'Failed to dispatch student fee notification.' });
+    }
+  });
+
+  // 6. One-Way Firestore -> Google Sheets Backup Outbox Queue & Status
+  app.post('/api/fees/backup/sheets-export', rateLimiter(10, 60000), async (req: Request, res: Response) => {
+    try {
+      const adminUser = await requireAdminAuth(req, res);
+      if (!adminUser) return;
+
+      const accessToken = String(req.body?.googleAccessToken || '').trim();
+      const academicYear = String(req.body?.academicYear || '2083').trim();
+      const mode = String(req.body?.mode || 'SNAPSHOT').toUpperCase();
+      const db = getAdminDb();
+
+      const jobId = `BKP_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+      const nowIso = new Date().toISOString();
+
+      const collectionSpecs: Array<{ tab: string; collection: string; limit: number }> = [
+        { tab: 'students', collection: 'users', limit: 2000 },
+        { tab: 'fee_structures', collection: 'feeStructures', limit: 200 },
+        { tab: 'fee_structure_versions', collection: 'fee_structure_versions', limit: 500 },
+        { tab: 'student_physical_registers', collection: 'student_physical_registers', limit: 3000 },
+        { tab: 'remit_bills', collection: 'remitBills', limit: 5000 },
+        { tab: 'student_fees', collection: 'studentFees', limit: 5000 },
+        { tab: 'transactions', collection: 'transactions', limit: 5000 },
+        { tab: 'student_advances', collection: 'student_advances', limit: 3000 },
+        { tab: 'refund_records', collection: 'refund_records', limit: 2000 },
+        { tab: 'cash_ledger', collection: 'cash_ledger', limit: 5000 },
+        { tab: 'daily_cash_closings', collection: 'daily_cash_closings', limit: 1000 },
+        { tab: 'fee_approval_requests', collection: 'fee_approval_requests', limit: 1000 },
+        { tab: 'audit_summary', collection: 'ledger_audit_logs', limit: 1000 }
+      ];
+
+      const tabCounts: Record<string, number> = {};
+      const datasets: Record<string, Array<Record<string, any>>> = {};
+
+      for (const spec of collectionSpecs) {
+        try {
+          const snap = await db.collection(spec.collection).limit(spec.limit).get();
+          let rows = snap.docs.map((d) => sanitizeRecordForBackup({ id: d.id, ...(d.data() || {}) }));
+          if (spec.tab === 'students') {
+            rows = rows.filter((r) => String(r.role || '').toLowerCase() === 'student');
+          }
+          datasets[spec.tab] = rows;
+          tabCounts[spec.tab] = rows.length;
+        } catch {
+          datasets[spec.tab] = [];
+          tabCounts[spec.tab] = 0;
+        }
+      }
+
+      // Derive 14th tab: bill_items from remit_bills
+      const billItems: Array<Record<string, any>> = [];
+      for (const bill of datasets.remit_bills || []) {
+        const items = Array.isArray(bill.items) ? bill.items : [];
+        items.forEach((it: any, idx: number) => {
+          billItems.push({
+            id: `${bill.id}_item_${idx}`,
+            billId: bill.id,
+            billNo: bill.billNo || '',
+            studentId: bill.studentId || '',
+            academicYear: bill.academicYear || '',
+            title: String(it?.title || it?.name || ''),
+            category: String(it?.category || ''),
+            amount: Math.round(Number(it?.amount || 0))
+          });
+        });
+      }
+      datasets.bill_items = billItems;
+      tabCounts.bill_items = billItems.length;
+
+      const totalRows = Object.values(tabCounts).reduce((a, b) => a + b, 0);
+      const checksum = crypto.createHash('sha256').update(JSON.stringify(tabCounts)).digest('hex').slice(0, 16);
+
+      const jobRecord: Record<string, any> = {
+        id: jobId,
+        direction: 'FIRESTORE_TO_SHEETS_ONE_WAY',
+        mode,
+        academicYear,
+        status: accessToken ? 'PROCESSING' : 'READY_FOR_CLIENT_SYNC',
+        tabCount: Object.keys(datasets).length,
+        tabCounts,
+        totalRows,
+        checksum,
+        retryCount: 0,
+        initiatedByUid: adminUser.uid,
+        initiatedByEmail: adminUser.email,
+        createdAtIso: nowIso,
+        createdAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp()
+      };
+
+      await db.collection('backup_export_jobs').doc(jobId).set(jobRecord);
+
+      await recordServerAuditLog({
+        actorUid: adminUser.uid,
+        actorEmail: adminUser.email,
+        actorName: adminUser.userData?.fullName || adminUser.email,
+        actorRole: adminUser.role,
+        adminTier: adminUser.adminTier,
+        targetType: 'backup_export_job',
+        targetId: jobId,
+        academicYear,
+        action: 'FEE_BACKUP_SNAPSHOT_GENERATED',
+        category: 'fee_governance',
+        afterState: { tabCount: Object.keys(datasets).length, totalRows, checksum },
+        result: 'SUCCESS',
+        reason: `One-way backup snapshot prepared (${Object.keys(datasets).length} tabs, ${totalRows} rows)`,
+        includeLedger: true
+      });
+
+      return res.json({
+        success: true,
+        jobId,
+        checksum,
+        tabCounts,
+        totalRows,
+        generatedAtIso: nowIso,
+        datasets
+      });
+    } catch (err: any) {
+      console.error('[FEE_BACKUP] export error:', err);
+      return res.status(500).json({ error: 'Failed to generate one-way fee backup snapshot.' });
+    }
+  });
+
+  app.get('/api/fees/backup/status', rateLimiter(60, 60000), async (req: Request, res: Response) => {
+    try {
+      const adminUser = await requireAdminAuth(req, res);
+      if (!adminUser) return;
+      const db = getAdminDb();
+      const snap = await db.collection('backup_export_jobs').limit(25).get();
+      const jobs = snap.docs
+        .map((d) => ({ id: d.id, ...(d.data() || {}) }))
+        .sort((a: any, b: any) => String(b.createdAtIso || '').localeCompare(String(a.createdAtIso || '')));
+      return res.json({ success: true, jobs });
+    } catch (err: any) {
+      console.error('[FEE_BACKUP] status error:', err);
+      return res.status(500).json({ error: 'Failed to load backup job status.' });
+    }
+  });
 
   // Authenticated Outbox Drain Endpoint (Admin Bearer Token OR CRON_SECRET for serverless scheduled retries)
   const handleOutboxDrainRequest = async (req: Request, res: Response) => {

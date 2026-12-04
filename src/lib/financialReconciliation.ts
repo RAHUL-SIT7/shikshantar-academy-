@@ -446,3 +446,238 @@ export async function auditAllStudentsFinancials(
   };
 }
 
+export interface FullReconciliationFinding {
+  code:
+    | 'BILL_ITEM_SUM_MISMATCH'
+    | 'BILL_DUE_FORMULA_MISMATCH'
+    | 'STUDENT_FEE_VS_BILL_MISMATCH'
+    | 'ADVANCE_NEGATIVE_OR_EXCEEDS_ORIGINAL'
+    | 'CASH_LEDGER_VS_TX_MISMATCH'
+    | 'MISSING_PERMANENT_STUDENT_ID'
+    | 'DUPLICATE_PERMANENT_STUDENT_ID'
+    | 'DUPLICATE_PHYSICAL_REGISTER_PAGE'
+    | 'CROSS_YEAR_DOC_ID_COLLISION';
+  severity: 'HIGH' | 'MEDIUM' | 'LOW';
+  studentId?: string;
+  docId?: string;
+  title: string;
+  details: string;
+  proposedDryRunAction: string;
+}
+
+export interface FullReconciliationDiagnosticsReport {
+  readOnly: true;
+  mutatedRecords: 0;
+  scannedAtIso: string;
+  counts: {
+    students: number;
+    remitBills: number;
+    studentFees: number;
+    transactions: number;
+    cashLedger: number;
+    advances: number;
+    physicalRegisters: number;
+  };
+  findings: FullReconciliationFinding[];
+  isHealthy: boolean;
+}
+
+/**
+ * STRICTLY READ-ONLY Institutional Reconciliation & Dry-Run Diagnostics
+ * - Never writes or mutates any Firestore document.
+ * - Produces deterministic findings & dry-run action proposals for Primary Admin review.
+ */
+export function runFullReconciliationDiagnostics(params: {
+  students: any[];
+  remitBills: any[];
+  studentFees: any[];
+  transactions: any[];
+  cashLedger: any[];
+  advances: any[];
+  physicalRegisters?: any[];
+}): FullReconciliationDiagnosticsReport {
+  const findings: FullReconciliationFinding[] = [];
+  const students = params.students || [];
+  const remitBills = params.remitBills || [];
+  const studentFees = params.studentFees || [];
+  const transactions = params.transactions || [];
+  const cashLedger = params.cashLedger || [];
+  const advances = params.advances || [];
+  const physicalRegisters = params.physicalRegisters || [];
+
+  // 1. Permanent Student Ledger ID checks (missing or duplicate)
+  const permIdMap = new Map<string, string[]>();
+  for (const s of students) {
+    if (s.isDeleted === true || String(s.status || 'approved').toLowerCase() === 'pending') continue;
+    const pid = String(s.permanentStudentId || '').trim();
+    if (!pid || !/^STU\d{6,}$/.test(pid)) {
+      findings.push({
+        code: 'MISSING_PERMANENT_STUDENT_ID',
+        severity: 'MEDIUM',
+        studentId: s.id,
+        title: `Missing Permanent Student ID (${s.fullName || s.id})`,
+        details: `Approved student ${s.fullName || s.id} (Class ${s.class || '-'}) does not have an assigned STU###### ledger ID.`,
+        proposedDryRunAction: 'Assign next sequential STU###### ID via server /api/students/assign-permanent-id (once-only).'
+      });
+    } else {
+      const list = permIdMap.get(pid) || [];
+      list.push(s.id);
+      permIdMap.set(pid, list);
+    }
+  }
+  for (const [pid, uids] of permIdMap.entries()) {
+    if (uids.length > 1) {
+      findings.push({
+        code: 'DUPLICATE_PERMANENT_STUDENT_ID',
+        severity: 'HIGH',
+        title: `Duplicate Permanent Student ID: ${pid}`,
+        details: `Permanent Student Ledger ID ${pid} is shared across ${uids.length} student profiles (${uids.join(', ')}).`,
+        proposedDryRunAction: 'Primary Admin must investigate and assign a fresh unique ID to the later-created duplicate.'
+      });
+    }
+  }
+
+  // 2. RemitBills mathematical integrity (items sum & total - paid == due)
+  for (const b of remitBills) {
+    const status = String(b.status || '').toLowerCase();
+    if (status === 'void' || status === 'cancelled' || status === 'deleted') continue;
+    const total = Math.round(Number(b.totalAmount || 0));
+    const paid = Math.round(Number(b.paidAmount || 0));
+    const due = Math.round(Number(b.dueAmount ?? (total - paid)));
+    const expectedDue = Math.max(0, total - paid);
+    if (due !== expectedDue) {
+      findings.push({
+        code: 'BILL_DUE_FORMULA_MISMATCH',
+        severity: 'HIGH',
+        studentId: b.studentId,
+        docId: b.id,
+        title: `Bill Due Mismatch (${b.billNo || b.id})`,
+        details: `Recorded dueAmount (NPR ${due}) does not equal max(0, total ${total} - paid ${paid}) = NPR ${expectedDue}.`,
+        proposedDryRunAction: `Update dueAmount to NPR ${expectedDue} with Primary Admin approval.`
+      });
+    }
+
+    const items = Array.isArray(b.items) ? b.items : Array.isArray(b.itemizedCharges) ? b.itemizedCharges : [];
+    if (items.length > 0) {
+      const itemsSum = items.reduce((s: number, it: any) => s + Math.round(Number(it?.amount ?? it?.finalAmount ?? 0)), 0);
+      const disc = Math.round(Number(b.discountAmount || 0));
+      if (Math.abs(itemsSum - total) > 1 && Math.abs((itemsSum - disc) - total) > 1) {
+        findings.push({
+          code: 'BILL_ITEM_SUM_MISMATCH',
+          severity: 'MEDIUM',
+          studentId: b.studentId,
+          docId: b.id,
+          title: `Bill Line Items Sum Mismatch (${b.billNo || b.id})`,
+          details: `Sum of line items (NPR ${itemsSum}) differs from bill totalAmount (NPR ${total}).`,
+          proposedDryRunAction: 'Inspect bill line items and reissue via audited Void & Reissue if incorrect.'
+        });
+      }
+    }
+  }
+
+  // 3. Cross-year doc ID collision detection on studentFees (BUG-FEE-002 check)
+  for (const sf of studentFees) {
+    const idStr = String(sf.id || '');
+    const hasYearSegment = /_20\d{2}_/.test(idStr);
+    if (!hasYearSegment && sf.month && sf.studentId) {
+      findings.push({
+        code: 'CROSS_YEAR_DOC_ID_COLLISION',
+        severity: 'LOW',
+        studentId: sf.studentId,
+        docId: sf.id,
+        title: `Legacy Non-Year-Scoped Fee Doc (${sf.id})`,
+        details: `studentFees document '${sf.id}' omits academicYear in its ID (legacy format).`,
+        proposedDryRunAction: 'Keep read-only for legacy compatibility; all new writes use ${studentId}_${academicYear}_${month}_${type}.'
+      });
+    }
+  }
+
+  // 4. Advance integrity checks (remainingAmount must be 0 <= remaining <= original)
+  for (const adv of advances) {
+    const orig = Math.round(Number(adv.originalAmount ?? adv.amount ?? 0));
+    const rem = Math.round(Number(adv.remainingAmount ?? adv.remainingCredit ?? 0));
+    if (rem < 0 || (orig > 0 && rem > orig)) {
+      findings.push({
+        code: 'ADVANCE_NEGATIVE_OR_EXCEEDS_ORIGINAL',
+        severity: 'HIGH',
+        studentId: adv.studentId,
+        docId: adv.id,
+        title: `Invalid Advance Balance (${adv.id})`,
+        details: `Advance remainingAmount (NPR ${rem}) is out of bounds for originalAmount (NPR ${orig}).`,
+        proposedDryRunAction: 'Audit advance consumption history and clamp balance with Primary Admin approval.'
+      });
+    }
+  }
+
+  // 5. Transactions vs Cash Ledger consistency (active paid receipts should appear in cash_ledger)
+  const ledgerByReceipt = new Set<string>();
+  const ledgerByTxId = new Set<string>();
+  for (const cl of cashLedger) {
+    if (String(cl.status || '').toUpperCase() === 'CANCELLED') continue;
+    if (cl.receiptNo) ledgerByReceipt.add(String(cl.receiptNo));
+    if (cl.receipt) ledgerByReceipt.add(String(cl.receipt));
+    if (cl.transactionId) ledgerByTxId.add(String(cl.transactionId));
+  }
+  for (const tx of transactions) {
+    const st = String(tx.status || '').toLowerCase();
+    if (['cancelled', 'void', 'reversed', 'deleted'].includes(st)) continue;
+    const cashIn = Math.round(Number(tx.cashTendered ?? tx.amountPaid ?? tx.amount ?? 0));
+    if (cashIn <= 0) continue;
+    const recNo = String(tx.receiptNo || tx.receipt || '');
+    if (!ledgerByTxId.has(String(tx.id)) && (!recNo || !ledgerByReceipt.has(recNo))) {
+      findings.push({
+        code: 'CASH_LEDGER_VS_TX_MISMATCH',
+        severity: 'MEDIUM',
+        studentId: tx.studentId,
+        docId: tx.id,
+        title: `Missing Cash Ledger Mirror (${recNo || tx.id})`,
+        details: `Active cash transaction ${recNo || tx.id} (NPR ${cashIn}) has no matching active entry in cash_ledger.`,
+        proposedDryRunAction: 'Review daily cash book and post compensating ledger entry with Primary Admin approval.'
+      });
+    }
+  }
+
+  // 6. Duplicate physical register/folio pages within same academic year
+  const pageMap = new Map<string, Array<{ studentId: string; studentName: string }>>();
+  for (const pr of physicalRegisters) {
+    const yr = String(pr.academicYear || '').trim();
+    const reg = String(pr.registerNo || '').trim().toUpperCase();
+    const pg = String(pr.folioPageNo || '').trim().toUpperCase();
+    if (!yr || !reg || !pg) continue;
+    const key = `${yr}::${reg}::${pg}`;
+    const list = pageMap.get(key) || [];
+    list.push({ studentId: pr.studentId, studentName: pr.studentName || pr.studentId });
+    pageMap.set(key, list);
+  }
+  for (const [key, entries] of pageMap.entries()) {
+    const uniq = new Set(entries.map((e) => e.studentId));
+    if (uniq.size > 1) {
+      findings.push({
+        code: 'DUPLICATE_PHYSICAL_REGISTER_PAGE',
+        severity: 'HIGH',
+        title: `Duplicate Physical Register Folio (${key.replace(/::/g, ' / ')})`,
+        details: `Multiple students share the same physical register page: ${entries.map((e) => e.studentName).join(', ')}.`,
+        proposedDryRunAction: 'Correct folio mapping in Physical Register Directory (creates audited edit history).'
+      });
+    }
+  }
+
+  return {
+    readOnly: true,
+    mutatedRecords: 0,
+    scannedAtIso: new Date().toISOString(),
+    counts: {
+      students: students.length,
+      remitBills: remitBills.length,
+      studentFees: studentFees.length,
+      transactions: transactions.length,
+      cashLedger: cashLedger.length,
+      advances: advances.length,
+      physicalRegisters: physicalRegisters.length
+    },
+    findings,
+    isHealthy: findings.length === 0
+  };
+}
+
+

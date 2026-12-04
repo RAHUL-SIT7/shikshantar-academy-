@@ -28,9 +28,10 @@ import {
   Firestore
 } from 'firebase/firestore';
 import { db, auth } from '../firebase';
+import { notifyStudentFeeEvent } from './feePolicyEngine';
 import { sanitizeForFirestore } from './firestoreSanitize';
 import { formatBSDate } from './nepaliDate';
-import { getAuthoritativeActor } from './auditLogger';
+import { getAuthoritativeActor, recordLedgerAuditLog } from './auditLogger';
 
 export interface ProcessRefundParams {
   transactionId: string;
@@ -38,6 +39,7 @@ export interface ProcessRefundParams {
   adminEmail: string;
   reason: string;
   paymentGroupId?: string;
+  primaryApprovalToken?: string;
   customDb?: Firestore;
 }
 
@@ -142,9 +144,15 @@ export async function processPaymentRefund(params: ProcessRefundParams): Promise
       });
     }
     if (tx.months && Array.isArray(tx.months) && tx.studentId) {
+      const txYear = String(tx.academicYear || '').replace(/\D/g, '');
       tx.months.forEach((m: string) => {
-        const id = `${tx.studentId}_${m}`;
-        feeDocRefs.set(id, doc(firestore, 'studentFees', id));
+        const cleanM = String(m).replace(/\s+/g, '');
+        if (txYear) {
+          const yearId = `${tx.studentId}_${txYear}_${cleanM}_TuitionFee`;
+          feeDocRefs.set(yearId, doc(firestore, 'studentFees', yearId));
+        }
+        const legacyId = `${tx.studentId}_${m}`;
+        feeDocRefs.set(legacyId, doc(firestore, 'studentFees', legacyId));
       });
     }
   }
@@ -176,24 +184,46 @@ export async function processPaymentRefund(params: ProcessRefundParams): Promise
     advGroupSnap.forEach(d => advCreatedRefs.set(d.id, d.ref));
   }
 
-  // 6. Discover all advances CONSUMED by this payment (to be restored)
+  // 6. Discover ALL advances CONSUMED by this payment (BUG-FEE-007 FIX: per-advance restoration)
   const advConsumedRefs = new Map<string, { ref: any; amountToRestore: number }>();
   for (const tx of allTxList) {
-    if (tx.advanceConsumed && Number(tx.advanceConsumed) > 0) {
-      if (tx.consumedAdvanceId) {
-        advConsumedRefs.set(tx.consumedAdvanceId, {
-          ref: doc(firestore, 'student_advances', tx.consumedAdvanceId),
-          amountToRestore: Number(tx.advanceConsumed)
-        });
-      }
+    if (Array.isArray(tx.consumedAdvances) && tx.consumedAdvances.length > 0) {
+      tx.consumedAdvances.forEach((ca: any) => {
+        const aId = ca.advanceId || ca.id;
+        const amt = Number(ca.amount || ca.consumedAmount || 0);
+        if (aId && amt > 0) {
+          const prev = advConsumedRefs.get(aId)?.amountToRestore || 0;
+          advConsumedRefs.set(aId, {
+            ref: doc(firestore, 'student_advances', aId),
+            amountToRestore: prev + amt
+          });
+        }
+      });
+    } else if (tx.consumedAdvanceId && Number(tx.advanceConsumed || tx.existingAdvanceConsumed || 0) > 0) {
+      const aId = tx.consumedAdvanceId;
+      const amt = Number(tx.advanceConsumed || tx.existingAdvanceConsumed || 0);
+      const prev = advConsumedRefs.get(aId)?.amountToRestore || 0;
+      advConsumedRefs.set(aId, {
+        ref: doc(firestore, 'student_advances', aId),
+        amountToRestore: prev + amt
+      });
+    } else if (tx.consumedAdvanceDocId && Number(tx.advanceUsed || 0) > 0) {
+      const aId = tx.consumedAdvanceDocId;
+      const amt = Number(tx.advanceUsed || 0);
+      const prev = advConsumedRefs.get(aId)?.amountToRestore || 0;
+      advConsumedRefs.set(aId, {
+        ref: doc(firestore, 'student_advances', aId),
+        amountToRestore: prev + amt
+      });
     }
     if (tx.allocations && Array.isArray(tx.allocations)) {
       tx.allocations.forEach((alloc: any) => {
-        if (alloc.fromAdvance && alloc.advanceId && Number(alloc.amount) > 0) {
+        const allocAmt = Number(alloc.allocatedAmount ?? alloc.amount ?? 0);
+        if (alloc.fromAdvance && alloc.advanceId && allocAmt > 0 && !advConsumedRefs.has(alloc.advanceId)) {
           const current = advConsumedRefs.get(alloc.advanceId)?.amountToRestore || 0;
           advConsumedRefs.set(alloc.advanceId, {
             ref: doc(firestore, 'student_advances', alloc.advanceId),
-            amountToRestore: current + Number(alloc.amount)
+            amountToRestore: current + allocAmt
           });
         }
       });
@@ -212,13 +242,13 @@ export async function processPaymentRefund(params: ProcessRefundParams): Promise
   // Pre-allocate document references for atomic writes
   const refundRecordRef = doc(collection(firestore, 'refund_records'));
   const cashExpenseRef = doc(collection(firestore, 'cash_ledger'));
-  const auditLogRef = doc(firestore, 'ledger_audit_logs', resolvedPaymentGroup);
-  const systemAuditLogRef = doc(firestore, 'audit_logs', resolvedPaymentGroup);
+  const auditOpId = `OP_REFUND_${resolvedPaymentGroup}`;
+  let postCommitAuditPayload: Parameters<typeof recordLedgerAuditLog>[0] | null = null;
 
   // ==========================================
   // 2. ATOMIC TRANSACTION (runTransaction)
   // ==========================================
-  return await runTransaction(firestore, async (t) => {
+  const txResult = await runTransaction(firestore, async (t) => {
     // ----------------------------------------------------
     // READ PHASE: Every document MUST be read before any write
     // ----------------------------------------------------
@@ -323,7 +353,8 @@ export async function processPaymentRefund(params: ProcessRefundParams): Promise
           if (txData.allocations && Array.isArray(txData.allocations)) {
             txData.allocations.forEach((alloc: any) => {
               if (alloc.feeId === feeId || alloc.id === feeId) {
-                allocatedAmountToReverse += Number(alloc.amount || 0);
+                // BUG-FEE-007 FIX: Read allocatedAmount (canonical field from cashPaymentEngine) with legacy amount fallback
+                allocatedAmountToReverse += Number(alloc.allocatedAmount ?? alloc.amount ?? 0);
               }
             });
           } else if (feeData.transactionId === txId || feeData.receiptNo === txData.receipt || feeData.receiptNo === txData.receiptNo) {
@@ -478,37 +509,39 @@ export async function processPaymentRefund(params: ProcessRefundParams): Promise
     };
     t.set(refundRecordRef, sanitizeForFirestore(refundDocData));
 
-    // 8. Create cash_ledger OUTFLOW entry (Expense: Fee Refund)
-    // Note: The original cash inflow remains intact in cash_ledger; this records the actual cash returned
+    // 8. Create cash_ledger OUTFLOW entry on REFUND DATE (BUG-FEE-011 FIX: preserves original date's gross cash inflow)
     const cashOutflowData = {
       id: cashExpenseRef.id,
       type: 'Expense',
+      entryKind: 'REFUND_OUTFLOW',
       date: bsDate,
-      amount: totalCashToRefund,
+      refundDateBS: bsDate,
+      originalCollectionDateBS: targetTx.date || targetTx.dateBS || bsDate,
+      academicYear: String(targetTx.academicYear || '').replace(/\D/g, '') || null,
+      amount: Math.round(totalCashToRefund),
       category: 'Fee Refund',
-      remarks: `Fee Refund for Receipt #${receiptNo || params.transactionId} (${targetTx.studentName || 'Student'}) | Reason: ${params.reason} | Approved by: ${params.adminName}`,
+      status: 'ACTIVE',
+      physicalPostingStatus: 'Pending',
+      remarks: `Fee Refund for Receipt #${receiptNo || params.transactionId} (${targetTx.studentName || 'Student'}) | Original Date: ${targetTx.date || bsDate} | Reason: ${params.reason} | Approved by: ${params.adminName}`,
       recordedBy: params.adminName,
       transactionId: params.transactionId,
       sourceTransactionId: params.transactionId,
       paymentGroupId: resolvedPaymentGroup,
       receiptNo: receiptNo || params.transactionId,
+      studentId: primaryStudentId || null,
+      permanentStudentId: targetTx.permanentStudentId || null,
       refundRecordId: refundRecordRef.id,
+      primaryApprovalToken: params.primaryApprovalToken || null,
       timestamp: serverTimestamp()
     };
     t.set(cashExpenseRef, sanitizeForFirestore(cashOutflowData));
 
-    // 9. Create ledger_audit_logs and audit_logs documents atomically inside the same transaction
-    const auditData = {
-      id: auditLogRef.id,
-      auditLogId: auditLogRef.id,
-      operationId: resolvedPaymentGroup,
-      correlationId: resolvedPaymentGroup,
+    // 9. Prepare immutable server-side audit log (BUG-FEE-001 FIX)
+    postCommitAuditPayload = {
+      operationId: auditOpId,
       transactionId: params.transactionId,
-      paymentGroupId: resolvedPaymentGroup,
       receipt: receiptNo || params.transactionId,
-      receiptNo: receiptNo || params.transactionId,
       studentId: primaryStudentId || '',
-      studentUid: primaryStudentId || '',
       studentName: targetTx.studentName || 'Student',
       studentClass: targetTx.class || '-',
       category: 'financial',
@@ -516,47 +549,30 @@ export async function processPaymentRefund(params: ProcessRefundParams): Promise
       actionType: 'REFUND',
       targetType: 'transaction',
       targetId: params.transactionId,
-      amountReversed: totalCashToRefund,
-      refundAmount: totalCashToRefund,
-      billsRestoredCount,
-      feesRestoredCount,
-      advancesCancelledAmount: totalAdvanceCreatedToReverse,
-      advancesRestoredAmount: totalAdvanceConsumedToRestore,
-      refundRecordId: refundRecordRef.id,
-      cashLedgerExpenseId: cashExpenseRef.id,
       beforeState: {
         status: targetTx.status || 'SUCCESS',
-        amount: totalCashToRefund,
+        amount: Math.round(totalCashToRefund),
+        originalDateBS: targetTx.date || bsDate,
         paymentGroupId: resolvedPaymentGroup,
         transactionCount: allTxIds.length
       },
       afterState: {
         status: 'REFUNDED',
-        refundAmount: totalCashToRefund,
+        refundAmount: Math.round(totalCashToRefund),
+        refundDateBS: bsDate,
         refundRecordId: refundRecordRef.id,
         cashExpenseId: cashExpenseRef.id,
         feesRestoredCount,
-        billsRestoredCount
+        billsRestoredCount,
+        advancesCancelledAmount: totalAdvanceCreatedToReverse,
+        advancesRestoredAmount: totalAdvanceConsumedToRestore
       },
-      previousValue: `Status: ${targetTx.status || 'SUCCESS'} | Amount: NRs. ${totalCashToRefund.toLocaleString()} | Group: ${resolvedPaymentGroup} | TxCount: ${allTxIds.length}`,
-      newValue: `Status: REFUNDED | Cash Outflow: NRs. ${totalCashToRefund.toLocaleString()} in cash_ledger | Refund Record: ${refundRecordRef.id} | Fees restored: ${feesRestoredCount} | Bills restored: ${billsRestoredCount}`,
-      reason: params.reason || 'Administrative refund processed with password verification',
-      result: 'SUCCESS',
-      actorUid: authoritativeActor.actorUid,
-      adminUid: authoritativeActor.adminUid,
-      actorName: authoritativeActor.actorName || params.adminName,
+      previousValue: `Status: ${targetTx.status || 'SUCCESS'} | Amount: NRs. ${Math.round(totalCashToRefund).toLocaleString()} | Group: ${resolvedPaymentGroup} | TxCount: ${allTxIds.length}`,
+      newValue: `Status: REFUNDED | Cash Outflow on ${bsDate}: NRs. ${Math.round(totalCashToRefund).toLocaleString()} | Refund Record: ${refundRecordRef.id} | Fees restored: ${feesRestoredCount} | Bills restored: ${billsRestoredCount}`,
+      reason: params.reason || 'Administrative refund processed with Primary Admin approval',
       adminName: authoritativeActor.adminName || params.adminName,
-      actorRole: authoritativeActor.actorRole || 'admin',
-      adminEmail: authoritativeActor.adminEmail || params.adminEmail,
-      adminTier: authoritativeActor.adminTier || 'primary',
-      date: bsDate,
-      dateBS: bsDate,
-      timestampStr: `${new Date().toLocaleDateString()} ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`,
-      timestamp: serverTimestamp(),
-      createdAt: serverTimestamp()
+      adminEmail: authoritativeActor.adminEmail || params.adminEmail
     };
-    t.set(auditLogRef, sanitizeForFirestore(auditData));
-    t.set(systemAuditLogRef, sanitizeForFirestore(auditData));
 
     return {
       success: true,
@@ -564,14 +580,32 @@ export async function processPaymentRefund(params: ProcessRefundParams): Promise
       refundedTransactionIds: allTxIds,
       refundRecordId: refundRecordRef.id,
       cashLedgerExpenseId: cashExpenseRef.id,
-      auditLogId: auditLogRef.id,
-      totalRefundAmount: totalCashToRefund,
+      auditLogId: auditOpId,
+      totalRefundAmount: Math.round(totalCashToRefund),
       billsRestoredCount,
       feesRestoredCount,
       advancesCancelledAmount: totalAdvanceCreatedToReverse,
       advancesRestoredAmount: totalAdvanceConsumedToRestore
     };
   });
+
+  if (postCommitAuditPayload) {
+    await recordLedgerAuditLog(postCommitAuditPayload).catch((err) => {
+      console.warn('[PaymentRefund] Server audit log warning:', err);
+    });
+  }
+
+  // Non-blocking student in-app notification (deduplicated by refundRecordId; failure never affects committed refund)
+  if (typeof window !== 'undefined' && postCommitAuditPayload?.studentId) {
+    notifyStudentFeeEvent({
+      studentUid: postCommitAuditPayload.studentId,
+      eventType: 'PAYMENT_REFUND',
+      referenceNo: txResult.refundRecordId,
+      amount: txResult.totalRefundAmount
+    }).catch(() => {});
+  }
+
+  return txResult;
 }
 
 /**
@@ -582,8 +616,10 @@ export async function processPaymentRefund(params: ProcessRefundParams): Promise
 export async function deleteSystemTransactionSafe(params: DeleteTransactionParams): Promise<DeleteTransactionResult> {
   const firestore = params.customDb || db;
   const txRef = doc(firestore, 'transactions', params.transactionId);
+  const purgeAuditOpId = `OP_TEST_PURGE_${params.transactionId}_${Date.now()}`;
+  let purgedTxMeta: any = null;
 
-  return await runTransaction(firestore, async (t) => {
+  const result = await runTransaction(firestore, async (t) => {
     const snap = await t.get(txRef);
     if (!snap.exists()) {
       throw new Error(`TRANSACTION_NOT_FOUND: Transaction ${params.transactionId} does not exist.`);
@@ -591,7 +627,6 @@ export async function deleteSystemTransactionSafe(params: DeleteTransactionParam
 
     const tx = snap.data() as any;
 
-    // Check if the transaction has any test / sandbox markers
     const isTestOrSandbox = Boolean(
       tx.isTest ||
       tx.isSandbox ||
@@ -604,7 +639,6 @@ export async function deleteSystemTransactionSafe(params: DeleteTransactionParam
     );
 
     if (!isTestOrSandbox) {
-      // STRICT SAFETY INVARIANT: Real institutional financial vouchers must NEVER be physically destroyed
       throw new Error(
         `PROHIBITED_FINANCIAL_DELETION: Physical deletion of institutional financial vouchers is strictly prohibited. ` +
         `Transaction ${params.transactionId} is a permanent financial record. To reverse charges, use 'Undo' (within 3h operator window) ` +
@@ -612,29 +646,32 @@ export async function deleteSystemTransactionSafe(params: DeleteTransactionParam
       );
     }
 
-    // For verified test/sandbox transactions only:
+    purgedTxMeta = tx;
     t.delete(txRef);
-
-    const auditRef = doc(collection(firestore, 'ledger_audit_logs'));
-    t.set(auditRef, sanitizeForFirestore({
-      id: auditRef.id,
-      transactionId: params.transactionId,
-      receipt: tx.receipt || params.transactionId,
-      studentId: tx.studentId || '',
-      studentName: tx.studentName || 'Test Student',
-      actionType: 'TEST_TRANSACTION_PURGED',
-      previousValue: `Test fixture ${params.transactionId} purged`,
-      newValue: 'DELETED',
-      reason: params.reason || 'Sandbox test cleanup',
-      adminName: params.adminName,
-      adminEmail: params.adminEmail,
-      timestamp: serverTimestamp()
-    }));
 
     return {
       success: true,
       message: `Sandbox test transaction ${params.transactionId} purged successfully.`,
-      auditLogId: auditRef.id
+      auditLogId: purgeAuditOpId
     };
   });
+
+  // BUG-FEE-001 FIX: Route audit log via trusted server instead of forbidden client ledger_audit_logs write
+  await recordLedgerAuditLog({
+    operationId: purgeAuditOpId,
+    transactionId: params.transactionId,
+    receipt: purgedTxMeta?.receipt || params.transactionId,
+    studentId: purgedTxMeta?.studentId || '',
+    studentName: purgedTxMeta?.studentName || 'Test Student',
+    actionType: 'TEST_TRANSACTION_PURGED',
+    previousValue: `Test fixture ${params.transactionId} purged`,
+    newValue: 'DELETED',
+    reason: params.reason || 'Sandbox test cleanup',
+    adminName: params.adminName,
+    adminEmail: params.adminEmail
+  }).catch((err) => {
+    console.warn('[DeleteTestTx] Server audit log warning:', err);
+  });
+
+  return result;
 }

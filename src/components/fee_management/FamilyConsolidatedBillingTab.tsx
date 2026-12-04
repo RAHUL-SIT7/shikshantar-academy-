@@ -631,7 +631,7 @@ export default function FamilyConsolidatedBillingTab({
                 {/* Remarks */}
                 <div>
                   <label className="text-[10px] font-black uppercase text-slate-600 tracking-wider block mb-1">
-                    Receipt / Accountant Remarks
+                    Receipt / Admin Remarks
                   </label>
                   <input
                     type="text"

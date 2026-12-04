@@ -267,71 +267,66 @@ export async function recordAuditLog(data: AuditLogInput): Promise<string | null
 }
 
 /**
- * Creates an immutable audit log entry in `ledger_audit_logs` (Admin-only collection)
- * and mirrors to `audit_logs` via trusted server `/api/audit/log`.
+ * Creates an immutable audit log entry in `ledger_audit_logs` AND `audit_logs`
+ * via trusted server endpoint `/api/audit/log` (`includeLedger: true`).
+ * Direct client writes to both collections are intentionally blocked by Firestore rules.
  */
 export async function recordLedgerAuditLog(data: AuditLogInput): Promise<string | null> {
     try {
-        const payload = await buildAuthoritativeAuditPayload({
-            ...data,
-            category: data.category || 'financial'
-        });
-
-        const docId = payload.id || payload.operationId || `OP_LEDGER_${Date.now()}`;
-        const docRef = doc(db, 'ledger_audit_logs', docId);
-        await setDoc(docRef, payload, { merge: true });
-
-        try {
-            await postAuditLogToServer({ ...data, operationId: docId, category: data.category || 'financial' }, false);
-        } catch (mirrorErr) {
-            console.warn('Could not mirror to server audit_logs:', mirrorErr);
-        }
-
-        return docId;
+        await getAuthoritativeActor();
+        const opId = data.operationId || `OP_LEDGER_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        return await postAuditLogToServer(
+            {
+                ...data,
+                operationId: opId,
+                category: data.category || 'financial'
+            },
+            true
+        );
     } catch (error) {
-        console.error('Failed to write to ledger_audit_logs:', error);
+        console.error('Failed to write ledger audit log via trusted server:', error);
         return null;
     }
 }
 
 /**
- * Binds an audit log write to an existing Firestore Transaction (`ledger_audit_logs` only on client;
- * `audit_logs` writes are blocked directly on client and must use recordAuditLog).
+ * Legacy helper retained for API compatibility.
+ * Because `audit_logs` and `ledger_audit_logs` are strictly immutable on the client
+ * (`allow create, update, delete: if false`), this helper NEVER performs forbidden client
+ * `transaction.set` calls that would abort transactions with PERMISSION_DENIED.
+ * Instead it returns the deterministic operationId and callers invoke `recordLedgerAuditLog`
+ * (or server-side audit route) immediately after commit.
  */
 export async function recordTransactionalAuditLog(
-    transaction: Transaction,
+    _transaction: Transaction,
     data: AuditLogInput,
     collections: ('audit_logs' | 'ledger_audit_logs')[] = ['ledger_audit_logs']
 ): Promise<string> {
     const payload = await buildAuthoritativeAuditPayload(data);
     const docId = payload.id || payload.operationId || `OP_${Date.now()}`;
-
-    for (const col of collections) {
-        if (col === 'ledger_audit_logs') {
-            const docRef = doc(db, col, docId);
-            transaction.set(docRef, payload, { merge: true });
-        }
-    }
+    const includeLedger = collections.includes('ledger_audit_logs');
+    // Fire trusted server-side audit asynchronously so immutable audit logs are persisted without aborting client transactions
+    postAuditLogToServer({ ...data, operationId: docId }, includeLedger).catch((err) => {
+        console.warn('Server audit log dispatch warning (transactional):', err);
+    });
     return docId;
 }
 
 /**
- * Binds an audit log write to an existing Firestore WriteBatch (`ledger_audit_logs` only on client;
- * `audit_logs` writes must go through `recordAuditLog` -> `/api/audit/log`).
+ * Legacy batch helper retained for API compatibility.
+ * Routes immutable audit log persistence through trusted server `/api/audit/log`
+ * rather than attempting forbidden client batch writes to `audit_logs` / `ledger_audit_logs`.
  */
 export async function recordBatchAuditLog(
-    batch: WriteBatch,
+    _batch: WriteBatch,
     data: AuditLogInput,
     collections: ('audit_logs' | 'ledger_audit_logs')[] = ['ledger_audit_logs']
 ): Promise<string> {
     const payload = await buildAuthoritativeAuditPayload(data);
     const docId = payload.id || payload.operationId || `OP_${Date.now()}`;
-
-    for (const col of collections) {
-        if (col === 'ledger_audit_logs') {
-            const docRef = doc(db, col, docId);
-            batch.set(docRef, payload, { merge: true });
-        }
-    }
+    const includeLedger = collections.includes('ledger_audit_logs');
+    postAuditLogToServer({ ...data, operationId: docId }, includeLedger).catch((err) => {
+        console.warn('Server audit log dispatch warning (batch):', err);
+    });
     return docId;
 }

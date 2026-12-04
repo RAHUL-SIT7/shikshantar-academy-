@@ -357,8 +357,8 @@ export default function Alumni() {
   return (
     <div className="bg-[#F5F6FA] min-h-screen pb-12 relative animate-in fade-in duration-500">
       <Helmet>
-        <title>Alumni Network | Shikshantar Academy</title>
-        <meta name="description" content="Connect with the alumni network of Shikshantar Academy. See where our former students are today." />
+        <title>Alumni &amp; Achievements | Shikshantar Academy School, Bastipur, Siraha</title>
+        <meta name="description" content="Connect with alumni of Shikshantar Academy School in Bastipur, Karjanha, Siraha, and explore SEE graduate milestones, higher studies, and success stories." />
         <link rel="canonical" href="https://www.shikshantaracademy.edu.np/alumni" />
       </Helmet>
       

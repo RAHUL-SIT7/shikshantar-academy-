@@ -13,7 +13,7 @@ export default function ContactUs() {
   const [data, setData] = useState({
     email: 'academyshikshantar@gmail.com',
     phone: '+977 9709867048, +977 9807790805',
-    address: 'Karjanhana Municipality, Bastipur-5, Siraha, Nepal',
+    address: 'Karjanha Municipality-05, Bastipur, Siraha, Nepal',
     mapEmbedUrl: 'https://www.google.com/maps/embed?pb=!1m18!1m12!1m3!1d3568.043743360216!2d86.1814415!3d26.8611814!2m3!1f0!2f0!3f0!3m2!1i1024!2i768!4f13.1!3m3!1m2!1s0x39ec1c0cf1e37b71%3A0xccf0f22f2bf31dc2!2sShikshantar%20Academy!5e0!3m2!1sen!2snp!4v1718445582931!5m2!1sen!2snp',
     googleMapsUrl: 'https://maps.app.goo.gl/Ykri7uu78Y22NVjd6',
     facebookUrl: '',
@@ -197,8 +197,11 @@ export default function ContactUs() {
   return (
     <div className="w-full max-w-6xl mx-auto px-4 py-6 sm:px-6 sm:py-8 lg:px-8">
       <Helmet>
-        <title>Contact Us | Shikshantar Academy</title>
-        <meta name="description" content="Get in touch with Shikshantar Academy. Find our location, phone number, and email address." />
+        <title>Contact Shikshantar Academy School | Bastipur, Karjanha, Siraha</title>
+        <meta
+          name="description"
+          content="Contact Shikshantar Academy School in Bastipur, Karjanha-05, Siraha, Nepal. Call +977 9709867048 / +977 9807790805, WhatsApp +977 9713688926, or view Google Map directions."
+        />
         <link rel="canonical" href="https://www.shikshantaracademy.edu.np/contact" />
       </Helmet>
       

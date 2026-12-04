@@ -14,6 +14,8 @@
  * 5. Correction requires an explicit VOID & REISSUE audit trail.
  */
 
+import { evaluateStudentMonthApplicability } from './feeApplicabilityEngine';
+
 export const NEPALI_MONTH_SEQUENCE = [
   'Baisakh',
   'Jestha',
@@ -431,29 +433,57 @@ export function calculateBillingGenerationPlan(params: CalculateBillingPlanParam
     const monthsWithNewCharges = new Set<string>();
     const monthsFullyCovered = new Set<string>();
 
+    let eligibleMonthsCount = 0;
     if (!isExcluded) {
       requestedMonths.forEach(mName => {
         const mIdx = getNepaliMonthIndex(mName);
         const mNum = mIdx >= 0 ? mIdx + 1 : 1;
         const mId = `${mNum.toString().padStart(2, '0')}_${mName}`;
         const monthCov = snapshot.monthMap[mName];
-        
+
+        // BUG-FEE-009 FIX: Enforce student lifecycle, mid-year admission/withdrawal cutoffs,
+        // transport month window, and capped tuition scholarship window
+        const baseTuitionRate = Math.round(Number(student.monthlyFee || classFees.tuition || 0));
+        const applicability = evaluateStudentMonthApplicability({
+          student: {
+            ...student,
+            hasTransport:
+              student.hasTransportation === 'Yes' ||
+              student.hasTransport === true ||
+              student.usesBus === true ||
+              Boolean(student.transportRoute && student.transportRoute !== '') ||
+              Number(student.transportFee || 0) > 0,
+            scholarshipAmount:
+              student.scholarshipStatus === 'Provided' ||
+              Number(student.tuitionScholarshipNPR ?? student.scholarshipAmount ?? 0) > 0
+                ? Number(student.tuitionScholarshipNPR ?? student.scholarshipAmount ?? 0)
+                : 0
+          },
+          month: mName,
+          baseTuitionFee: baseTuitionRate,
+          defaultTransportFee: Number(student.transportFee || 0),
+          academicYear: academicYearId
+        });
+
+        if (!applicability.eligible) {
+          return;
+        }
+        eligibleMonthsCount++;
+
         let monthHasRequestedCharge = false;
         let monthChargeAdded = false;
 
         // Monthly Tuition Fee
         if (selectedFeeCategories.includeTuition !== false) {
-          const tuitionRate = Number(student.monthlyFee || classFees.tuition || 0);
+          const tuitionRate = baseTuitionRate;
           if (tuitionRate > 0) {
             monthHasRequestedCharge = true;
             const tuitionAlreadyBilled = monthCov?.feeHeads?.some(
               fh => fh.feeHeadId === 'TUITION' && fh.chargeExists
             );
             if (!tuitionAlreadyBilled) {
-              const scholarshipDiscount = (student.scholarshipStatus === 'Provided' || Number(student.scholarshipAmount || 0) > 0)
-                ? Math.min(tuitionRate, Number(student.scholarshipAmount || 0))
-                : 0;
-              const finalAmount = Math.max(0, tuitionRate - scholarshipDiscount);
+              const scholarshipDiscount = applicability.scholarshipAmountApplied;
+              const finalAmount = applicability.netTuitionFee;
 
               newChargeItems.push({
                 feeHeadId: 'TUITION',
@@ -472,35 +502,28 @@ export function calculateBillingGenerationPlan(params: CalculateBillingPlanParam
           }
         }
 
-        // Transportation Charges
-        if (selectedFeeCategories.includeTransport) {
-          const hasTransport =
-            student.hasTransportation === 'Yes' ||
-            (student.transportRoute && student.transportRoute !== '') ||
-            Number(student.transportFee || 0) > 0;
-
-          if (hasTransport) {
-            const transportRate = Number(student.transportFee || 0);
-            if (transportRate > 0) {
-              monthHasRequestedCharge = true;
-              const transportAlreadyBilled = monthCov?.feeHeads?.some(
-                fh => fh.feeHeadId === 'TRANSPORT' && fh.chargeExists
-              );
-              if (!transportAlreadyBilled) {
-                newChargeItems.push({
-                  feeHeadId: 'TRANSPORT',
-                  feeHeadName: 'Transportation Charges',
-                  monthName: mName,
-                  monthId: mId,
-                  monthIndex: mNum,
-                  frequency: 'MONTHLY',
-                  rate: transportRate,
-                  discount: 0,
-                  finalAmount: transportRate,
-                  chargeKey: `${academicYearId}_${student.id}_${mId}_TRANSPORT`
-                });
-                monthChargeAdded = true;
-              }
+        // Transportation Charges (respecting transport start/end month window)
+        if (selectedFeeCategories.includeTransport && applicability.transportApplicable) {
+          const transportRate = applicability.transportFeeApplied;
+          if (transportRate > 0) {
+            monthHasRequestedCharge = true;
+            const transportAlreadyBilled = monthCov?.feeHeads?.some(
+              fh => fh.feeHeadId === 'TRANSPORT' && fh.chargeExists
+            );
+            if (!transportAlreadyBilled) {
+              newChargeItems.push({
+                feeHeadId: 'TRANSPORT',
+                feeHeadName: 'Transportation Charges',
+                monthName: mName,
+                monthId: mId,
+                monthIndex: mNum,
+                frequency: 'MONTHLY',
+                rate: transportRate,
+                discount: 0,
+                finalAmount: transportRate,
+                chargeKey: `${academicYearId}_${student.id}_${mId}_TRANSPORT`
+              });
+              monthChargeAdded = true;
             }
           }
         }
@@ -594,8 +617,8 @@ export function calculateBillingGenerationPlan(params: CalculateBillingPlanParam
         }
       });
 
-      // Annual Fee (Charged ONCE per academic year)
-      if (selectedFeeCategories.includeAnnual && classFees.annual > 0) {
+      // Annual Fee (Charged ONCE per academic year, only if student has eligible months)
+      if (eligibleMonthsCount > 0 && selectedFeeCategories.includeAnnual && classFees.annual > 0) {
         const annualCheck = hasAnnualFeeBeenBilled(student.id, academicYearId, remitBills, studentFees);
         if (!annualCheck.billed) {
           const firstMonth = Array.from(monthsWithNewCharges)[0] || requestedMonths[0] || startMonth;
@@ -615,8 +638,8 @@ export function calculateBillingGenerationPlan(params: CalculateBillingPlanParam
         }
       }
 
-      // Admission Fee (Charged ONCE)
-      if (selectedFeeCategories.includeAdmission && classFees.admission > 0) {
+      // Admission Fee (Charged ONCE, only if student has eligible months)
+      if (eligibleMonthsCount > 0 && selectedFeeCategories.includeAdmission && classFees.admission > 0) {
         const hasAdmissionBilled = remitBills.some(b => {
           if (b.studentId !== student.id || b.status === 'void' || b.status === 'cancelled') return false;
           return Array.isArray(b.itemizedCharges) && b.itemizedCharges.some((it: any) => it.name === 'Admission Fee');

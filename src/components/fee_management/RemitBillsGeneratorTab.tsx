@@ -36,6 +36,7 @@ import {
 import { formatBSDate, getBSYearMonthDate } from '../../lib/nepaliDate';
 import { formatRemitBillItems } from '../../lib/remitBillUtils';
 import { escapeHtml } from '../../lib/htmlSanitize';
+import { recordLedgerAuditLog } from '../../lib/auditLogger';
 const logoImage = "/logo.png";
 import {
   NEPALI_MONTH_SEQUENCE,
@@ -65,6 +66,10 @@ import { generateSingleStudentBillTransactionally, releaseBillUniquenessLocks } 
 import { executeCashFeePayment, parseMonthsFromBillingPeriod } from '../../lib/cashPaymentEngine';
 import { sanitizeForFirestore, validateRemitBillPayload } from '../../lib/firestoreSanitize';
 import { allocateBatchDocumentNumbers, allocateNextDocumentNumber } from '../../lib/documentNumberingEngine';
+import { getLatestFeeStructureVersion } from '../../lib/feeStructureVersioningEngine';
+import { listPhysicalRegistersForYear } from '../../lib/physicalRegisterEngine';
+import { evaluateStudentMonthApplicability } from '../../lib/feeApplicabilityEngine';
+import { notifyStudentFeeEvent } from '../../lib/feePolicyEngine';
 import AcademicYearBillingMatrix from './AcademicYearBillingMatrix';
 import BillingCoveragePreview from './BillingCoveragePreview';
 import VoidRemitBillModal from './VoidRemitBillModal';
@@ -1322,21 +1327,70 @@ export default function RemitBillsGeneratorTab({
         return;
       }
 
+      // Resolve active Fee Structure Version snapshot & student Physical Register Folio mappings
+      let activeFeeStructureVersionTag: string | undefined;
+      let activeFeeStructureSnapshotId: string | undefined;
+      const physicalRegisterByStudent = new Map<string, { registerNo: string; folioPageNo: string }>();
+      try {
+        const [activeVer, yearRegs] = await Promise.all([
+          getLatestFeeStructureVersion(currentAcademicYear),
+          listPhysicalRegistersForYear(currentAcademicYear)
+        ]);
+        if (activeVer) {
+          activeFeeStructureVersionTag = activeVer.versionTag;
+          activeFeeStructureSnapshotId = activeVer.id;
+        }
+        yearRegs.forEach((r) => {
+          physicalRegisterByStudent.set(r.studentId, {
+            registerNo: r.registerNo,
+            folioPageNo: r.folioPageNo
+          });
+        });
+      } catch (metaErr) {
+        console.warn('Non-fatal: could not load fee structure version or physical register mapping:', metaErr);
+      }
+
       // Execute atomic transactional bill generation for each prepared student plan
       const billingOptions = {
         db,
         academicYear: currentAcademicYear,
         creatorName,
-        reissueContext: reissueContext || undefined
+        reissueContext: reissueContext || undefined,
+        feeStructureVersion: activeFeeStructureVersionTag,
+        feeStructureSnapshotId: activeFeeStructureSnapshotId
       };
+
+      let lifecycleExcludedCount = 0;
 
       for (const plan of validPreparedPlans) {
         const { student, unbilledForStudent, itemizedCharges, totalAmount } = plan;
-        
+
+        // Enforce student fee lifecycle & month applicability rules (withdrawn/suspended/pre-admission)
+        const eligibleMonths = unbilledForStudent.filter((m) =>
+          evaluateStudentMonthApplicability({
+            student,
+            month: m,
+            baseTuitionFee: Number(student.monthlyFee || 0),
+            academicYear: currentAcademicYear
+          }).eligible
+        );
+        if (!forceGenerate && eligibleMonths.length === 0) {
+          lifecycleExcludedCount++;
+          skippedCount++;
+          continue;
+        }
+
+        const regInfo = physicalRegisterByStudent.get(student.id);
+        const enrichedStudent = {
+          ...student,
+          physicalRegisterNo: student.physicalRegisterNo || regInfo?.registerNo,
+          physicalFolioPageNo: student.physicalFolioPageNo || regInfo?.folioPageNo
+        };
+
         try {
           const result = await generateSingleStudentBillTransactionally(billingOptions, {
-            student,
-            unbilledForStudent,
+            student: enrichedStudent,
+            unbilledForStudent: eligibleMonths.length > 0 ? eligibleMonths : unbilledForStudent,
             mappedNepaliMonthIds,
             itemizedCharges,
             totalAmount
@@ -1360,6 +1414,15 @@ export default function RemitBillsGeneratorTab({
               itemizedCharges: result.itemizedCharges
             };
             (plan as any).__generatedBillPayload = lastGeneratedBillPayload;
+            // Non-blocking student in-app notification (deduplicated by billNo; never invalidates committed bill)
+            notifyStudentFeeEvent({
+              studentUid: result.studentId,
+              eventType: 'BILL_GENERATED',
+              referenceNo: result.billNo || result.billId,
+              amount: result.totalAmount,
+              academicYear: currentAcademicYear,
+              billingPeriod: lastGeneratedBillPayload.billingPeriod
+            }).catch(() => {});
           } else if (result.skipped) {
             skippedCount++;
           }
@@ -1373,6 +1436,9 @@ export default function RemitBillsGeneratorTab({
         let notice = `Successfully generated ${createdCount} Remit Bill(s) for Class ${selectedClass}!`;
         if (partialExceptedCount > 0) {
           notice += ` Wisely excepted previously billed months for ${partialExceptedCount} student(s).`;
+        }
+        if (lifecycleExcludedCount > 0) {
+          notice += ` Excluded ${lifecycleExcludedCount} withdrawn/ineligible student(s) per applicability policy.`;
         }
         if (skippedCount > 0) {
           notice += ` Auto-skipped ${skippedCount} student(s) who were already 100% billed for this duration.`;
@@ -1507,45 +1573,79 @@ export default function RemitBillsGeneratorTab({
     if (!billToDelete) return;
     try {
       if (billToDelete.transactionId || (billToDelete.paidAmount && billToDelete.paidAmount > 0) || billToDelete.status === 'paid' || billToDelete.status === 'partial') {
-        setErrorMsg('Financial Integrity Protection: Cannot physically delete a Remit Bill that has recorded payments or transactions. Please use the official Refund or Void Bill workflow to maintain complete institutional accounting compliance.');
+        setErrorMsg('Financial Integrity Protection: Cannot void or delete a Remit Bill that has recorded payments or transactions. Please process a Payment Refund or Cancel Payment first.');
         setBillToDelete(null);
         return;
       }
 
-      // 1. Release all uniqueness locks for this exact bill so months and fees can be re-billed
+      // BUG-FEE-005 FIX: Never hard-delete financial documents. Mark immutable soft-void + release locks.
       try {
         await releaseBillUniquenessLocks(db, { ...billToDelete, academicYear: billToDelete.academicYear || currentAcademicYear });
       } catch (lockErr) {
-        console.warn('Could not release uniqueness locks upon draft bill deletion:', lockErr);
+        console.warn('Could not release uniqueness locks upon bill void:', lockErr);
       }
 
+      const bsDate = formatBSDate(new Date());
+      const operatorLabel = formatIssuedBy(adminName) || 'School Administrator';
       const batch = writeBatch(db);
-      batch.delete(doc(db, 'remitBills', billToDelete.id));
+      batch.update(doc(db, 'remitBills', billToDelete.id), {
+        status: 'void',
+        voidReason: 'Voided unpaid draft bill from Remit Bills Generator',
+        voidedAt: bsDate,
+        voidedBy: operatorLabel,
+        physicalPostingStatus: 'Correction Required',
+        updatedAt: serverTimestamp()
+      });
 
-      // Pending/unpaid draft bill: clean up associated generated studentFees records
       const feeQuery = query(collection(db, 'studentFees'), where('remitBillId', '==', billToDelete.id));
       const feeSnap = await getDocs(feeQuery);
       feeSnap.forEach(d => {
-        batch.delete(d.ref);
+        batch.update(d.ref, {
+          status: 'void',
+          voidReason: 'Voided unpaid draft bill',
+          voidedAt: bsDate,
+          voidedBy: operatorLabel,
+          updatedAt: serverTimestamp()
+        });
       });
 
-      // Also clean up any unbilled billItems draft records
       try {
         const itemQuery = query(collection(db, 'billItems'), where('remitBillId', '==', billToDelete.id));
         const itemSnap = await getDocs(itemQuery);
         itemSnap.forEach(d => {
-          batch.delete(d.ref);
+          batch.update(d.ref, {
+            status: 'void',
+            voidedAt: bsDate,
+            voidedBy: operatorLabel
+          });
         });
-      } catch (err) {
+      } catch {
         // ignore if billItems not present
       }
 
       await batch.commit();
-      setSuccessMsg('Draft/Pending Remit Bill deleted and uniqueness locks released successfully.');
+
+      await recordLedgerAuditLog({
+        actionType: 'BILL_VOIDED',
+        category: 'billing',
+        targetType: 'remitBill',
+        targetId: billToDelete.id,
+        receipt: billToDelete.billNo || billToDelete.id,
+        studentId: billToDelete.studentId || '',
+        studentName: billToDelete.studentName || '',
+        studentClass: billToDelete.class || '-',
+        academicYear: billToDelete.academicYear || currentAcademicYear,
+        previousValue: `Unpaid Bill NPR ${Math.round(Number(billToDelete.totalAmount || 0))}`,
+        newValue: 'VOID (Immutable soft-void; locks released)',
+        reason: 'Voided unpaid draft remit bill from generator list',
+        adminName: operatorLabel
+      });
+
+      setSuccessMsg('Unpaid Remit Bill marked VOID (audit-preserved) and uniqueness locks released.');
       onRefresh();
     } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, 'remitBills');
-      setErrorMsg('Failed to delete remit bill.');
+      handleFirestoreError(err, OperationType.WRITE, 'remitBills');
+      setErrorMsg('Failed to void remit bill.');
     } finally {
       setBillToDelete(null);
     }
@@ -1559,50 +1659,80 @@ export default function RemitBillsGeneratorTab({
     try {
       const billsToDeleteObj = remitBills.filter(b => selectedBillIds.includes(b.id));
 
-      // Check if any selected bill has payments/transactions
       const paidBills = billsToDeleteObj.filter(b => b.transactionId || (b.paidAmount && b.paidAmount > 0) || b.status === 'paid' || b.status === 'partial');
       if (paidBills.length > 0) {
-        setErrorMsg(`Financial Integrity Protection: ${paidBills.length} selected bill(s) have recorded payments or transactions and cannot be deleted. Please use the Refund or Void workflow.`);
+        setErrorMsg(`Financial Integrity Protection: ${paidBills.length} selected bill(s) have recorded payments or transactions and cannot be voided. Process a Refund first.`);
         setBulkDeleting(false);
         setShowBulkDeleteConfirm(false);
         return;
       }
 
+      const bsDate = formatBSDate(new Date());
+      const operatorLabel = formatIssuedBy(adminName) || 'School Administrator';
       const batch = writeBatch(db);
       for (const bill of billsToDeleteObj) {
-        // Release uniqueness locks for each eligible bill being deleted
         try {
           await releaseBillUniquenessLocks(db, { ...bill, academicYear: bill.academicYear || currentAcademicYear });
         } catch (lockErr) {
           console.warn(`Could not release uniqueness locks for bill ${bill.id}:`, lockErr);
         }
 
-        batch.delete(doc(db, 'remitBills', bill.id));
+        // BUG-FEE-005 FIX: Immutable soft-void instead of hard delete
+        batch.update(doc(db, 'remitBills', bill.id), {
+          status: 'void',
+          voidReason: 'Bulk voided unpaid draft remit bills',
+          voidedAt: bsDate,
+          voidedBy: operatorLabel,
+          physicalPostingStatus: 'Correction Required',
+          updatedAt: serverTimestamp()
+        });
 
         const feeQuery = query(collection(db, 'studentFees'), where('remitBillId', '==', bill.id));
         const feeSnap = await getDocs(feeQuery);
         feeSnap.forEach(d => {
-          batch.delete(d.ref);
+          batch.update(d.ref, {
+            status: 'void',
+            voidReason: 'Bulk voided unpaid draft remit bills',
+            voidedAt: bsDate,
+            voidedBy: operatorLabel,
+            updatedAt: serverTimestamp()
+          });
         });
 
         try {
           const itemQuery = query(collection(db, 'billItems'), where('remitBillId', '==', bill.id));
           const itemSnap = await getDocs(itemQuery);
           itemSnap.forEach(d => {
-            batch.delete(d.ref);
+            batch.update(d.ref, {
+              status: 'void',
+              voidedAt: bsDate,
+              voidedBy: operatorLabel
+            });
           });
-        } catch (err) {
+        } catch {
           // ignore
         }
       }
 
       await batch.commit();
-      setSuccessMsg(`Successfully deleted ${billsToDeleteObj.length} Draft/Pending Remit Bill(s) and released locks.`);
+
+      await recordLedgerAuditLog({
+        actionType: 'BULK_BILLS_VOIDED',
+        category: 'billing',
+        targetType: 'remitBill',
+        targetId: `BULK_${billsToDeleteObj.length}`,
+        academicYear: currentAcademicYear,
+        newValue: `Voided ${billsToDeleteObj.length} unpaid bills`,
+        reason: `Bulk soft-void of ${billsToDeleteObj.length} unpaid remit bills`,
+        adminName: operatorLabel
+      });
+
+      setSuccessMsg(`Successfully marked ${billsToDeleteObj.length} unpaid Remit Bill(s) as VOID (audit-preserved) and released locks.`);
       setSelectedBillIds([]);
       onRefresh();
     } catch (err: any) {
       console.error(err);
-      setErrorMsg(`Failed to delete selected bills: ${err.message || err}`);
+      setErrorMsg(`Failed to void selected bills: ${err.message || err}`);
     } finally {
       setBulkDeleting(false);
       setShowBulkDeleteConfirm(false);

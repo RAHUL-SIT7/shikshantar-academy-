@@ -2,14 +2,15 @@ import {
   Firestore,
   doc,
   collection,
+  getDoc,
   runTransaction,
   serverTimestamp
 } from 'firebase/firestore';
-import { auth } from '../firebase';
 import { sanitizeForFirestore, validateRemitBillPayload } from './firestoreSanitize';
 import { formatBSDate } from './nepaliDate';
-import { getAuthoritativeActor } from './auditLogger';
+import { getAuthoritativeActor, recordLedgerAuditLog } from './auditLogger';
 import { getNepaliMonthIndex } from './nepaliBillingCoverage';
+import { scanHighestExistingSequence } from './documentNumberingEngine';
 
 export interface AtomicBillingStudentRequest {
   student: {
@@ -23,6 +24,9 @@ export interface AtomicBillingStudentRequest {
     admissionEventId?: string;
     admissionNumber?: string;
     admissionNo?: string;
+    permanentStudentId?: string;
+    physicalRegisterNo?: string;
+    physicalFolioPageNo?: string;
   };
   unbilledForStudent: string[];
   mappedNepaliMonthIds: Array<{ monthName: string; monthId: string; fullKey: string }>;
@@ -43,6 +47,8 @@ export interface AtomicBillingExecutionOptions {
   academicYear: string;
   creatorName: string;
   reissueContext?: { fromBillNo?: string };
+  feeStructureVersion?: string;
+  feeStructureSnapshotId?: string;
 }
 
 export interface AtomicBillingResult {
@@ -89,7 +95,20 @@ export async function generateSingleStudentBillTransactionally(
   // Security & Authority: Fail closed if authoritative actor cannot be resolved from Firestore
   const authoritativeActor = await getAuthoritativeActor();
 
-  return await runTransaction(db, async (transaction) => {
+  // BUG-FEE-008 FIX: Pre-scan highest existing sequence if document_sequences/RMT_{year} is missing
+  let scannedSequenceBaseline = 0;
+  try {
+    const preSeqSnap = await getDoc(doc(db, 'document_sequences', `RMT_${cleanYear}`));
+    if (!preSeqSnap.exists()) {
+      scannedSequenceBaseline = await scanHighestExistingSequence('RMT', Number(cleanYear) || 2083);
+    }
+  } catch {
+    scannedSequenceBaseline = 0;
+  }
+
+  let postCommitAuditPayload: Parameters<typeof recordLedgerAuditLog>[0] | null = null;
+
+  const txResult = await runTransaction(db, async (transaction) => {
     // ----------------------------------------------------------------------
     // PHASE 1: READ ALL LOCKS & SEQUENCES INSIDE THE TRANSACTION
     // ----------------------------------------------------------------------
@@ -215,11 +234,16 @@ export async function generateSingleStudentBillTransactionally(
     }
 
     // ----------------------------------------------------------------------
-    // PHASE 3: ALLOCATE ATOMIC SEQUENTIAL DOCUMENT NUMBER
+    // PHASE 3: ALLOCATE ATOMIC SEQUENTIAL DOCUMENT NUMBER (BUG-FEE-008 FIXED)
     // ----------------------------------------------------------------------
-    let currentLastNum = 0;
+    let currentLastNum = scannedSequenceBaseline;
     if (seqSnap.exists()) {
-      currentLastNum = Number(seqSnap.data()?.lastNumber || 0);
+      const seqData = seqSnap.data() || {};
+      currentLastNum = Math.max(
+        scannedSequenceBaseline,
+        Number(seqData.lastNumber || 0),
+        Number(seqData.lastIssuedSequence || 0)
+      );
     }
     const nextNum = currentLastNum + 1;
     const docSerial = `RMT-${cleanYear}-${String(nextNum).padStart(6, '0')}`;
@@ -228,29 +252,39 @@ export async function generateSingleStudentBillTransactionally(
     // PHASE 4: ATOMIC TRANSACTIONAL WRITES
     // ----------------------------------------------------------------------
 
-    // A. Update Sequence Counter
+    // A. Update Sequence Counter (synchronize BOTH lastNumber and lastIssuedSequence)
     transaction.set(
       seqDocRef,
       {
         lastNumber: nextNum,
+        lastIssuedSequence: nextNum,
         docType: 'RMT',
+        bsYear: Number(cleanYear) || 2083,
         academicYear: cleanYear,
         updatedAt: serverTimestamp()
       },
       { merge: true }
     );
 
-    // B. Create Remit Bill Document
+    // B. Create Remit Bill Document (preserving immutable fee structure snapshot & permanent identity)
     const billRef = doc(collection(db, 'remitBills'));
     const currentBS = formatBSDate(new Date());
     const periodLabel = effectiveMonths.length === 1
       ? `${effectiveMonths[0]} (1 Month)`
       : `${effectiveMonths[0]} to ${effectiveMonths[effectiveMonths.length - 1]} (${effectiveMonths.length} Months)`;
 
+    const permanentStudentId = student.permanentStudentId || student.studentId || '';
+    const physicalRegisterRef =
+      student.physicalRegisterNo || student.physicalFolioPageNo
+        ? `${student.physicalRegisterNo || 'REG'} / Page ${student.physicalFolioPageNo || '-'}`
+        : '';
+
     const billPayload: Record<string, any> = {
       id: billRef.id,
       billNo: docSerial,
       studentId: student.id,
+      studentUid: student.id,
+      permanentStudentId: permanentStudentId || null,
       studentName: studentName,
       class: student.class || '',
       billingPeriod: periodLabel,
@@ -258,9 +292,16 @@ export async function generateSingleStudentBillTransactionally(
       coveredMonths: effectiveMonths,
       academicYear: cleanYear,
       itemizedCharges: effectiveCharges,
-      totalAmount: effectiveTotalAmount,
+      feeStructureVersion: options.feeStructureVersion || `v1_${cleanYear}`,
+      feeStructureSnapshotId: options.feeStructureSnapshotId || null,
+      chargeSnapshotImmutable: true,
+      physicalRegisterNo: student.physicalRegisterNo || null,
+      physicalFolioPageNo: student.physicalFolioPageNo || null,
+      physicalRegisterRef: physicalRegisterRef || null,
+      physicalPostingStatus: 'Pending',
+      totalAmount: Math.round(effectiveTotalAmount),
       paidAmount: 0,
-      dueAmount: effectiveTotalAmount,
+      dueAmount: Math.round(effectiveTotalAmount),
       status: 'pending',
       createdAt: currentBS,
       createdBy: creatorName
@@ -399,14 +440,16 @@ export async function generateSingleStudentBillTransactionally(
         );
       } else {
         effectiveMonths.forEach(monthName => {
-          const feeId = `${studentId}_${monthName.replace(/\s+/g, '')}_${fType.replace(/\s+/g, '')}`;
+          // BUG-FEE-002 FIX: Always include cleanYear in monthly studentFees doc ID to prevent cross-year collisions
+          const feeId = `${studentId}_${cleanYear}_${monthName.replace(/\s+/g, '')}_${fType.replace(/\s+/g, '')}`;
           const feeRef = doc(db, 'studentFees', feeId);
-          const monthlyRate = item.rate || (item.total / effectiveMonths.length);
+          const monthlyRate = Math.round(item.rate || (item.total / effectiveMonths.length));
 
           transaction.set(
             feeRef,
             sanitizeForFirestore({
               studentId,
+              permanentStudentId: permanentStudentId || null,
               month: monthName,
               academicYear: cleanYear,
               type: fType,
@@ -415,6 +458,8 @@ export async function generateSingleStudentBillTransactionally(
               dueAmount: monthlyRate,
               status: 'due',
               remitBillId: billRef.id,
+              billNo: docSerial,
+              feeStructureVersion: options.feeStructureVersion || `v1_${cleanYear}`,
               createdAt: new Date().toISOString()
             }),
             { merge: true }
@@ -423,27 +468,19 @@ export async function generateSingleStudentBillTransactionally(
       }
     });
 
-    // E. Atomic Audit Log Creation (recorded inside the same transaction)
+    // E. Prepare Immutable Audit Log (BUG-FEE-001 FIX: routed post-commit via trusted /api/audit/log)
     const opId = `OP_BILL_${docSerial}`;
-    const auditLogRef = doc(db, 'ledger_audit_logs', opId);
-    const systemAuditLogRef = doc(db, 'audit_logs', opId);
-    const auditPayload = sanitizeForFirestore({
-      id: opId,
-      auditLogId: opId,
+    postCommitAuditPayload = {
       operationId: opId,
-      correlationId: opId,
       category: 'financial',
       action: 'BILL_GENERATED',
       actionType: 'BILL_GENERATED',
       targetType: 'remit_bill',
       targetId: billRef.id,
       receipt: docSerial,
-      receiptNo: docSerial,
       studentId: studentId,
-      studentUid: studentId,
       studentName: studentName,
       studentClass: student.class || '-',
-      academicYear: cleanYear,
       beforeState: {
         status: 'unbilled',
         requestedMonths: unbilledForStudent
@@ -451,30 +488,18 @@ export async function generateSingleStudentBillTransactionally(
       afterState: {
         billId: billRef.id,
         billNo: docSerial,
-        totalAmount: effectiveTotalAmount,
+        academicYear: cleanYear,
+        totalAmount: Math.round(effectiveTotalAmount),
         coveredMonths: effectiveMonths,
         itemCount: effectiveCharges.length,
+        feeStructureVersion: options.feeStructureVersion || `v1_${cleanYear}`,
         status: 'pending'
       },
       previousValue: `Unbilled months requested: ${unbilledForStudent.join(', ')}`,
-      newValue: `Generated Bill #${docSerial} | Total: NRs. ${effectiveTotalAmount.toLocaleString()} | Months: ${effectiveMonths.join(', ')}`,
+      newValue: `Generated Bill #${docSerial} | Total: NRs. ${Math.round(effectiveTotalAmount).toLocaleString()} | Months: ${effectiveMonths.join(', ')}`,
       reason: `Authorized bill generation by ${creatorName}`,
-      result: 'SUCCESS',
-      actorUid: authoritativeActor.actorUid,
-      adminUid: authoritativeActor.adminUid,
-      actorName: authoritativeActor.actorName || creatorName,
-      adminName: authoritativeActor.adminName || creatorName,
-      actorRole: authoritativeActor.actorRole || 'admin',
-      adminTier: authoritativeActor.adminTier || 'primary',
-      date: currentBS,
-      dateBS: currentBS,
-      timestampStr: `${new Date().toLocaleDateString()} ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`,
-      timestamp: serverTimestamp(),
-      createdAt: serverTimestamp()
-    });
-
-    transaction.set(auditLogRef, auditPayload);
-    transaction.set(systemAuditLogRef, auditPayload);
+      adminName: authoritativeActor.adminName || creatorName
+    };
 
     return {
       success: true,
@@ -483,11 +508,19 @@ export async function generateSingleStudentBillTransactionally(
       billNo: docSerial,
       studentId,
       studentName,
-      totalAmount: effectiveTotalAmount,
+      totalAmount: Math.round(effectiveTotalAmount),
       itemizedCharges: effectiveCharges,
       coveredMonths: effectiveMonths
     };
   });
+
+  if (postCommitAuditPayload) {
+    await recordLedgerAuditLog(postCommitAuditPayload).catch((err) => {
+      console.warn('[AtomicBilling] Server audit log warning:', err);
+    });
+  }
+
+  return txResult;
 }
 
 /**
@@ -547,7 +580,8 @@ export async function releaseBillUniquenessLocks(
         const mLockRef = doc(db, 'billing_month_locks', `${cleanYear}_${studentId}_${key}`);
         await runTransaction(db, async (tx) => {
           const snap = await tx.get(mLockRef);
-          if (snap.exists() && (snap.data()?.billId === bill.id || snap.data()?.status === 'active')) {
+          // BUG-FEE-006 FIX: Strictly match billId === bill.id so voiding one bill NEVER releases another active bill's lock
+          if (snap.exists() && snap.data()?.billId === bill.id) {
             tx.set(mLockRef, { status: 'void', voidedAt: new Date().toISOString() }, { merge: true });
           }
         });

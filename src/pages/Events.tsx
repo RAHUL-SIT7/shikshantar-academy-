@@ -33,8 +33,8 @@ export default function Events() {
   return (
     <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
       <Helmet>
-        <title>Events | Shikshantar Academy</title>
-        <meta name="description" content="Discover upcoming and recent events, sports meets, and cultural programs at Shikshantar Academy." />
+        <title>Events &amp; Activities | Shikshantar Academy School - Bastipur, Siraha</title>
+        <meta name="description" content="Extracurricular events, sports competitions, science exhibitions, and cultural functions at Shikshantar Academy School in Bastipur, Karjanha, Siraha." />
         <link rel="canonical" href="https://www.shikshantaracademy.edu.np/events" />
       </Helmet>
       

@@ -549,10 +549,10 @@ export default function About() {
       className="flex flex-col w-full max-w-7xl mx-auto pb-16 sm:pb-20 px-3.5 sm:px-6 lg:px-8 space-y-8 sm:space-y-14 overflow-x-hidden"
     >
       <Helmet>
-        <title>About Us | Shikshantar Academy</title>
+        <title>About Shikshantar Academy School | Bastipur, Karjanha, Siraha</title>
         <meta
           name="description"
-          content="Learn about Shikshantar Academy in Bastipur, Karjanha-05, Siraha — our leadership, faculty, SEE batches, academic wings, and heritage since 2072 B.S."
+          content="Learn about Shikshantar Academy School in Bastipur, Karjanha-05, Siraha. Founded by Principal Pappu Kumar Jha, offering English-medium education from Playgroup to Class 10."
         />
         <link rel="canonical" href="https://www.shikshantaracademy.edu.np/about" />
       </Helmet>

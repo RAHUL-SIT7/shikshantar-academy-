@@ -269,8 +269,8 @@ export default function FAQ() {
   return (
     <div className="min-h-screen bg-[#F5F6FA] pb-12 pt-6">
       <Helmet>
-        <title>FAQ & Help | Shikshantar Academy</title>
-        <meta name="description" content="Find answers to frequently asked questions about Shikshantar Academy." />
+        <title>FAQ &amp; Help | Shikshantar Academy School - Bastipur, Karjanha, Siraha</title>
+        <meta name="description" content="Frequently asked questions about Shikshantar Academy School in Bastipur, Karjanha, Siraha: admissions, Principal Pappu Kumar Jha, fees, contact info, and school bus." />
         <link rel="canonical" href="https://www.shikshantaracademy.edu.np/faq" />
       </Helmet>
       

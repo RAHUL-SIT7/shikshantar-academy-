@@ -14,6 +14,8 @@ import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { getSchoolLogoBase64 } from '../lib/logoHelper';
 import { showAppConfirm } from '../lib/appDialog';
+import { publishFeeStructureVersion, listFeeStructureVersions, FeeStructureVersionRecord } from '../lib/feeStructureVersioningEngine';
+import { formatBSDate } from '../lib/nepaliDate';
 
 interface ColumnConfig {
   key: string;
@@ -207,9 +209,17 @@ const FeeStructure = ({ isGlobalView = false }: { isGlobalView?: boolean }) => {
   const [showWallChartModal, setShowWallChartModal] = useState(false);
   const [allStudents, setAllStudents] = useState<any[]>([]);
   const [showSuggestions, setShowSuggestions] = useState(false);
+  const [versionHistory, setVersionHistory] = useState<FeeStructureVersionRecord[]>([]);
+  const [showVersionHistory, setShowVersionHistory] = useState(false);
 
   const { isAuthenticated, userRole } = useAuth();
   const isAdmin = !isGlobalView && isAuthenticated && userRole === 'admin';
+
+  useEffect(() => {
+    if (!isAdmin) return;
+    const cleanYr = String(data?.academicYear || '2083').replace(/[^0-9]/g, '') || '2083';
+    listFeeStructureVersions(cleanYr).then(setVersionHistory).catch(() => {});
+  }, [isAdmin, data?.academicYear]);
 
   const mobileScrollContainerRef = React.useRef<HTMLDivElement>(null);
   const isScrollingProgrammatically = React.useRef(false);
@@ -538,9 +548,10 @@ const FeeStructure = ({ isGlobalView = false }: { isGlobalView?: boolean }) => {
       let batch = writeBatch(db);
       const amountToApply = Number(levyAmount);
 
+      const cleanLevyYear = String((data as any)?.academicYear || '2083').replace(/[^0-9]/g, '') || '2083';
       for (const student of targetStudents) {
-        // Find if they already have a bill generated for this month
-        const fRef = doc(db, 'studentFees', `${student.id}_${levyMonth}`);
+        // BUG-FEE-002 FIX: Year-scoped studentFees doc ID prevents cross-year overwrite
+        const fRef = doc(db, 'studentFees', `${student.id}_${cleanLevyYear}_${levyMonth}`);
         const fSnap = await getDoc(fRef);
 
         let finalBreakdown: any = {};
@@ -557,42 +568,44 @@ const FeeStructure = ({ isGlobalView = false }: { isGlobalView?: boolean }) => {
           finalBreakdown[levyLabel] = amountToApply;
           
           // Calculate new total
-          let tuitionVal = finalBreakdown.tuition || 0;
+          let tuitionVal = Math.round(Number(finalBreakdown.tuition || 0));
           let otherSum = Object.keys(finalBreakdown)
             .filter(key => key !== 'tuition' && key !== 'scholarship')
-            .reduce((sum, key) => sum + Number(finalBreakdown[key] || 0), 0);
+            .reduce((sum, key) => sum + Math.round(Number(finalBreakdown[key] || 0)), 0);
           
           let subtotal = tuitionVal + otherSum;
           if (finalBreakdown.scholarship) {
-            subtotal = Math.max(0, subtotal - Number(finalBreakdown.scholarship));
+            const cappedSch = Math.min(tuitionVal, Math.round(Number(finalBreakdown.scholarship || 0)));
+            subtotal = Math.max(0, subtotal - cappedSch);
           }
           finalTotalFee = subtotal;
-          finalPaid = Number(detail.paidAmount || 0);
+          finalPaid = Math.round(Number(detail.paidAmount || 0));
           finalDue = Math.max(0, finalTotalFee - finalPaid);
         } else {
-          // If no bill exists yet, compute base tuition + this new levy
+          // BUG-FEE-003 FIX: Never fabricate a hardcoded 1000 fallback tuition fee
           const rawClass = student.class || '';
           const formattedClass = ['PG', 'Play Group', 'Nursery', 'LKG', 'UKG'].includes(rawClass) ? rawClass : `Class ${rawClass}`;
           const feeStruct = structMap.get(formattedClass) || structMap.get(rawClass);
-          let tuitionFee = feeStruct && feeStruct.tuition ? Number(feeStruct.tuition.replace(/[^0-9.]/g, '')) : 1000;
+          let tuitionFee = feeStruct && feeStruct.tuition ? Math.round(Number(String(feeStruct.tuition).replace(/[^0-9.]/g, '')) || 0) : 0;
           
           finalBreakdown = { tuition: tuitionFee };
-          if (student.examFee) finalBreakdown.exam = Number(student.examFee);
-          if (student.computerFee) finalBreakdown.computer = Number(student.computerFee);
-          if (student.transportFee) finalBreakdown.transport = Number(student.transportFee);
-          if (student.otherFee) finalBreakdown.other = Number(student.otherFee);
+          if (student.examFee) finalBreakdown.exam = Math.round(Number(student.examFee));
+          if (student.computerFee) finalBreakdown.computer = Math.round(Number(student.computerFee));
+          if (student.transportFee) finalBreakdown.transport = Math.round(Number(student.transportFee));
+          if (student.otherFee) finalBreakdown.other = Math.round(Number(student.otherFee));
           
           // Register the levy
           finalBreakdown[levyLabel] = amountToApply;
 
           let otherSum = Object.keys(finalBreakdown)
             .filter(key => key !== 'tuition' && key !== 'scholarship')
-            .reduce((sum, key) => sum + Number(finalBreakdown[key] || 0), 0);
+            .reduce((sum, key) => sum + Math.round(Number(finalBreakdown[key] || 0)), 0);
           
           let totalOverall = tuitionFee + otherSum;
           if (student.scholarshipStatus === 'Provided' && student.scholarshipAmount) {
-            finalBreakdown.scholarship = Number(student.scholarshipAmount);
-            totalOverall = Math.max(0, totalOverall - Number(student.scholarshipAmount));
+            const cappedSch = Math.min(tuitionFee, Math.round(Number(student.scholarshipAmount || 0)));
+            finalBreakdown.scholarship = cappedSch;
+            totalOverall = Math.max(0, totalOverall - cappedSch);
           }
           finalTotalFee = totalOverall;
           finalDue = totalOverall;
@@ -602,6 +615,7 @@ const FeeStructure = ({ isGlobalView = false }: { isGlobalView?: boolean }) => {
 
         batch.set(fRef, {
           studentId: student.id,
+          academicYear: cleanLevyYear,
           month: levyMonth,
           totalFee: finalTotalFee,
           breakdown: finalBreakdown,
@@ -784,7 +798,7 @@ const FeeStructure = ({ isGlobalView = false }: { isGlobalView?: boolean }) => {
     pdf.setFont('helvetica', 'normal');
     pdf.setFontSize(7);
     pdf.setTextColor(100, 116, 139);
-    pdf.text('Accountant / Bursar Desk', margin, sigY + 4);
+    pdf.text('Accounts Administration', margin, sigY + 4);
 
     pdf.setDrawColor(10, 61, 98);
     pdf.circle(pageWidth / 2, sigY - 2, 7);
@@ -810,6 +824,33 @@ const FeeStructure = ({ isGlobalView = false }: { isGlobalView?: boolean }) => {
     setSaving(true);
     try {
       await setDoc(doc(db, 'settings', 'fee_structure'), editedData);
+      // Publish immutable versioned snapshot so historical bills are never rewritten
+      try {
+        const cleanYr = String((editedData as any)?.academicYear || '2083').replace(/[^0-9]/g, '') || '2083';
+        const classSnapshots: Record<string, Record<string, any>> = {};
+        (editedData.academic || []).forEach((row) => {
+          const parseIntVal = (v: any) => Math.round(Number(String(v || '0').replace(/[^0-9.]/g, '')) || 0);
+          classSnapshots[row.className] = {
+            className: row.className,
+            tuitionFee: parseIntVal(row.tuition),
+            admissionFee: parseIntVal(row.admission),
+            annualFee: parseIntVal(row.annual),
+            examFee: parseIntVal(row.exam),
+            computerFee: parseIntVal(row.computer)
+          };
+        });
+        await publishFeeStructureVersion({
+          academicYear: cleanYr,
+          classes: classSnapshots,
+          effectiveFromBS: formatBSDate(new Date()),
+          changeReason: 'Fee structure rates updated via Fee Structure management page',
+          approvedByName: auth.currentUser?.displayName || auth.currentUser?.email || 'Administrator',
+          approvedByEmail: auth.currentUser?.email || ''
+        });
+        listFeeStructureVersions(cleanYr).then(setVersionHistory).catch(() => {});
+      } catch (verErr) {
+        console.warn('Non-fatal: could not publish fee structure version snapshot:', verErr);
+      }
       setEditMode(false);
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, 'settings');
@@ -1092,8 +1133,8 @@ const FeeStructure = ({ isGlobalView = false }: { isGlobalView?: boolean }) => {
   if (loading) {
     return <div className="p-8 text-center text-gray-500">
       <Helmet>
-        <title>Fee Structure | Shikshantar Academy</title>
-        <meta name="description" content="View the detailed fee structure for different classes at Shikshantar Academy." />
+        <title>Fee Structure &amp; Scholarships | Shikshantar Academy School, Siraha</title>
+        <meta name="description" content="Transparent class-wise monthly fees, merit scholarships, and bus fares at Shikshantar Academy School in Bastipur, Karjanha, Siraha." />
         <link rel="canonical" href="https://www.shikshantaracademy.edu.np/fee-structure" />
       </Helmet>
       Loading fee structure...</div>;
@@ -2192,6 +2233,55 @@ const FeeStructure = ({ isGlobalView = false }: { isGlobalView?: boolean }) => {
           </div>
         </div>
       </div>
+
+      {/* Immutable Fee Structure Version History (Admin Only) */}
+      {isAdmin && (
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pb-8">
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-xs p-5 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-black uppercase text-slate-900 flex items-center gap-2">
+                  <Database className="w-4 h-4 text-indigo-600" />
+                  Published Fee Structure Version History ({versionHistory.length})
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Every rate update saves an immutable versioned snapshot so previously issued bills are never altered retroactively.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowVersionHistory((v) => !v)}
+                className="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold"
+              >
+                {showVersionHistory ? 'Hide Versions' : 'View Versions'}
+              </button>
+            </div>
+            {showVersionHistory && (
+              <div className="divide-y divide-slate-100 border border-slate-100 rounded-xl max-h-64 overflow-y-auto">
+                {versionHistory.length === 0 ? (
+                  <p className="p-4 text-xs text-slate-400 text-center">No version snapshots published yet. Save changes above to publish Version 1.</p>
+                ) : (
+                  versionHistory.map((ver) => (
+                    <div key={ver.id} className="p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                      <div>
+                        <span className="font-mono font-black text-indigo-700">{ver.versionTag}</span>
+                        <span className="mx-2 text-slate-300">|</span>
+                        <span className="font-bold text-slate-800">Effective: {ver.effectiveFromBS}</span>
+                        <p className="text-[11px] text-slate-500 mt-0.5">
+                          {ver.changeReason} • Approved by {ver.approvedByName}
+                        </p>
+                      </div>
+                      <span className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 font-mono text-[10px] font-bold">
+                        {Object.keys(ver.classes || {}).length} classes snapshotted
+                      </span>
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Wall Poster Print / Download Modal */}
       <FeeStructureWallChartModal

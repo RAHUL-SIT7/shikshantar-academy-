@@ -11,7 +11,8 @@
         "adminTier": { "type": "string" },
         "status": { "type": "string", "enum": ["active", "pending", "blocked", "rejected"] },
         "class": { "type": "string" },
-        "studentId": { "type": "string" }
+        "studentId": { "type": "string" },
+        "permanentStudentId": { "type": "string" }
       },
       "required": ["role"]
     },
@@ -23,7 +24,11 @@
         "billNo": { "type": "string" },
         "studentId": { "type": "string" },
         "studentUid": { "type": "string" },
+        "permanentStudentId": { "type": "string" },
         "academicYear": { "type": "string" },
+        "feeStructureVersion": { "type": "string" },
+        "physicalRegisterRef": { "type": "string" },
+        "physicalPostingStatus": { "type": "string", "enum": ["Pending", "Posted", "Correction Required"] },
         "totalAmount": { "type": "number" },
         "paidAmount": { "type": "number" },
         "dueAmount": { "type": "number" },
@@ -40,9 +45,81 @@
         "studentId": { "type": "string" },
         "amount": { "type": "number" },
         "type": { "type": "string", "enum": ["PAYMENT", "REFUND", "ADVANCE_IN", "ADVANCE_OUT", "CANCELLATION"] },
+        "status": { "type": "string", "enum": ["ACTIVE", "CANCELLED"] },
         "academicYear": { "type": "string" }
       },
       "required": ["receiptNo", "amount", "type"]
+    },
+    "DailyCashClosing": {
+      "title": "DailyCashClosing",
+      "description": "End-of-day physical cash drawer closing and denomination handover record",
+      "type": "object",
+      "properties": {
+        "dateBS": { "type": "string" },
+        "openingCashBalance": { "type": "number" },
+        "grossFeeCashCollections": { "type": "number" },
+        "refundsOutflow": { "type": "number" },
+        "pettyCashOutflow": { "type": "number" },
+        "expectedClosingCash": { "type": "number" },
+        "countedActualCash": { "type": "number" },
+        "variance": { "type": "number" },
+        "status": { "type": "string", "enum": ["OPEN", "CLOSED"] }
+      },
+      "required": ["dateBS", "expectedClosingCash", "countedActualCash", "status"]
+    },
+    "StudentPhysicalRegister": {
+      "title": "StudentPhysicalRegister",
+      "description": "Year-wise mapping of student digital ledger to physical paper register and folio page",
+      "type": "object",
+      "properties": {
+        "studentId": { "type": "string" },
+        "permanentStudentId": { "type": "string" },
+        "academicYear": { "type": "string" },
+        "registerNo": { "type": "string" },
+        "folioPageNo": { "type": "string" },
+        "physicalRegisterRef": { "type": "string" }
+      },
+      "required": ["studentId", "academicYear", "registerNo", "folioPageNo"]
+    },
+    "FeeStructureVersion": {
+      "title": "FeeStructureVersion",
+      "description": "Immutable versioned fee structure snapshot for an academic year",
+      "type": "object",
+      "properties": {
+        "versionId": { "type": "string" },
+        "academicYear": { "type": "string" },
+        "versionNumber": { "type": "number" },
+        "publishedAtIso": { "type": "string" },
+        "publishedByName": { "type": "string" }
+      },
+      "required": ["versionId", "academicYear", "versionNumber"]
+    },
+    "FeeApprovalRequest": {
+      "title": "FeeApprovalRequest",
+      "description": "Server-managed Primary Admin governance approval request with payload-bound single-use token",
+      "type": "object",
+      "properties": {
+        "operationType": { "type": "string" },
+        "studentId": { "type": "string" },
+        "targetId": { "type": "string" },
+        "amount": { "type": "number" },
+        "payloadHash": { "type": "string" },
+        "status": { "type": "string", "enum": ["PENDING", "APPROVED", "REJECTED", "EXECUTED", "EXPIRED"] }
+      },
+      "required": ["operationType", "payloadHash", "status"]
+    },
+    "BackupExportJob": {
+      "title": "BackupExportJob",
+      "description": "One-way Firestore backup snapshot job metadata and audit status",
+      "type": "object",
+      "properties": {
+        "academicYear": { "type": "string" },
+        "direction": { "type": "string" },
+        "tabCount": { "type": "number" },
+        "totalRows": { "type": "number" },
+        "status": { "type": "string" }
+      },
+      "required": ["academicYear", "status"]
     }
   },
   "firestore": {
@@ -57,6 +134,26 @@
     "/cash_ledger/{entryId}": {
       "schema": { "$ref": "#/entities/CashLedgerEntry" },
       "description": "Collection storing cash ledger records for administrative finance desk"
+    },
+    "/daily_cash_closings/{dateId}": {
+      "schema": { "$ref": "#/entities/DailyCashClosing" },
+      "description": "Collection storing locked daily physical cash closing and handover snapshots"
+    },
+    "/student_physical_registers/{regId}": {
+      "schema": { "$ref": "#/entities/StudentPhysicalRegister" },
+      "description": "Collection storing year-wise student physical paper register and folio mappings"
+    },
+    "/fee_structure_versions/{versionId}": {
+      "schema": { "$ref": "#/entities/FeeStructureVersion" },
+      "description": "Collection storing immutable academic-year fee structure version snapshots"
+    },
+    "/fee_approval_requests/{reqId}": {
+      "schema": { "$ref": "#/entities/FeeApprovalRequest" },
+      "description": "Collection storing server-governed Primary Admin approval requests"
+    },
+    "/backup_export_jobs/{jobId}": {
+      "schema": { "$ref": "#/entities/BackupExportJob" },
+      "description": "Collection storing one-way Firestore backup export job logs"
     }
   }
 }

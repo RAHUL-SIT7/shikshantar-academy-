@@ -477,7 +477,7 @@ service cloud.firestore {
     }
 
     match /settings/{docId} {
-      allow read: if (
+      allow read: if docId != "primary_approval_security" && (
         docId in [
           "contact_us",
           "home_content",
@@ -491,7 +491,10 @@ service cloud.firestore {
         (docId == "result_template" && isActiveUserDoc()) ||
         isAdmin()
       );
-      allow write: if isAdmin();
+      allow write: if docId != "primary_approval_security" && (
+        (docId == "fee_policy" && isPrimaryAdmin()) ||
+        (docId != "fee_policy" && isAdmin())
+      );
     }
 
     match /template_versions/{versionId} {
@@ -753,42 +756,77 @@ service cloud.firestore {
 
     match /remitBills/{billId} {
       allow read: if isAdmin() || (isStudent() && resource != null && isStudentOwner(resource.data.studentId));
-      allow write: if isAdmin();
+      allow create, update: if isAdmin();
+      allow delete: if false;
     }
 
     match /billItems/{itemId} {
       allow read: if isAdmin() || (isStudent() && resource != null && isStudentOwner(resource.data.studentId));
-      allow write: if isAdmin();
+      allow create, update: if isAdmin();
+      allow delete: if false;
     }
 
     match /studentFees/{feeId} {
       allow read: if isAdmin() || (isStudent() && resource != null && isStudentOwner(resource.data.studentId));
-      allow write: if isAdmin();
+      allow create, update: if isAdmin();
+      allow delete: if false;
     }
 
     match /transactions/{txId} {
       allow read: if isAdmin() || (isStudent() && resource != null && isStudentOwner(resource.data.studentId));
-      allow write: if isAdmin();
+      allow create, update: if isAdmin();
+      allow delete: if false;
     }
 
     match /cash_ledger/{entryId} {
-      allow read, write: if isAdmin();
+      allow read, create, update: if isAdmin();
+      allow delete: if false;
     }
 
     match /student_advances/{advanceId} {
       allow read: if isAdmin() || (isStudent() && resource != null && isStudentOwner(resource.data.studentId));
-      allow write: if isAdmin();
+      allow create, update: if isAdmin();
+      allow delete: if false;
     }
 
     match /refund_records/{refundId} {
       allow read: if isAdmin() || (isStudent() && resource != null && isStudentOwner(resource.data.studentId));
-      allow write: if isAdmin();
+      allow create, update: if isAdmin();
+      allow delete: if false;
     }
 
     match /excess_payment_requests/{reqId} {
       allow read: if isAdmin() || (isStudent() && resource != null && isStudentOwner(resource.data.studentId));
       allow create: if isAdmin() || (isStudent() && request.resource.data.studentId == request.auth.uid);
-      allow update, delete: if isAdmin();
+      allow update: if isAdmin();
+      allow delete: if false;
+    }
+
+    match /daily_cash_closings/{dateId} {
+      allow read, create, update: if isAdmin();
+      allow delete: if false;
+    }
+
+    match /student_physical_registers/{regId} {
+      allow read: if isAdmin() || (isStudent() && resource != null && isStudentOwner(resource.data.studentId));
+      allow create, update: if isAdmin();
+      allow delete: if false;
+    }
+
+    match /fee_structure_versions/{versionId} {
+      allow read: if isSignedIn() && isActiveUserDoc();
+      allow create: if isAdmin();
+      allow update, delete: if false;
+    }
+
+    match /fee_approval_requests/{reqId} {
+      allow read: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /backup_export_jobs/{jobId} {
+      allow read: if isAdmin();
+      allow create, update, delete: if false;
     }
 
     match /ledger_audit_logs/{logId} {
@@ -802,7 +840,8 @@ service cloud.firestore {
     }
 
     match /document_sequences/{sequenceId} {
-      allow read, write: if isAdmin();
+      allow read, create, update: if isAdmin();
+      allow delete: if false;
     }
 
     match /annual_fee_locks/{lockId} {
@@ -822,7 +861,8 @@ service cloud.firestore {
     }
 
     match /archived_student_fees/{archiveId} {
-      allow read, write: if isAdmin();
+      allow read, create, update: if isAdmin();
+      allow delete: if false;
     }
 
     match /salary_structures/{structureId} {

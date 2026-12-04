@@ -10,6 +10,7 @@ import CashReceiptModal, { CashReceiptData } from './CashReceiptModal';
 import BillingCoverageReconciliationModal from './BillingCoverageReconciliationModal';
 import { getStudentBillingCoverage } from '../../lib/nepaliBillingCoverage';
 import { escapeHtml } from '../../lib/htmlSanitize';
+import { buildStudentYearWiseLedger } from '../../lib/yearWiseLedgerEngine';
 
 const MONTHS = ['Baisakh', 'Jestha', 'Asar', 'Shrawan', 'Bhadra', 'Ashwin', 'Kartik', 'Mangsir', 'Poush', 'Magh', 'Falgun', 'Chaitra'];
 
@@ -35,6 +36,7 @@ export default function StudentLedgerDetailTab({
     const [selectedStudentId, setSelectedStudentId] = useState<string | null>(initialStudentId || null);
     const [historyFilter, setHistoryFilter] = useState<'all' | 'partial' | 'full'>('all');
     const [showReconciliationModal, setShowReconciliationModal] = useState<boolean>(false);
+    const [selectedLedgerYear, setSelectedLedgerYear] = useState<string>('');
 
     useEffect(() => {
         if (initialStudentId) {
@@ -384,6 +386,31 @@ export default function StudentLedgerDetailTab({
         };
     }, [selectedStudent, detailedLedger, studentTransactions]);
 
+    // Year-Wise Ledger Breakdown (Current Year / Previous Year / Archived Years — zero double counting)
+    const yearWiseLedger = useMemo(() => {
+        if (!selectedStudent) return null;
+        const sid = String(selectedStudent.id || '').trim();
+        const officialId = String(selectedStudent.permanentStudentId || selectedStudent.studentId || '').trim();
+        const stuBills = (remitBills || []).filter((b: any) => {
+            const bSid = String(b.studentId || '').trim();
+            return (sid && bSid === sid) || (officialId && bSid === officialId);
+        });
+        const cleanYr = String(academicYear || '2083').replace(/[^0-9]/g, '') || '2083';
+        return buildStudentYearWiseLedger({
+            studentId: sid,
+            currentAcademicYear: cleanYr,
+            bills: stuBills,
+            transactions: studentTransactions,
+            advances: selectedStudent.advanceBalance ? [{ id: 'stu_adv', studentId: sid, academicYear: cleanYr, status: 'ACTIVE', remainingAmount: Number(selectedStudent.advanceBalance) }] : [],
+        });
+    }, [selectedStudent, remitBills, studentTransactions, academicYear]);
+
+    const activeYearBucket = useMemo(() => {
+        if (!yearWiseLedger || yearWiseLedger.years.length === 0) return null;
+        const target = selectedLedgerYear || yearWiseLedger.currentAcademicYear;
+        return yearWiseLedger.years.find((y) => y.academicYear === target) || yearWiseLedger.years[0];
+    }, [yearWiseLedger, selectedLedgerYear]);
+
     // Handle opening cash receipt modal
     const handleViewReceipt = (tx: any) => {
         if (!selectedStudent) return;
@@ -627,7 +654,7 @@ export default function StudentLedgerDetailTab({
 
                 <div style="margin-top: 40px; display: flex; justify-content: space-between; font-size: 11px; font-style: italic; color: #6b7280;">
                     <div>System Generated Statement &bull; Shikshantar Academy Finance System</div>
-                    <div>Accountant / Administrator Signature</div>
+                    <div>Administrator Signature</div>
                 </div>
             </body>
             </html>
@@ -809,6 +836,69 @@ export default function StudentLedgerDetailTab({
                                 <UserCheck className="w-48 h-48" />
                             </div>
                         </div>
+
+                        {/* Year-Wise Ledger & Opening Balances Switcher */}
+                        {yearWiseLedger && activeYearBucket && (
+                            <div className="bg-white p-5 rounded-2xl border border-indigo-200/80 shadow-sm space-y-4">
+                                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-3">
+                                    <div>
+                                        <h4 className="text-xs font-black uppercase tracking-wider text-slate-900 flex items-center gap-2">
+                                            <Layers className="w-4 h-4 text-indigo-600" />
+                                            Year-Wise Fee Ledger &amp; Opening Balances ({activeYearBucket.academicYear} BS)
+                                        </h4>
+                                        <p className="text-[11px] text-slate-500 mt-0.5">
+                                            Prior unpaid bills carry forward strictly as Opening Liability (never double-counted as current-year revenue).
+                                        </p>
+                                    </div>
+                                    <div className="flex flex-wrap gap-1.5">
+                                        {yearWiseLedger.years.map((yb) => (
+                                            <button
+                                                key={yb.academicYear}
+                                                type="button"
+                                                onClick={() => setSelectedLedgerYear(yb.academicYear)}
+                                                className={`px-3 py-1.5 rounded-lg text-[10px] font-black uppercase transition ${
+                                                    activeYearBucket.academicYear === yb.academicYear
+                                                        ? 'bg-indigo-600 text-white shadow-xs'
+                                                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                                                }`}
+                                            >
+                                                {yb.academicYear} BS ({yb.bucket})
+                                            </button>
+                                        ))}
+                                    </div>
+                                </div>
+
+                                <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs">
+                                    <div className="p-3 rounded-xl bg-amber-50 border border-amber-200">
+                                        <span className="text-[10px] font-black uppercase text-amber-700 block">Opening Liability</span>
+                                        <strong className="font-mono text-sm text-amber-950">NPR {activeYearBucket.openingDueBalance.toLocaleString()}</strong>
+                                    </div>
+                                    <div className="p-3 rounded-xl bg-blue-50 border border-blue-200">
+                                        <span className="text-[10px] font-black uppercase text-blue-700 block">Opening Advance</span>
+                                        <strong className="font-mono text-sm text-blue-950">NPR {activeYearBucket.openingAdvanceBalance.toLocaleString()}</strong>
+                                    </div>
+                                    <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
+                                        <span className="text-[10px] font-black uppercase text-slate-500 block">Year Billed</span>
+                                        <strong className="font-mono text-sm text-slate-900">NPR {activeYearBucket.currentYearBilled.toLocaleString()}</strong>
+                                    </div>
+                                    <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200">
+                                        <span className="text-[10px] font-black uppercase text-emerald-700 block">Year Collected</span>
+                                        <strong className="font-mono text-sm text-emerald-900">NPR {activeYearBucket.currentYearCollected.toLocaleString()}</strong>
+                                    </div>
+                                    <div className="p-3 rounded-xl bg-rose-50 border border-rose-200">
+                                        <span className="text-[10px] font-black uppercase text-rose-700 block">Total Payable</span>
+                                        <strong className="font-mono text-sm text-rose-900">NPR {activeYearBucket.totalPayableIncludingOpening.toLocaleString()}</strong>
+                                    </div>
+                                </div>
+
+                                {activeYearBucket.carriedForwardBillRefs.length > 0 && (
+                                    <div className="text-[11px] text-amber-900 bg-amber-50/70 border border-amber-200 rounded-xl px-3 py-2">
+                                        <strong>Carried-Forward Unpaid Bill Refs:</strong>{' '}
+                                        {activeYearBucket.carriedForwardBillRefs.map((ref) => `${ref.billNo} (${ref.sourceAcademicYear} BS: NPR ${ref.carriedDueAmount.toLocaleString()})`).join(' • ')}
+                                    </div>
+                                )}
+                            </div>
+                        )}
 
                         {/* Key Financial Summary Section: Total Due, Total Paid to Date, Remaining Outstanding Balance */}
                             <div className="bg-white p-5 rounded-2xl border border-gray-200/80 shadow-sm space-y-4">

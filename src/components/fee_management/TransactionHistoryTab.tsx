@@ -5,7 +5,7 @@ import { Search, Printer, Edit2, CornerUpLeft, Download, Calendar, Filter, Chevr
 import QRCode from 'react-qr-code';
 import { db, auth } from '../../firebase';
 import { onAuthStateChanged } from 'firebase/auth';
-import { collection, doc, writeBatch, query, where, getDocs, deleteField, addDoc, serverTimestamp, onSnapshot, getDoc, increment } from 'firebase/firestore';
+import { collection, doc, writeBatch, query, where, getDocs, deleteField, addDoc, serverTimestamp, onSnapshot, getDoc, increment, limit } from 'firebase/firestore';
 import { toPng } from 'html-to-image';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
@@ -98,10 +98,13 @@ export default function TransactionHistoryTab({ transactionsData, studentsData =
 
   const receiptRef = useRef<HTMLDivElement>(null);
 
-  // Real-time listener for manual cash ledger entries
+  // Real-time listener for manual cash ledger entries (bounded for BUG-FEE-010)
   useEffect(() => {
-    const unsub = onSnapshot(collection(db, 'cash_ledger'), (snap) => {
-      const entries = snap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+    const qCash = query(collection(db, 'cash_ledger'), limit(500));
+    const unsub = onSnapshot(qCash, (snap) => {
+      const entries = snap.docs
+        .map(d => ({ id: d.id, ...d.data() }))
+        .filter((e: any) => String(e.status || 'ACTIVE').toUpperCase() !== 'CANCELLED');
       setCashEntries(entries);
       setLoadingCash(false);
     }, (err) => {
@@ -171,7 +174,15 @@ export default function TransactionHistoryTab({ transactionsData, studentsData =
       }
 
       const batch = writeBatch(db);
-      batch.delete(doc(db, 'cash_ledger', targetEntry.id));
+      // Immutable cancellation instead of destructive physical delete (BUG-FEE-005)
+      batch.update(doc(db, 'cash_ledger', targetEntry.id), {
+        status: 'CANCELLED',
+        cancelledAt: serverTimestamp(),
+        cancelledBy: adminName,
+        cancelledByEmail: adminEmail,
+        cancellationReason: reason || 'Cash register entry cancelled with Primary Admin verification',
+        physicalPostingStatus: 'Correction Required',
+      });
       await batch.commit();
 
       await recordLedgerAuditLog({
@@ -179,10 +190,10 @@ export default function TransactionHistoryTab({ transactionsData, studentsData =
         receipt: targetEntry.receipt || targetEntry.id,
         studentName: targetEntry.category || 'Cash Register Entry',
         studentClass: '-',
-        actionType: 'TRANSACTION_DELETED',
+        actionType: 'TRANSACTION_CANCELLED',
         previousValue: targetEntry ? `Type: ${targetEntry.type || 'Expense'} | Category: ${targetEntry.category} | Amount: NRs. ${Number(targetEntry.amount || 0).toLocaleString()} | Remarks: ${targetEntry.remarks || 'None'}` : `Cash Entry ID: ${targetEntry.id}`,
-        newValue: 'CASH REGISTER ENTRY PERMANENTLY REMOVED',
-        reason: reason || 'Cash register entry deleted with password verification',
+        newValue: 'CASH REGISTER ENTRY MARKED CANCELLED (IMMUTABLE AUDIT PRESERVED)',
+        reason: reason || 'Cash register entry cancelled with authorization',
         adminName,
         adminEmail
       });

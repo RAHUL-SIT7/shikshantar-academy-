@@ -1305,8 +1305,8 @@ export default function Gallery() {
   return (
     <div className="w-full max-w-7xl mx-auto bg-white rounded-3xl p-6 md:p-8 shadow-[0_2px_18px_rgba(0,0,0,0.02)] border border-slate-100">
       <Helmet>
-        <title>Gallery | Shikshantar Academy</title>
-        <meta name="description" content="View photos of events, classroom activities, and school life at Shikshantar Academy." />
+        <title>Photo Gallery | Shikshantar Academy School - Bastipur, Siraha</title>
+        <meta name="description" content="Browse photos of campus life, annual functions, sports events, science exhibitions, and classrooms at Shikshantar Academy School in Bastipur, Karjanha, Siraha." />
         <link rel="canonical" href="https://www.shikshantaracademy.edu.np/gallery" />
       </Helmet>
       

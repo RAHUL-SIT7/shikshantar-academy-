@@ -2689,53 +2689,26 @@ export default function Home() {
   return (
     <div className="flex flex-col bg-[#FAFAF8] dark:bg-[#0b0f19] w-full min-h-screen text-[#1A1A2E] dark:text-gray-100 relative overflow-hidden">
       <Helmet>
-        <title>
-          {`${content.tagline2 || "Shikshantar Academy"} | Outstanding Education in Siraha`}
-        </title>
+        <title>Shikshantar Academy School | Bastipur, Karjanha, Siraha</title>
         <meta
           name="description"
-          content={
-            content.description
-              ? content.description.slice(0, 160)
-              : "Shikshantar Academy provides quality education, expert faculty, and modern facilities from Play Group to Class 10 in Siraha, Nepal."
-          }
+          content="Official website of Shikshantar Academy School in Bastipur, Karjanha-05, Siraha, Nepal. English-medium school (PG to Class 10) led by Founder Principal Pappu Kumar Jha."
         />
         <meta
           name="keywords"
-          content="Shikshantar Academy, School in Siraha, Best school in Bastipur, Quality Education Nepal, SEE Preparation, English Medium School Siraha"
+          content="Shikshantar Academy, Shikshantar Academy School, Shikshantar School Bastipur, Shikshantar School Siraha, Shikshantar School Karjanha, Shikshantar Academy Siraha, Shikshantar Academy Bastipur, Shikshantar Academy Karjanha, Best English Medium School in Siraha"
         />
-        <link rel="canonical" href="https://www.shikshantaracademy.edu.np" />
+        <link rel="canonical" href="https://www.shikshantaracademy.edu.np/" />
         <link rel="preload" href={logoImage} as="image" />
         <meta
           property="og:title"
-          content={`${content.tagline2 || "Shikshantar Academy"} | Inspiring Minds`}
+          content="Shikshantar Academy School | Bastipur, Karjanha, Siraha"
         />
         <meta
           property="og:description"
-          content={
-            content.description
-              ? content.description.slice(0, 160)
-              : "Nurturing minds and building character in the heart of Siraha. Modern facilities, expert faculty, and a commitment to excellence."
-          }
+          content="Official website of Shikshantar Academy School in Bastipur, Karjanha-05, Siraha, Nepal. English-medium school (PG to Class 10) led by Founder Principal Pappu Kumar Jha."
         />
-        <script type="application/ld+json">
-          {JSON.stringify({
-            "@context": "https://schema.org",
-            "@type": "EducationalOrganization",
-            name: "Shikshantar Academy",
-            description:
-              content.description ||
-              "Nurturing minds and building character in the heart of Siraha.",
-            image: logoImage,
-            address: {
-              "@type": "PostalAddress",
-              addressLocality: "Siraha",
-              addressRegion: "Madhesh Pradesh",
-              addressCountry: "NP",
-            },
-            telephone: content.contactPhone || "+977 9709867048, +977 9807790805",
-          })}
-        </script>
+        <meta property="og:url" content="https://www.shikshantaracademy.edu.np/" />
       </Helmet>
 
       {/* 0. Mobile Top Excellence Banner: Rendered on small screens (< md) above Notice Update in exact same position with Coded Animated Emblem */}

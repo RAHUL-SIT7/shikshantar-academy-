@@ -25,5 +25,7 @@ Disallow: /profile
 Disallow: /iemis
 Disallow: /settings
 Disallow: /api/
+Disallow: /search
+Disallow: /search?
 
 Sitemap: https://www.shikshantaracademy.edu.np/sitemap.xml

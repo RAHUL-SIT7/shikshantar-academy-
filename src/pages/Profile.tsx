@@ -16,7 +16,7 @@ import {
   SiblingChildSummary,
   SIBLING_SWITCH_EVENT,
 } from '../lib/siblingFamilyAccountEngine';
-import { generateNextStudentId, generateNextTeacherId, normalizePermanentUserId } from '../lib/permanentIdentityEngine';
+import { normalizePermanentUserId } from '../lib/permanentIdentityEngine';
 
 export default function Profile() {
   const { userRole } = useAuth();
@@ -119,48 +119,14 @@ function StandardProfileView() {
         setAvatarUrl(data.avatarUrl || '');
 
         if (isTeacher) {
-          let canonicalTchId = normalizePermanentUserId(data.permanentTeacherId || data.teacherId || data.employeeId || '');
-          if (!/^TCH[A-Z0-9]{4,8}$/i.test(canonicalTchId)) {
-            try {
-              canonicalTchId = await generateNextTeacherId();
-              await updateDoc(docRef, {
-                permanentTeacherId: canonicalTchId,
-                teacherId: canonicalTchId,
-                employeeId: canonicalTchId,
-              });
-            } catch {
-              canonicalTchId = canonicalTchId || 'TCH000001';
-            }
-          } else if (data.permanentTeacherId !== canonicalTchId || data.teacherId !== canonicalTchId) {
-            updateDoc(docRef, {
-              permanentTeacherId: canonicalTchId,
-              teacherId: canonicalTchId,
-              employeeId: canonicalTchId,
-            }).catch(() => {});
-          }
-          setTeacherEmployeeId(canonicalTchId);
+          const canonicalTchId = normalizePermanentUserId(data.permanentTeacherId || data.teacherId || data.employeeId || '');
+          setTeacherEmployeeId(/^TCH[A-Z0-9]{4,8}$/i.test(canonicalTchId) ? canonicalTchId : 'Pending Assignment');
           setTeacherSubject(Array.isArray(data.subjects) ? data.subjects.join(', ') : (data.subject || ''));
           setTeacherDepartment(data.department || 'Academic Faculty');
           setAssignedClassLabel(data.assignedClass ? `Class ${data.assignedClass}${data.assignedSection ? ` (${data.assignedSection})` : ''}` : '');
         } else {
-          let canonicalStuId = normalizePermanentUserId(data.permanentStudentId || data.studentId || childData.studentId || '');
-          if (!/^STU[A-Z0-9]{4,8}$/i.test(canonicalStuId)) {
-            try {
-              canonicalStuId = await generateNextStudentId();
-              await updateDoc(docRef, {
-                permanentStudentId: canonicalStuId,
-                studentId: canonicalStuId,
-              });
-            } catch {
-              canonicalStuId = canonicalStuId || 'STU000001';
-            }
-          } else if (data.permanentStudentId !== canonicalStuId || data.studentId !== canonicalStuId) {
-            updateDoc(docRef, {
-              permanentStudentId: canonicalStuId,
-              studentId: canonicalStuId,
-            }).catch(() => {});
-          }
-          setStudentId(canonicalStuId);
+          const canonicalStuId = normalizePermanentUserId(data.permanentStudentId || data.studentId || childData.studentId || '');
+          setStudentId(/^STU[A-Z0-9]{4,8}$/i.test(canonicalStuId) ? canonicalStuId : 'Pending Assignment');
           setStudentClass(data.class || childData.studentClass || '');
           setSection(data.section || childData.section || '');
           setRollNo(String(data.rollNo || data.rollNumber || childData.rollNumber || childData.rollNo || ''));

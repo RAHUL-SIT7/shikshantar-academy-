@@ -26,7 +26,7 @@ import {
 import { db, auth } from '../firebase';
 import { sanitizeForFirestore } from './firestoreSanitize';
 import { formatBSDate } from './nepaliDate';
-import { getAuthoritativeActor } from './auditLogger';
+import { getAuthoritativeActor, recordLedgerAuditLog } from './auditLogger';
 
 export interface CancelPaymentParams {
   transactionId: string;
@@ -34,7 +34,56 @@ export interface CancelPaymentParams {
   adminEmail: string;
   reason?: string;
   paymentGroupId?: string;
+  undoWindowHours?: number;
+  primaryApprovalToken?: string;
   customDb?: Firestore;
+}
+
+/**
+ * Pure validator enforcing the 3-hour same-day undo window (default 3 hours).
+ * Transactions older than the undo window or on a prior B.S. date require the official Refund workflow.
+ */
+export function checkUndoWindowEligibility(
+  tx: { date?: string; dateBS?: string; timestamp?: any; createdAtIso?: string; createdAt?: any },
+  now: Date = new Date(),
+  undoWindowHours: number = 3
+): { allowed: boolean; reason?: string; ageMinutes?: number } {
+  const todayBS = formatBSDate(now);
+  const txDateBS = tx.dateBS || tx.date || '';
+  if (txDateBS && todayBS && txDateBS !== todayBS) {
+    return {
+      allowed: false,
+      reason: `UNDO_WINDOW_EXPIRED: Transaction date (${txDateBS}) is not today (${todayBS}). Prior-day payments cannot be undone — please use the official Refund workflow with Primary Admin approval.`
+    };
+  }
+
+  let createdMs = 0;
+  if (tx.createdAtIso) {
+    createdMs = Date.parse(tx.createdAtIso);
+  } else if (tx.timestamp?.seconds) {
+    createdMs = tx.timestamp.seconds * 1000;
+  } else if (tx.timestamp && typeof tx.timestamp.toMillis === 'function') {
+    createdMs = tx.timestamp.toMillis();
+  } else if (typeof tx.createdAt === 'string') {
+    createdMs = Date.parse(tx.createdAt);
+  } else if (tx.createdAt?.seconds) {
+    createdMs = tx.createdAt.seconds * 1000;
+  }
+
+  if (Number.isFinite(createdMs) && createdMs > 0) {
+    const ageMinutes = Math.max(0, Math.round((now.getTime() - createdMs) / 60000));
+    const maxMinutes = Math.max(1, undoWindowHours) * 60;
+    if (ageMinutes > maxMinutes) {
+      return {
+        allowed: false,
+        ageMinutes,
+        reason: `UNDO_WINDOW_EXPIRED: Payment was recorded ${ageMinutes} minutes ago (exceeds the ${undoWindowHours}-hour same-day undo limit). Please use the official Refund workflow with Primary Admin approval.`
+      };
+    }
+    return { allowed: true, ageMinutes };
+  }
+
+  return { allowed: true };
 }
 
 export interface CancelPaymentResult {
@@ -110,11 +159,23 @@ export async function cancelPaymentTransaction(params: CancelPaymentParams): Pro
       });
     }
     if (tx.months && Array.isArray(tx.months) && tx.studentId) {
+      const txYear = String(tx.academicYear || '').replace(/\D/g, '');
       tx.months.forEach((m: string) => {
-        const id = `${tx.studentId}_${m}`;
-        feeDocRefs.set(id, doc(firestore, 'studentFees', id));
+        const cleanM = String(m).replace(/\s+/g, '');
+        if (txYear) {
+          const yearId = `${tx.studentId}_${txYear}_${cleanM}_TuitionFee`;
+          feeDocRefs.set(yearId, doc(firestore, 'studentFees', yearId));
+        }
+        const legacyId = `${tx.studentId}_${m}`;
+        feeDocRefs.set(legacyId, doc(firestore, 'studentFees', legacyId));
       });
     }
+  }
+
+  // Enforce 3-hour same-day undo window unless an explicit Primary Admin approval token is supplied (BUG-FEE-005)
+  const undoCheck = checkUndoWindowEligibility(targetTx, new Date(), params.undoWindowHours ?? 3);
+  if (!undoCheck.allowed && !params.primaryApprovalToken) {
+    throw new Error(undoCheck.reason || 'UNDO_WINDOW_EXPIRED: Undo window has elapsed.');
   }
 
   // 4. Discover all linked remitBills
@@ -160,7 +221,7 @@ export async function cancelPaymentTransaction(params: CancelPaymentParams): Pro
     }
   }
 
-  // 6. Discover all advances CONSUMED by this payment (to be restored)
+  // 6. Discover all advances CONSUMED by this payment (to be restored per-advance)
   const advConsumedRefs = new Map<string, { ref: any; amountToRestore: number }>();
   for (const tx of allTxList) {
     if (tx.consumedAdvances && Array.isArray(tx.consumedAdvances)) {
@@ -175,10 +236,17 @@ export async function cancelPaymentTransaction(params: CancelPaymentParams): Pro
           });
         }
       });
-    }
-    if (tx.consumedAdvanceDocId && Number(tx.advanceUsed || 0) > 0) {
+    } else if (tx.consumedAdvanceDocId && Number(tx.advanceUsed || 0) > 0) {
       const aId = tx.consumedAdvanceDocId;
       const amt = Number(tx.advanceUsed || 0);
+      const prev = advConsumedRefs.get(aId);
+      advConsumedRefs.set(aId, {
+        ref: doc(firestore, 'student_advances', aId),
+        amountToRestore: (prev?.amountToRestore || 0) + amt
+      });
+    } else if (tx.consumedAdvanceId && Number(tx.advanceConsumed || tx.existingAdvanceConsumed || 0) > 0) {
+      const aId = tx.consumedAdvanceId;
+      const amt = Number(tx.advanceConsumed || tx.existingAdvanceConsumed || 0);
       const prev = advConsumedRefs.get(aId);
       advConsumedRefs.set(aId, {
         ref: doc(firestore, 'student_advances', aId),
@@ -191,7 +259,7 @@ export async function cancelPaymentTransaction(params: CancelPaymentParams): Pro
   const primaryStudentId = targetTx.studentId || allTxList.find(t => t.studentId)?.studentId || '';
   const studentUserRef = primaryStudentId ? doc(firestore, 'users', primaryStudentId) : null;
 
-  // 8. Discover all cash_ledger entries to delete
+  // 8. BUG-FEE-010 FIX: Targeted cash_ledger lookups (NEVER scan the entire cash_ledger collection!)
   const cashLedgerRefs = new Map<string, any>();
   const allReceipts = new Set<string>();
   allTxList.forEach(t => {
@@ -200,43 +268,36 @@ export async function cancelPaymentTransaction(params: CancelPaymentParams): Pro
   });
   if (receiptNo) allReceipts.add(receiptNo);
 
-  const cashQuery = query(collection(firestore, 'cash_ledger'));
-  const cashSnap = await getDocs(cashQuery);
-  cashSnap.forEach(d => {
-    const data = d.data();
-    const matchesGroup = paymentGroupId && data.paymentGroupId === paymentGroupId;
-    const matchesTxId = allTxIds.includes(data.transactionId) || allTxIds.includes(data.sourceTransactionId);
-    const matchesReceipt = allReceipts.has(data.receiptNo) || allReceipts.has(data.relatedTransactionId);
-    
-    // Exact token regex fallback on remarks
-    let matchesRemarks = false;
-    if (data.category === 'Fee Collection' && data.remarks) {
-      for (const r of allReceipts) {
-        const escaped = r.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        const tokenRegex = new RegExp(`(^|[^a-zA-Z0-9_-])${escaped}([^a-zA-Z0-9_-]|$)`);
-        if (tokenRegex.test(String(data.remarks))) {
-          matchesRemarks = true;
-          break;
-        }
-      }
+  for (const txId of allTxIds) {
+    const q1 = query(collection(firestore, 'cash_ledger'), where('transactionId', '==', txId));
+    const s1 = await getDocs(q1);
+    s1.forEach(d => cashLedgerRefs.set(d.id, d.ref));
+  }
+  if (paymentGroupId) {
+    const q2 = query(collection(firestore, 'cash_ledger'), where('paymentGroupId', '==', paymentGroupId));
+    const s2 = await getDocs(q2);
+    s2.forEach(d => cashLedgerRefs.set(d.id, d.ref));
+  }
+  for (const rNo of allReceipts) {
+    const q3 = query(collection(firestore, 'cash_ledger'), where('receiptNo', '==', rNo));
+    const s3 = await getDocs(q3);
+    s3.forEach(d => cashLedgerRefs.set(d.id, d.ref));
+    const cleanR = String(rNo).trim().replace(/[^a-zA-Z0-9_-]/g, '_');
+    if (cleanR) {
+      cashLedgerRefs.set(`LEDGER_${cleanR}`, doc(firestore, 'cash_ledger', `LEDGER_${cleanR}`));
     }
-
-    if (matchesGroup || matchesTxId || matchesReceipt || matchesRemarks) {
-      cashLedgerRefs.set(d.id, d.ref);
-    }
-  });
+  }
 
   const resolvedPaymentGroup = paymentGroupId || `PAY_${params.transactionId}`;
 
   // Security & Authority: Fail closed if authoritative actor cannot be resolved from Firestore
   const authoritativeActor = await getAuthoritativeActor();
 
-  // 9. Pre-allocate deterministic audit log references
-  const auditLogRef = doc(firestore, 'ledger_audit_logs', resolvedPaymentGroup);
-  const systemAuditLogRef = doc(firestore, 'audit_logs', resolvedPaymentGroup);
+  const auditOpId = `OP_UNDO_${resolvedPaymentGroup}`;
+  let postCommitAuditPayload: Parameters<typeof recordLedgerAuditLog>[0] | null = null;
 
   // 10. Execute the entire cancellation inside runTransaction for strict concurrency control
-  return await runTransaction(firestore, async (t) => {
+  const txResult = await runTransaction(firestore, async (t) => {
     // ==========================================
     // TRANSACTION READ PHASE (All reads MUST happen before any writes)
     // ==========================================
@@ -349,7 +410,8 @@ export async function cancelPaymentTransaction(params: CancelPaymentParams): Pro
           if (txData.allocations && Array.isArray(txData.allocations)) {
             txData.allocations.forEach((alloc: any) => {
               if (alloc.feeId === feeId || alloc.id === feeId) {
-                allocatedAmountToReverse += Number(alloc.amount || 0);
+                // BUG-FEE-007 FIX: Use allocatedAmount (canonical) with legacy amount fallback
+                allocatedAmountToReverse += Number(alloc.allocatedAmount ?? alloc.amount ?? 0);
               }
             });
           } else if (feeData.transactionId === txId || feeData.receiptNo === txData.receipt || feeData.receiptNo === txData.receiptNo) {
@@ -451,12 +513,13 @@ export async function cancelPaymentTransaction(params: CancelPaymentParams): Pro
       }
     }
 
-    // 5. Restore consumed advances
+    // 5. Restore consumed advances (and re-activate if previously CONSUMED)
     for (const [advId, { currentRemaining, toRestore }] of readAdvConsumedMap.entries()) {
       const item = advConsumedRefs.get(advId);
       if (item) {
         t.update(item.ref, sanitizeForFirestore({
           remainingCredit: currentRemaining + toRestore,
+          status: 'ACTIVE',
           updatedAt: serverTimestamp()
         }));
       }
@@ -472,25 +535,26 @@ export async function cancelPaymentTransaction(params: CancelPaymentParams): Pro
       }), { merge: true });
     }
 
-    // 7. Delete linked cash_ledger entries
-    for (const cRef of validCashRefs) {
-      t.delete(cRef);
-    }
-
-    // 8. Write Audit Logs atomically inside the transaction
+    // 7. BUG-FEE-005 FIX: NEVER physically delete cash_ledger entries!
+    // Mark linked cash_ledger entries CANCELLED and preserve complete immutable cash trail.
     const now = new Date();
     const bsDate = formatBSDate(now);
-    const auditData = {
-      id: auditLogRef.id,
-      auditLogId: auditLogRef.id,
-      operationId: resolvedPaymentGroup,
-      correlationId: resolvedPaymentGroup,
+    for (const cRef of validCashRefs) {
+      t.update(cRef, sanitizeForFirestore({
+        status: 'CANCELLED',
+        cancelledAt: serverTimestamp(),
+        cancelledBy: params.adminName,
+        cancelReason: params.reason || 'Same-day payment undo within 3-hour window',
+        physicalPostingStatus: 'Correction Required'
+      }));
+    }
+
+    // 8. Prepare immutable server-side audit log (BUG-FEE-001 FIX)
+    postCommitAuditPayload = {
+      operationId: auditOpId,
       transactionId: params.transactionId,
-      paymentGroupId: resolvedPaymentGroup,
       receipt: receiptNo || params.transactionId,
-      receiptNo: receiptNo || params.transactionId,
       studentId: primaryStudentId || '',
-      studentUid: primaryStudentId || '',
       studentName: targetTx.studentName || 'Student',
       studentClass: targetTx.class || '-',
       category: 'financial',
@@ -498,11 +562,6 @@ export async function cancelPaymentTransaction(params: CancelPaymentParams): Pro
       actionType: 'PAYMENT_UNDONE',
       targetType: 'transaction',
       targetId: params.transactionId,
-      amountReversed: totalAmountReversed,
-      billsRestoredCount,
-      feesRestoredCount,
-      advancesReversedAmount: totalAdvanceCreatedToReverse,
-      advancesRestoredAmount: totalAdvanceConsumedToRestore,
       beforeState: {
         status: targetTx.status || 'SUCCESS',
         amount: totalAmountReversed,
@@ -511,30 +570,19 @@ export async function cancelPaymentTransaction(params: CancelPaymentParams): Pro
       },
       afterState: {
         status: 'CANCELLED',
+        dateBS: bsDate,
         feesRestoredCount,
         billsRestoredCount,
         advancesReversedAmount: totalAdvanceCreatedToReverse,
-        advancesRestoredAmount: totalAdvanceConsumedToRestore
+        advancesRestoredAmount: totalAdvanceConsumedToRestore,
+        cashLedgerEntriesMarkedCancelled: validCashRefs.length
       },
       previousValue: `Status: ACTIVE | Amount: NRs. ${totalAmountReversed.toLocaleString()} | Group: ${resolvedPaymentGroup} | TxCount: ${allTxIds.length}`,
-      newValue: `Status: CANCELLED (Atomic Payment Undo) | Fees restored: ${feesRestoredCount} | Bills restored: ${billsRestoredCount}`,
-      reason: params.reason || 'Instant payment undo within operator window with concurrency protection',
-      result: 'SUCCESS',
-      actorUid: authoritativeActor.actorUid,
-      adminUid: authoritativeActor.adminUid,
-      actorName: authoritativeActor.actorName || params.adminName,
+      newValue: `Status: CANCELLED (Atomic Same-Day Undo) | Fees restored: ${feesRestoredCount} | Bills restored: ${billsRestoredCount}`,
+      reason: params.reason || 'Instant payment undo within 3-hour operator window',
       adminName: authoritativeActor.adminName || params.adminName,
-      actorRole: authoritativeActor.actorRole || 'admin',
-      adminEmail: authoritativeActor.adminEmail || params.adminEmail,
-      adminTier: authoritativeActor.adminTier || 'primary',
-      date: bsDate,
-      dateBS: bsDate,
-      timestampStr: `${new Date().toLocaleDateString()} ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`,
-      timestamp: serverTimestamp(),
-      createdAt: serverTimestamp()
+      adminEmail: authoritativeActor.adminEmail || params.adminEmail
     };
-    t.set(auditLogRef, sanitizeForFirestore(auditData));
-    t.set(systemAuditLogRef, sanitizeForFirestore(auditData));
 
     return {
       success: true,
@@ -545,7 +593,15 @@ export async function cancelPaymentTransaction(params: CancelPaymentParams): Pro
       feesRestoredCount,
       advancesReversedAmount: totalAdvanceCreatedToReverse,
       advancesRestoredAmount: totalAdvanceConsumedToRestore,
-      auditLogId: auditLogRef.id
+      auditLogId: auditOpId
     };
   });
+
+  if (postCommitAuditPayload) {
+    await recordLedgerAuditLog(postCommitAuditPayload).catch((err) => {
+      console.warn('[PaymentCancellation] Server audit log warning:', err);
+    });
+  }
+
+  return txResult;
 }

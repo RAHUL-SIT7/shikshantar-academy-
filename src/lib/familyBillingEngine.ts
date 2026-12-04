@@ -102,22 +102,27 @@ export interface FamilyPaymentCalculationResult {
 export function groupStudentsByFamily(
   students: any[],
   remitBills: any[] = [],
-  currentAcademicYear: string = '2083'
+  currentAcademicYear: string = '2083',
+  options?: { verifiedOnly?: boolean }
 ): FamilyGroup[] {
-  const familyMap = new Map<string, { familyId?: string; guardianName: string; guardianPhone: string; students: any[] }>();
+  const familyMap = new Map<string, { familyId?: string; isVerifiedFamilyLink: boolean; guardianName: string; guardianPhone: string; students: any[] }>();
+  const verifiedOnly = Boolean(options?.verifiedOnly);
 
   students.forEach((s) => {
     const rawFamilyId = String(s.familyId || s.familyIdentifier || '').trim();
     const phone = String(s.parentPhone || s.phone || s.guardianPhone || '').trim().replace(/\D/g, '');
     const guardian = String(s.guardianName || s.fatherName || 'Unknown Guardian').trim();
     
-    // Group key based on authoritative familyId first, clean phone number (if >= 8 digits), or unique guardian key
+    // BUG-FEE-011 FIX: Only verified explicit familyId may link siblings for student-facing views.
+    // Admin billing desk may still inspect unverified phone/name suggestions explicitly flagged as unverified.
     let groupKey = '';
+    let isVerifiedFamilyLink = false;
     if (rawFamilyId) {
       groupKey = `FAM_${rawFamilyId}`;
-    } else if (phone.length >= 8) {
+      isVerifiedFamilyLink = true;
+    } else if (!verifiedOnly && phone.length >= 8) {
       groupKey = `PHONE_${phone}`;
-    } else if (guardian.length >= 3 && guardian.toLowerCase() !== 'unknown' && guardian.toLowerCase() !== 'unknown guardian') {
+    } else if (!verifiedOnly && guardian.length >= 3 && guardian.toLowerCase() !== 'unknown' && guardian.toLowerCase() !== 'unknown guardian') {
       groupKey = `NAME_${guardian.toLowerCase()}`;
     }
 
@@ -126,6 +131,7 @@ export function groupStudentsByFamily(
     if (!familyMap.has(groupKey)) {
       familyMap.set(groupKey, {
         familyId: rawFamilyId || undefined,
+        isVerifiedFamilyLink,
         guardianName: guardian,
         guardianPhone: phone || s.parentPhone || s.phone || '',
         students: []
@@ -452,7 +458,26 @@ export async function executeFamilyCashFeePayment(params: ExecuteFamilyPaymentPa
   // Security check: Authoritative Admin actor
   const authoritativeActor = await getAuthoritativeActor();
 
-  return await runTransaction(firestoreDb, async (transaction) => {
+  // BUG-FEE-003 FIX: Pre-discover studentFees linked to the target sibling remitBills
+  // so remitBills and studentFees stay 100% synchronized upon family payment settlement.
+  const billLinkedFeeRefs = new Map<string, Array<{ id: string; ref: any }>>();
+  for (const child of params.children) {
+    for (const bill of child.bills) {
+      if (!bill.id) continue;
+      try {
+        const feeSnap = await getDocs(query(collection(firestoreDb, 'studentFees'), where('remitBillId', '==', bill.id)));
+        const list: Array<{ id: string; ref: any }> = [];
+        feeSnap.forEach((d) => list.push({ id: d.id, ref: d.ref }));
+        billLinkedFeeRefs.set(bill.id, list);
+      } catch {
+        billLinkedFeeRefs.set(bill.id, []);
+      }
+    }
+  }
+
+  let postCommitAuditPayload: Parameters<typeof recordLedgerAuditLog>[0] | null = null;
+
+  const txResult = await runTransaction(firestoreDb, async (transaction) => {
     // 1. Idempotency Check & Receipt Mutex Guard
     const [existingTxSnap, existingLockSnap] = await Promise.all([
       transaction.get(txDocRef),
@@ -463,7 +488,7 @@ export async function executeFamilyCashFeePayment(params: ExecuteFamilyPaymentPa
       throw new Error(`Duplicate transaction detected for Receipt ${receiptNo}. Operation cancelled.`);
     }
 
-    // 2. Fetch all child remit bills to allocate against (ALL READS FIRST)
+    // 2. Fetch all child remit bills & linked studentFees to allocate against (ALL READS FIRST)
     const billDocFetches = [];
     for (const child of params.children) {
       for (const bill of child.bills) {
@@ -490,6 +515,18 @@ export async function executeFamilyCashFeePayment(params: ExecuteFamilyPaymentPa
         return { ...item, snap };
       })
     );
+
+    const linkedFeeSnapsByBill = new Map<string, Array<{ id: string; ref: any; data: any }>>();
+    for (const [bId, feeRefs] of billLinkedFeeRefs.entries()) {
+      const loaded: Array<{ id: string; ref: any; data: any }> = [];
+      for (const f of feeRefs) {
+        const fSnap = await transaction.get(f.ref);
+        if (fSnap.exists()) {
+          loaded.push({ id: f.id, ref: f.ref, data: fSnap.data() });
+        }
+      }
+      linkedFeeSnapsByBill.set(bId, loaded);
+    }
 
     // 3. Child-by-Child Settlement Execution (WRITES)
     const childPaymentDetails: any[] = [];
@@ -530,10 +567,36 @@ export async function executeFamilyCashFeePayment(params: ExecuteFamilyPaymentPa
           paidAmount: newPaid,
           dueAmount: newDue,
           status: newStatus,
+          transactionId: txId,
           lastPaymentReceiptNo: receiptNo,
           lastPaymentDateBS: bsDate,
           updatedAt: serverTimestamp()
         });
+
+        // Synchronize linked studentFees for this bill (waterfall across due/partial fee docs)
+        let feeBudget = payTowardsBill;
+        const linkedFees = linkedFeeSnapsByBill.get(bItem.billId) || [];
+        for (const lf of linkedFees) {
+          if (feeBudget <= 0) break;
+          const lfTotal = parseIntegerAmount(lf.data.totalFee || lf.data.amount || 0);
+          const lfPaid = parseIntegerAmount(lf.data.paidAmount || 0);
+          const lfDue = parseIntegerAmount(lf.data.dueAmount !== undefined ? lf.data.dueAmount : Math.max(0, lfTotal - lfPaid));
+          if (lfDue <= 0) continue;
+          const applyToFee = Math.min(feeBudget, lfDue);
+          const nextLfPaid = lfPaid + applyToFee;
+          const nextLfDue = Math.max(0, lfTotal - nextLfPaid);
+          const nextLfStatus = nextLfDue === 0 ? 'paid' : 'partial';
+          transaction.update(lf.ref, {
+            paidAmount: nextLfPaid,
+            dueAmount: nextLfDue,
+            status: nextLfStatus,
+            receiptNo,
+            transactionId: txId,
+            paidAt: now.toISOString(),
+            updatedAt: serverTimestamp()
+          });
+          feeBudget -= applyToFee;
+        }
 
         childBillsModified.push({
           billId: bItem.billId,
@@ -560,7 +623,7 @@ export async function executeFamilyCashFeePayment(params: ExecuteFamilyPaymentPa
       });
     }
 
-    // 4. Handle Advance Creation if chosen
+    // 4. Handle Advance Creation if chosen (with canonical sourceTransactionId + receiptNo for refund/undo discovery)
     let advanceDocId = '';
     if (breakdown.advanceCreated > 0 && params.advanceDesignatedChildId) {
       const advRef = doc(firestoreDb, 'student_advances', `ADV_${cleanReceipt}`);
@@ -576,10 +639,13 @@ export async function executeFamilyCashFeePayment(params: ExecuteFamilyPaymentPa
         amount: breakdown.advanceCreated,
         remainingCredit: breakdown.advanceCreated,
         remainingBalance: breakdown.advanceCreated,
+        receiptNo: receiptNo,
         sourceReceiptNo: receiptNo,
+        sourceTransactionId: txId,
         sourceTxId: txId,
         academicYear,
         dateBS: bsDate,
+        physicalPostingStatus: 'Pending',
         createdAt: serverTimestamp(),
         status: 'ACTIVE',
         note: `Advance credit from Family Consolidated Payment (${params.guardianName})`
@@ -611,16 +677,19 @@ export async function executeFamilyCashFeePayment(params: ExecuteFamilyPaymentPa
     // 6. Create Authoritative Transaction Document
     transaction.set(txDocRef, {
       id: txId,
+      receipt: receiptNo,
       receiptNo,
       type: 'INCOME',
       paymentMethod: 'CASH',
+      method: 'Cash',
       category: 'Fee Collection',
       isFamilyPayment: true,
       guardianName: params.guardianName,
       guardianPhone: params.guardianPhone,
       totalFamilyPayable: breakdown.totalFamilyPayable,
       cashTendered: breakdown.cashTendered,
-      amount: breakdown.amountApplied, // total applied to dues
+      amount: breakdown.amountApplied,
+      amountApplied: breakdown.amountApplied,
       changeReturned: breakdown.changeReturned,
       advanceCreated: breakdown.advanceCreated,
       advanceDesignatedChildId: params.advanceDesignatedChildId || null,
@@ -633,9 +702,13 @@ export async function executeFamilyCashFeePayment(params: ExecuteFamilyPaymentPa
       time: now.toLocaleTimeString(),
       operatorName,
       operatorUid,
+      collectedBy: operatorName,
+      physicalPostingStatus: 'Pending',
       remarks: params.remarks || `Family Consolidated Fee Payment for ${params.guardianName} (${params.children.length} children)`,
       childrenAllocations: childPaymentDetails,
-      createdAt: serverTimestamp()
+      createdAtIso: now.toISOString(),
+      createdAt: serverTimestamp(),
+      timestamp: serverTimestamp()
     });
 
     // 7. Record in Physical Cash Ledger (Actual cash retained in school register)
@@ -643,44 +716,54 @@ export async function executeFamilyCashFeePayment(params: ExecuteFamilyPaymentPa
       receiptNo,
       type: 'Income',
       category: 'Fee Collection',
-      amount: breakdown.cashTendered - breakdown.changeReturned, // Net cash physically retained in register
+      status: 'ACTIVE',
+      amount: breakdown.cashTendered - breakdown.changeReturned,
       date: bsDateYMD,
       dateBS: bsDate,
+      academicYear,
       description: `Cash Fee Collection - Family: ${params.guardianName} (Rcpt #${receiptNo})`,
+      remarks: `Cash Fee Collection - Family: ${params.guardianName} (Rcpt #${receiptNo})`,
       studentName: `${params.guardianName} (Family of ${params.children.length})`,
       isFamilyCollection: true,
       operator: operatorName,
+      recordedBy: operatorName,
       operatorUid,
+      transactionId: txId,
       txId,
+      physicalPostingStatus: 'Pending',
       timestamp: serverTimestamp()
     });
 
-    // 8. Authoritative Immutable Audit Log
+    // 8. Prepare Immutable Server-Side Audit Log (BUG-FEE-001 FIX)
     const opId = `OP_FAM_PAY_${cleanReceipt}`;
-    const auditLogRef = doc(firestoreDb, 'ledger_audit_logs', opId);
-    transaction.set(auditLogRef, {
-      id: opId,
+    postCommitAuditPayload = {
+      operationId: opId,
       actionType: 'FAMILY_PAYMENT_COLLECTED',
+      action: 'FAMILY_PAYMENT_COLLECTED',
       category: 'financial',
-      actorUid: authoritativeActor.actorUid,
-      actorEmail: authoritativeActor.actorEmail,
-      actorRole: authoritativeActor.actorRole,
-      actorTier: authoritativeActor.adminTier,
+      targetType: 'transaction',
       targetId: txId,
-      receiptNo,
-      guardianName: params.guardianName,
-      guardianPhone: params.guardianPhone,
-      cashTendered: breakdown.cashTendered,
-      amountApplied: breakdown.amountApplied,
-      excessDecision: breakdown.excessDecision,
-      advanceCreated: breakdown.advanceCreated,
-      childCount: params.children.length,
-      childrenAllocations: childPaymentDetails,
-      academicYear,
-      timestamp: serverTimestamp(),
-      dateBS: bsDate,
-      reason: `Family consolidated fee payment for ${params.guardianName}`
-    });
+      transactionId: txId,
+      receipt: receiptNo,
+      studentName: `${params.guardianName} (${params.children.length} siblings)`,
+      beforeState: {
+        totalFamilyPayable: breakdown.totalFamilyPayable,
+        childCount: params.children.length
+      },
+      afterState: {
+        txId,
+        receiptNo,
+        cashTendered: breakdown.cashTendered,
+        amountApplied: breakdown.amountApplied,
+        changeReturned: breakdown.changeReturned,
+        advanceCreated: breakdown.advanceCreated,
+        childrenAllocations: childPaymentDetails
+      },
+      previousValue: `Family Payable: NRs. ${breakdown.totalFamilyPayable.toLocaleString()}`,
+      newValue: `Cash Tendered: NRs. ${breakdown.cashTendered.toLocaleString()} | Applied: NRs. ${breakdown.amountApplied.toLocaleString()} | Advance: NRs. ${breakdown.advanceCreated.toLocaleString()}`,
+      reason: `Family consolidated fee payment for ${params.guardianName}`,
+      adminName: authoritativeActor.adminName || operatorName
+    };
 
     return {
       success: true,
@@ -691,4 +774,12 @@ export async function executeFamilyCashFeePayment(params: ExecuteFamilyPaymentPa
       dateBS: bsDate
     };
   });
+
+  if (postCommitAuditPayload) {
+    await recordLedgerAuditLog(postCommitAuditPayload).catch((err) => {
+      console.warn('[FamilyBilling] Server audit log warning:', err);
+    });
+  }
+
+  return txResult;
 }
