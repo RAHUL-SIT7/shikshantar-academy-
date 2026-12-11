@@ -3,6 +3,28 @@ import fs from 'fs';
 import path from 'path';
 import type { Firestore } from 'firebase-admin/firestore';
 
+const PROTECTED_PRODUCTION_PROJECT_ID = 'project-4b410c97-a152-49e7-940';
+const PROTECTED_PRODUCTION_DATABASE_ID = 'ai-studio-2507c181-4e37-4730-b71a-25b639c27e22';
+
+function extractServiceAccountProjectId(): string {
+  const rawServiceAccount = String(
+    process.env.FIREBASE_SERVICE_ACCOUNT_KEY || process.env.GOOGLE_SERVICE_ACCOUNT_KEY || ''
+  ).trim();
+  if (!rawServiceAccount) return '';
+  try {
+    const jsonText = rawServiceAccount.startsWith('{')
+      ? rawServiceAccount
+      : Buffer.from(rawServiceAccount, 'base64').toString('utf8');
+    const parsed = JSON.parse(jsonText);
+    if (parsed && typeof parsed === 'object' && typeof parsed.project_id === 'string') {
+      return parsed.project_id.trim();
+    }
+  } catch {
+    // Ignore malformed service account JSON
+  }
+  return '';
+}
+
 function loadRestFirebaseConfig(): { projectId: string; firestoreDatabaseId: string } {
   if (process.env.USE_FIREBASE_EMULATOR === 'true' && process.env.GCLOUD_PROJECT) {
     return {
@@ -10,6 +32,38 @@ function loadRestFirebaseConfig(): { projectId: string; firestoreDatabaseId: str
       firestoreDatabaseId: '(default)'
     };
   }
+
+  const explicitEnvProjectId = String(
+    process.env.FIREBASE_PROJECT_ID ||
+    process.env.STAGING_FIREBASE_PROJECT_ID ||
+    extractServiceAccountProjectId() ||
+    ''
+  ).trim();
+  const explicitEnvDatabaseId = String(process.env.FIREBASE_DATABASE_ID || process.env.STAGING_FIREBASE_DATABASE_ID || '').trim();
+
+  if (process.env.REQUIRE_ISOLATED_STAGING === 'true') {
+    if (!explicitEnvProjectId) {
+      throw new Error('FATAL_STAGING_GUARD: REQUIRE_ISOLATED_STAGING=true but FIREBASE_PROJECT_ID is not set. Refusing to fall back to production.');
+    }
+    if (explicitEnvProjectId === PROTECTED_PRODUCTION_PROJECT_ID) {
+      throw new Error(`FATAL_STAGING_GUARD: FIREBASE_PROJECT_ID (${explicitEnvProjectId}) matches protected production project!`);
+    }
+    if (explicitEnvDatabaseId === PROTECTED_PRODUCTION_DATABASE_ID) {
+      throw new Error(`FATAL_STAGING_GUARD: FIREBASE_DATABASE_ID (${explicitEnvDatabaseId}) matches protected production database!`);
+    }
+    return {
+      projectId: explicitEnvProjectId,
+      firestoreDatabaseId: explicitEnvDatabaseId || '(default)'
+    };
+  }
+
+  if (explicitEnvProjectId) {
+    return {
+      projectId: explicitEnvProjectId,
+      firestoreDatabaseId: explicitEnvDatabaseId || '(default)'
+    };
+  }
+
   try {
     const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
     if (fs.existsSync(configPath)) {
@@ -25,8 +79,8 @@ function loadRestFirebaseConfig(): { projectId: string; firestoreDatabaseId: str
     // Fallback to environment variables
   }
   return {
-    projectId: process.env.VITE_FIREBASE_PROJECT_ID || process.env.FIREBASE_PROJECT_ID || 'project-4b410c97-a152-49e7-940',
-    firestoreDatabaseId: process.env.VITE_FIREBASE_DATABASE_ID || process.env.FIREBASE_DATABASE_ID || 'ai-studio-2507c181-4e37-4730-b71a-25b639c27e22'
+    projectId: process.env.VITE_FIREBASE_PROJECT_ID || PROTECTED_PRODUCTION_PROJECT_ID,
+    firestoreDatabaseId: process.env.VITE_FIREBASE_DATABASE_ID || PROTECTED_PRODUCTION_DATABASE_ID
   };
 }
 

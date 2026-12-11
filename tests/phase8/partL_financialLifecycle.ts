@@ -103,7 +103,7 @@ export async function runPartLTests(): Promise<void> {
 
     generatedBillId = billRes.billId || '';
     const billDoc = await adminDb.collection('remitBills').doc(generatedBillId).get();
-    const billOk = billDoc.exists && billDoc.data()?.totalAmount === 2500 && billDoc.data()?.status === 'unpaid';
+    const billOk = billDoc.exists && billDoc.data()?.totalAmount === 2500 && billDoc.data()?.status === 'pending';
 
     recordTest({
       id: 'FIN-02',
@@ -338,8 +338,10 @@ export async function runPartLTests(): Promise<void> {
     let totalOutflow = 0;
     ledgerSnaps.docs.forEach(d => {
       const entry = d.data();
-      if (entry.type === 'INCOME') totalInflow += Number(entry.amount || 0);
-      if (entry.type === 'EXPENSE') totalOutflow += Number(entry.amount || 0);
+      if (String(entry.status || '').toUpperCase() === 'CANCELLED') return;
+      const entryType = String(entry.type || '').toLowerCase();
+      if (entryType === 'income') totalInflow += Number(entry.amount || 0);
+      if (entryType === 'expense') totalOutflow += Number(entry.amount || 0);
     });
     const netCash = totalInflow - totalOutflow;
     const conservationOk = netCash === 500;
@@ -365,23 +367,23 @@ export async function runPartLTests(): Promise<void> {
   // Step 9: Family Payment Allocation Calculation
   try {
     const familySummary = [
-      { studentId: 'child_1', studentName: 'Child One', totalDue: 3000, oldestUnpaidMonth: 'Baisakh' },
-      { studentId: 'child_2', studentName: 'Child Two', totalDue: 2000, oldestUnpaidMonth: 'Baisakh' },
+      { id: 'child_1', studentId: 'child_1', name: 'Child One', class: '10', monthlyFee: 3000, previousYearDue: 0, currentYearDue: 3000, totalDue: 3000, bills: [] },
+      { id: 'child_2', studentId: 'child_2', name: 'Child Two', class: '8', monthlyFee: 2000, previousYearDue: 0, currentYearDue: 2000, totalDue: 2000, bills: [] },
     ];
-    const allocation = calculateFamilyPaymentAllocation(3500, familySummary as any);
-    const c1Alloc = allocation.allocations.find(a => a.studentId === 'child_1')?.amount || 0;
-    const c2Alloc = allocation.allocations.find(a => a.studentId === 'child_2')?.amount || 0;
-    const familyOk = c1Alloc === 3000 && c2Alloc === 500 && allocation.totalAllocated === 3500;
+    const allocation = calculateFamilyPaymentAllocation(familySummary as any, 3500);
+    const c1Alloc = allocation.allocations.find(a => a.studentId === 'child_1')?.allocatedAmount || 0;
+    const c2Alloc = allocation.allocations.find(a => a.studentId === 'child_2')?.allocatedAmount || 0;
+    const familyOk = c1Alloc === 3000 && c2Alloc === 500 && allocation.amountApplied === 3500;
 
     recordTest({
       id: 'FIN-09',
       category: 'FINANCIAL LIFECYCLE',
       scenario: '9. Family payment waterfall correctly allocates lump sum across siblings',
-      command: 'calculateFamilyPaymentAllocation(3500, [child1: 3000, child2: 2000])',
+      command: 'calculateFamilyPaymentAllocation([child1: 3000, child2: 2000], 3500)',
       input: { payment: 3500, child1Due: 3000, child2Due: 2000 },
       operation: 'Multi-child family payment waterfall allocation',
       expected: 'Child 1 allocated 3000, Child 2 allocated 500',
-      actual: `Child 1: ${c1Alloc}, Child 2: ${c2Alloc}, Total: ${allocation.totalAllocated}`,
+      actual: `Child 1: ${c1Alloc}, Child 2: ${c2Alloc}, Total: ${allocation.amountApplied}`,
       difference: familyOk ? 'None (Matched)' : 'Waterfall allocation error',
       status: familyOk ? 'PASS-RUNTIME' : 'FAIL',
       rawOutput: JSON.stringify(allocation),

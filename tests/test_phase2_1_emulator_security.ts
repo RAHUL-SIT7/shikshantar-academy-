@@ -181,22 +181,24 @@ async function runEmulatorSecurityTests() {
     report('7. Unauthorized users cannot read audit_logs', false, err.message);
   }
 
-  // Test 8: Existing ledger_audit_logs permissions remain unchanged (Admin create allowed, update/delete denied, non-admin denied)
+  // Test 8: Hardened ledger_audit_logs permissions (Admin read-only; all direct client writes/updates/deletes denied — server Admin SDK only)
   try {
-    await assertSucceeds(adminCtx.firestore().collection('ledger_audit_logs').doc('new_ledger_log').set({
+    await assertSucceeds(adminCtx.firestore().collection('ledger_audit_logs').doc('seed_ledger_log_1').get());
+    await assertFails(adminCtx.firestore().collection('ledger_audit_logs').doc('new_ledger_log').set({
       id: 'new_ledger_log',
       category: 'financial',
       actionType: 'FEE_ADJUSTED',
-      reason: 'Admin financial adjustment',
+      reason: 'Direct client financial adjustment must be rejected',
       actorUid: 'admin_user',
       timestamp: new Date().toISOString()
     }));
     await assertFails(adminCtx.firestore().collection('ledger_audit_logs').doc('seed_ledger_log_1').update({ reason: 'modify' }));
     await assertFails(adminCtx.firestore().collection('ledger_audit_logs').doc('seed_ledger_log_1').delete());
+    await assertFails(teacherCtx.firestore().collection('ledger_audit_logs').doc('seed_ledger_log_1').get());
     await assertFails(teacherCtx.firestore().collection('ledger_audit_logs').doc('new_ledger_teacher').set({ reason: 'teacher' }));
-    report('8. Existing ledger_audit_logs permissions remain unchanged and functional', true);
+    report('8. Hardened ledger_audit_logs permissions enforce Admin read-only and deny all client writes', true);
   } catch (err: any) {
-    report('8. Existing ledger_audit_logs permissions remain unchanged and functional', false, err.message);
+    report('8. Hardened ledger_audit_logs permissions enforce Admin read-only and deny all client writes', false, err.message);
   }
 
   console.log('\n--- 2. BACKEND INTEGRATION EMULATOR TESTS ---');

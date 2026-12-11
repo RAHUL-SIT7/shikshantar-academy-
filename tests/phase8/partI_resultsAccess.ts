@@ -35,13 +35,24 @@ export async function runPartITests(): Promise<void> {
     class: '10'
   });
 
+  const examId = `EXAM_RES_P8_${Date.now()}`;
+  await adminDb.collection('exams').doc(examId).set({
+    id: examId,
+    published: true,
+    status: 'PUBLISHED',
+    class: '10',
+    academicYear: '2082'
+  });
+
   const resAId = 'result_res_001_a';
   const resBId = 'result_res_002_b';
 
-  // Seed results tagged with permanent studentId
+  // Seed results tagged with permanent studentId and parent published exam
   await adminDb.collection('results').doc(resAId).set({
     resultId: resAId,
+    examId,
     studentId: studentA.uid,
+    studentUid: studentA.uid,
     permanentStudentId: permIdA,
     rollNumber: 1,
     examType: 'Annual Examination',
@@ -52,7 +63,9 @@ export async function runPartITests(): Promise<void> {
 
   await adminDb.collection('results').doc(resBId).set({
     resultId: resBId,
+    examId,
     studentId: studentB.uid,
+    studentUid: studentB.uid,
     permanentStudentId: permIdB,
     rollNumber: 2,
     examType: 'Annual Examination',

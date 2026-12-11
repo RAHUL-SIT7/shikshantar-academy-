@@ -329,7 +329,7 @@ export default function SalarySlipModal({ slip, teacher, onClose }: SalarySlipMo
                     Verified Payroll
                   </span>
                 </div>
-                <div className="border-t border-slate-400 pt-1.5">Accountant / Bursar</div>
+                <div className="border-t border-slate-400 pt-1.5">Authorized Admin / Bursar</div>
               </div>
               <div className="text-center w-40">
                 <div className="h-8 flex items-center justify-center mb-1">

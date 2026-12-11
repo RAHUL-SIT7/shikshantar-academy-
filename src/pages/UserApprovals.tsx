@@ -9,7 +9,8 @@ import { useAuth } from '../contexts/AuthContext';
 import NepaliADDatePicker from '../components/NepaliADDatePicker';
 import { checkDuplicateStudentRoll, checkDuplicateStudentRollInFirestore, extractStudentRoll } from '../lib/studentValidation';
 import { recordAuditLog, buildAuthoritativeAuditPayload, getAuthoritativeActor } from '../lib/auditLogger';
-import { generateNextStudentId, generateNextTeacherId, generateNextAdminId, assertEmisIsUnique, recordStudentEnrollment, getCurrentBSAcademicYear, ensurePermanentIdentitiesForExistingUsers, normalizePermanentUserId } from '../lib/permanentIdentityEngine';
+import { generateNextTeacherId, generateNextAdminId, assertEmisIsUnique, recordStudentEnrollment, getCurrentBSAcademicYear, ensurePermanentIdentitiesForExistingUsers, normalizePermanentUserId } from '../lib/permanentIdentityEngine';
+import { requestAssignPermanentStudentId, requestAtomicStudentApproval } from '../lib/feePolicyEngine';
 import { formatBSDate, formatBSDateTime } from '../lib/nepaliDate';
 import { showAppConfirm } from '../lib/appDialog';
 import { escapeHtml, sanitizeCsvCell } from '../lib/htmlSanitize';
@@ -522,6 +523,13 @@ export default function UserApprovals() {
         tx.update(userRef, updateData);
       });
 
+      if (editingUser.role === 'student' && !editingUser.permanentStudentId) {
+        const idRes = await requestAssignPermanentStudentId(id);
+        if (!idRes.success || !idRes.permanentStudentId) {
+          throw new Error(idRes.error || 'Failed to assign authoritative Permanent Student Ledger ID.');
+        }
+      }
+
       if (capturedBeforeState && capturedAfterState) {
         const bState = capturedBeforeState as Record<string, any>;
         const aState = capturedAfterState as Record<string, any>;
@@ -968,26 +976,53 @@ export default function UserApprovals() {
     );
   };
   
+  const approvePendingUserWithPermanentId = async (u: UserProfile): Promise<{ ok: boolean; permanentStudentId?: string; error?: string }> => {
+    try {
+      const approveRes = await requestAtomicStudentApproval(u.id);
+      if (!approveRes.success) {
+        return { ok: false, error: approveRes.error || `Failed to approve ${u.fullName || u.email}.` };
+      }
+
+      const assignedPermanentId: string | undefined = approveRes.permanentStudentId || u.permanentStudentId || u.studentId;
+      // Phase 10 Step 7 (NEW-05): Initial Admission & Baisakh studentFees are now seeded atomically
+      // inside POST /api/students/approve on the trusted server.
+
+      return { ok: true, permanentStudentId: assignedPermanentId };
+    } catch (err: any) {
+      return { ok: false, error: err?.message || `Failed to approve ${u.fullName || u.email}.` };
+    }
+  };
+
   const handleBulkApprove = async () => {
     if (!selectedUsers.length) return;
     try {
-      const filteredSelected = usersList.filter(u => selectedUsers.includes(u.id));
-      await Promise.all(filteredSelected.map(async (u) => {
-        if (u.status === 'pending') {
-          const updateFields: any = { status: 'active' };
-          await updateDoc(doc(db, 'users', u.id), updateFields);
-          if(u.role === 'student' && u.class) {
-            await generateInitialFee(u.id, u.class, u.scholarshipStatus || 'Not Provided', Number(u.scholarshipAmount) || 0);
-          }
+      const filteredSelected = usersList.filter(u => selectedUsers.includes(u.id) && u.status === 'pending');
+      const failures: string[] = [];
+      let approvedCount = 0;
+
+      for (const u of filteredSelected) {
+        const outcome = await approvePendingUserWithPermanentId(u);
+        if (outcome.ok) {
+          approvedCount++;
+        } else {
+          failures.push(outcome.error || `Failed for ${u.fullName || u.id}`);
         }
-      }));
-      setStatus({ type: 'success', message: 'Selected users approved.' });
+      }
+
+      if (failures.length > 0) {
+        setStatus({
+          type: 'error',
+          message: `Approved ${approvedCount}/${filteredSelected.length}. Errors: ${failures.join(' | ')}`
+        });
+      } else {
+        setStatus({ type: 'success', message: `Approved ${approvedCount} user(s) with authoritative Permanent Ledger IDs.` });
+      }
       setSelectedUsers([]);
       setBulkActionOpen(false);
-    } catch(err) {
-      setStatus({ type: 'error', message: 'Failed to approve selected users.' });
+    } catch (err: any) {
+      setStatus({ type: 'error', message: err?.message || 'Failed to approve selected users.' });
     }
-    setTimeout(() => setStatus({ type: null, message: '' }), 3000);
+    setTimeout(() => setStatus({ type: null, message: '' }), 6000);
   };
 
   const handleBulkDelete = async () => {
@@ -1089,17 +1124,27 @@ export default function UserApprovals() {
     }
 
     try {
-      await Promise.all(selectedUsers.map(id => {
+      await Promise.all(selectedUsers.map(async (id) => {
         if (role === 'admin') {
-          return updateDoc(doc(db, 'users', id), { role, adminTier: 'secondary' });
+          await updateDoc(doc(db, 'users', id), { role, adminTier: 'secondary' });
+          return;
         }
-        return updateDoc(doc(db, 'users', id), { role, adminTier: null });
+        await updateDoc(doc(db, 'users', id), { role, adminTier: null });
+        if (role === 'student') {
+          const target = usersList.find(u => u.id === id);
+          if (!target?.permanentStudentId) {
+            const idRes = await requestAssignPermanentStudentId(id);
+            if (!idRes.success || !idRes.permanentStudentId) {
+              throw new Error(idRes.error || `Failed to assign Permanent Student Ledger ID for ${target?.fullName || id}.`);
+            }
+          }
+        }
       }));
       setStatus({ type: 'success', message: `Selected users role changed to ${role}.` });
       setSelectedUsers([]);
       setBulkActionOpen(false);
-    } catch(err) {
-      setStatus({ type: 'error', message: 'Failed to update roles.' });
+    } catch(err: any) {
+      setStatus({ type: 'error', message: err?.message || 'Failed to update roles.' });
     }
     setTimeout(() => setStatus({ type: null, message: '' }), 3000);
   };
@@ -1150,6 +1195,15 @@ export default function UserApprovals() {
     const nextAcademicYearStr = `${nextBSYear}-${nextBSYear + 1} B.S.`;
 
     try {
+      let authoritativeId = targetUser?.permanentStudentId || targetUser?.studentId;
+      if (!authoritativeId) {
+        const idRes = await requestAssignPermanentStudentId(userId);
+        if (!idRes.success || !idRes.permanentStudentId) {
+          throw new Error(idRes.error || 'Could not assign Permanent Student Ledger ID before promotion.');
+        }
+        authoritativeId = idRes.permanentStudentId;
+      }
+
       await updateDoc(doc(db, 'users', userId), { 
         class: nextClass,
         classAssignedYear: nextAcademicYearStr 
@@ -1158,7 +1212,7 @@ export default function UserApprovals() {
       // Record immutable academic enrollment record for the new academic year
       await recordStudentEnrollment({
         studentUid: userId,
-        studentId: targetUser?.permanentStudentId || targetUser?.studentId || `STU${userId.substring(0, 6).toUpperCase()}`,
+        studentId: authoritativeId,
         emisNumber: targetUser?.emisNumber || targetUser?.studentEmis || '',
         bsYear: nextBSYear,
         className: nextClass,
@@ -1203,6 +1257,16 @@ export default function UserApprovals() {
         const idx = CLASS_ORDER.findIndex(c => c.toLowerCase() === normalized.toLowerCase());
         if (idx !== -1 && idx < CLASS_ORDER.length - 1) {
           const nextClass = CLASS_ORDER[idx + 1];
+          let authoritativeId = std.permanentStudentId || std.studentId;
+          if (!authoritativeId) {
+            const idRes = await requestAssignPermanentStudentId(std.id);
+            if (!idRes.success || !idRes.permanentStudentId) {
+              failedCount++;
+              return;
+            }
+            authoritativeId = idRes.permanentStudentId;
+          }
+
           await updateDoc(doc(db, 'users', std.id), { 
             class: nextClass,
             classAssignedYear: nextAcademicYearStr 
@@ -1210,7 +1274,7 @@ export default function UserApprovals() {
 
           await recordStudentEnrollment({
             studentUid: std.id,
-            studentId: std.permanentStudentId || std.studentId || `STU${std.id.substring(0, 6).toUpperCase()}`,
+            studentId: authoritativeId,
             emisNumber: std.emisNumber || std.studentEmis || '',
             bsYear: nextBSYear,
             className: nextClass,
@@ -1423,48 +1487,33 @@ export default function UserApprovals() {
     }
   }, [location, navigate]);
 
-  const generateInitialFee = async (userId: string, studentClass: string, scholarshipStatus: string, scholarshipAmount: number) => {
+  const generateInitialFee = async (userId: string, _studentClass?: string, _scholarshipStatus?: string, _scholarshipAmount?: number) => {
     try {
-      const settingsDoc = await getDoc(doc(db, 'settings', 'fee_structure'));
-      if (!settingsDoc.exists()) return;
-      const data = settingsDoc.data();
-      const feeStruct = data.academic?.find((s: any) => s.className === studentClass);
-      
-      if (feeStruct) {
-        let tuitionFee = feeStruct.tuition ? Number(feeStruct.tuition.replace(/[^0-9.]/g, '')) : 1000;
-        let admissionFee = feeStruct.admission ? Number(feeStruct.admission.replace(/[^0-9.]/g, '')) : 0;
-        
-        if (scholarshipStatus === 'Provided' && scholarshipAmount) {
-           tuitionFee = Math.max(0, tuitionFee - Number(scholarshipAmount));
-        }
-
-        // Generate Admission Fee
-        if (admissionFee > 0) {
-           await setDoc(doc(db, 'studentFees', `${userId}_Admission`), {
-               studentId: userId,
-               month: 'Admission Fee',
-               totalFee: admissionFee,
-               paidAmount: 0,
-               dueAmount: admissionFee,
-               status: 'due',
-               createdAt: new Date().toISOString()
-           });
-        }
-        
-        // Generate current month's tuition fee (e.g. Baisakh as generic initial month, or current month mapping)
-        // Taking a simplistic approach: We'll create exactly one "Initial Month" tuition fee OR Baisakh
-        await setDoc(doc(db, 'studentFees', `${userId}_Baisakh`), {
-            studentId: userId,
-            month: 'Baisakh',
-            totalFee: tuitionFee,
-            paidAmount: 0,
-            dueAmount: tuitionFee,
-            status: 'due',
-            createdAt: new Date().toISOString()
-        });
+      const currentUser = auth.currentUser;
+      if (!currentUser) {
+        console.warn('Skipping initial fee seed: no active authenticated admin session.');
+        return;
+      }
+      const idToken = await currentUser.getIdToken();
+      const response = await fetch('/api/fees/student-fees/levy', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`
+        },
+        body: JSON.stringify({
+          mode: 'initial_admission_seed',
+          studentId: userId,
+          academicYear: String(getCurrentBSAcademicYear(academicYear) || '2083'),
+          idempotencyKey: `INIT_SEED_${userId}_${Date.now()}`
+        })
+      });
+      if (!response.ok) {
+        const errData = await response.json().catch(() => ({}));
+        console.error('Server initial fee seeding failed:', errData?.error || response.status);
       }
     } catch (e) {
-      console.error("Failed to generate initial fee:", e);
+      console.error('Failed to generate initial fee via server endpoint:', e);
     }
   };
 
@@ -1540,14 +1589,11 @@ export default function UserApprovals() {
 
     setIsCreating(true);
     try {
-      // Concurrency-safe atomic generation of permanent identities
-      let generatedStudentId = '';
+      // Students receive their Permanent Student Ledger ID strictly from the server transaction in /api/users/create (FIX-03)
       let generatedTeacherId = '';
       let generatedAdminId = '';
 
-      if (newUser.role === 'student') {
-        generatedStudentId = await generateNextStudentId();
-      } else if (newUser.role === 'teacher') {
+      if (newUser.role === 'teacher') {
         generatedTeacherId = await generateNextTeacherId();
       } else if (newUser.role === 'admin') {
         generatedAdminId = await generateNextAdminId();
@@ -1558,14 +1604,14 @@ export default function UserApprovals() {
         throw new Error('Authentication session expired. Please log in again.');
       }
 
-      const permanentId = generatedStudentId || generatedTeacherId || generatedAdminId;
+      const permanentId = newUser.role === 'student' ? undefined : (generatedTeacherId || generatedAdminId);
       const createPayload: Record<string, any> = {
         email: newUser.email.trim().toLowerCase(),
         password: newUser.password,
         fullName: newUser.fullName.trim(),
         role: newUser.role,
         adminTier: newUser.role === 'admin' ? 'secondary' : undefined,
-        permanentId,
+        ...(permanentId ? { permanentId } : {}),
         dob: newUser.dob || undefined,
         dobBs: newUser.dobBs || undefined,
         phone: rawPhone ? `+977-${rawPhone}` : undefined,
@@ -1650,7 +1696,7 @@ export default function UserApprovals() {
 
       setStatus({ 
         type: 'success', 
-        message: `${newUser.role.toUpperCase()} account created successfully with ID: ${generatedStudentId || generatedTeacherId || generatedAdminId}. They can now log in.` 
+        message: `${newUser.role.toUpperCase()} account created successfully with ID: ${authoritativePermanentId}. They can now log in.` 
       });
       setIsCreatingUser(false);
       setNewUser({ 
@@ -2070,31 +2116,40 @@ export default function UserApprovals() {
                         {user.status === 'pending' ? (
                           <button
                             onClick={async () => {
-                              try {
-                                if (user.role === 'student') {
-                                  const dupCheck = checkDuplicateStudentRoll(
-                                    usersList.filter(u => u.id !== user.id && u.status === 'active'),
-                                    user.class || '',
-                                    user.studentId || user.rollNumber || user.rollNo || ''
-                                  );
-                                  if (dupCheck.isDuplicate) {
-                                    setStatus({ type: 'error', message: `Cannot approve: ${dupCheck.message}` });
-                                    setTimeout(() => setStatus({ type: null, message: '' }), 6000);
-                                    return;
-                                  }
-                                }
-                                await updateDoc(doc(db, 'users', user.id), { status: 'active' });
-                                if (user.role === 'student' && user.class) {
-                                  await generateInitialFee(user.id, user.class, user.scholarshipStatus || 'Not Provided', Number(user.scholarshipAmount) || 0);
-                                }
-                                setStatus({ type: 'success', message: 'User approved securely.' });
-                              } catch (e) {
-                                setStatus({ type: 'error', message: 'Failed to approve.' });
+                              const outcome = await approvePendingUserWithPermanentId(user);
+                              if (outcome.ok) {
+                                setStatus({
+                                  type: 'success',
+                                  message: user.role === 'student' && outcome.permanentStudentId
+                                    ? `Student approved with Permanent Ledger ID: ${outcome.permanentStudentId}`
+                                    : 'User approved securely.'
+                                });
+                              } else {
+                                setStatus({ type: 'error', message: outcome.error || 'Failed to approve.' });
                               }
+                              setTimeout(() => setStatus({ type: null, message: '' }), 6000);
                             }}
                             className="px-3 py-1.5 bg-green-600 text-white font-bold text-xs rounded-lg hover:bg-green-700 transition-colors shadow-sm"
                           >
                             Approve
+                          </button>
+                        ) : user.role === 'student' && !user.permanentStudentId ? (
+                          <button
+                            onClick={async () => {
+                              try {
+                                const res = await requestAssignPermanentStudentId(user.id);
+                                if (!res.success || !res.permanentStudentId) {
+                                  throw new Error(res.error || 'Failed to assign Permanent Student Ledger ID.');
+                                }
+                                setStatus({ type: 'success', message: `Assigned Permanent Ledger ID: ${res.permanentStudentId}` });
+                              } catch (err: any) {
+                                setStatus({ type: 'error', message: err?.message || 'Retry failed. Please try again.' });
+                              }
+                              setTimeout(() => setStatus({ type: null, message: '' }), 6000);
+                            }}
+                            className="px-2.5 py-1.5 bg-amber-500 text-white font-bold text-xs rounded-lg hover:bg-amber-600 transition-colors shadow-sm"
+                          >
+                            Assign ID
                           </button>
                         ) : null}
                         { (user.role !== 'admin' || (isPrimaryAdmin && user.id !== auth.currentUser?.uid)) && (
@@ -2255,35 +2310,41 @@ export default function UserApprovals() {
                             {user.status === 'pending' ? (
                               <button
                                 onClick={async () => {
-                                  try {
-                                    if (user.role === 'student') {
-                                      const dupCheck = checkDuplicateStudentRoll(
-                                        usersList.filter(u => u.id !== user.id && u.status === 'active'),
-                                        user.class || '',
-                                        user.studentId || user.rollNumber || user.rollNo || ''
-                                      );
-                                      if (dupCheck.isDuplicate) {
-                                        setStatus({
-                                          type: 'error',
-                                          message: `Cannot approve: ${dupCheck.message}`
-                                        });
-                                        setTimeout(() => setStatus({ type: null, message: '' }), 6000);
-                                        return;
-                                      }
-                                    }
-                                    const updateFields: any = { status: 'active' };
-                                    await updateDoc(doc(db, 'users', user.id), updateFields);
-                                    if (user.role === 'student' && user.class) {
-                                       await generateInitialFee(user.id, user.class, user.scholarshipStatus || 'Not Provided', Number(user.scholarshipAmount) || 0);
-                                    }
-                                    setStatus({ type: 'success', message: 'User approved securely.' });
-                                  } catch (e) {
-                                    setStatus({ type: 'error', message: 'Failed to approve.' });
+                                  const outcome = await approvePendingUserWithPermanentId(user);
+                                  if (outcome.ok) {
+                                    setStatus({
+                                      type: 'success',
+                                      message: user.role === 'student' && outcome.permanentStudentId
+                                        ? `Student approved with Permanent Ledger ID: ${outcome.permanentStudentId}`
+                                        : 'User approved securely.'
+                                    });
+                                  } else {
+                                    setStatus({ type: 'error', message: outcome.error || 'Failed to approve.' });
                                   }
+                                  setTimeout(() => setStatus({ type: null, message: '' }), 6000);
                                 }}
                                 className="px-3 py-1 bg-green-500 text-white font-bold text-xs rounded-lg hover:bg-green-600 transition-colors"
                               >
                                 Approve
+                              </button>
+                            ) : user.role === 'student' && !user.permanentStudentId ? (
+                              <button
+                                onClick={async () => {
+                                  try {
+                                    const res = await requestAssignPermanentStudentId(user.id);
+                                    if (!res.success || !res.permanentStudentId) {
+                                      throw new Error(res.error || 'Failed to assign Permanent Student Ledger ID.');
+                                    }
+                                    setStatus({ type: 'success', message: `Assigned Permanent Ledger ID: ${res.permanentStudentId}` });
+                                  } catch (err: any) {
+                                    setStatus({ type: 'error', message: err?.message || 'Retry failed. Please try again.' });
+                                  }
+                                  setTimeout(() => setStatus({ type: null, message: '' }), 6000);
+                                }}
+                                className="px-2.5 py-1 bg-amber-500 text-white font-bold text-xs rounded-lg hover:bg-amber-600 transition-colors"
+                                title="Retry server-authoritative Permanent Student Ledger ID assignment"
+                              >
+                                Assign ID
                               </button>
                             ) : user.role === 'admin' ? (
                                <div className="flex gap-1 items-center">

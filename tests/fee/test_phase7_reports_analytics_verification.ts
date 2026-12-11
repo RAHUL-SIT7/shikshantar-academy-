@@ -566,6 +566,7 @@ async function runPhase7TestSuite() {
     academicYear: ACADEMIC_YEAR
   });
 
+  const todayBS = formatBSDate(new Date());
   await db.collection('transactions').doc(txFId).set({
     id: txFId,
     transactionId: txFId,
@@ -573,7 +574,8 @@ async function runPhase7TestSuite() {
     billId: billFId,
     amount: 10000,
     status: 'SUCCESS',
-    dateBS: `${ACADEMIC_YEAR}-02-10`
+    dateBS: todayBS,
+    createdAtIso: new Date().toISOString()
   });
 
   // Execute real transactional cancellation

@@ -4,6 +4,7 @@ import fs from 'fs';
 import nodemailer from 'nodemailer';
 import admin from 'firebase-admin';
 import { getApps, getApp, initializeApp } from 'firebase-admin/app';
+import { getAuth } from 'firebase-admin/auth';
 import { getFirestore, FieldValue } from 'firebase-admin/firestore';
 
 import {
@@ -31,7 +32,9 @@ import {
   getFirebaseAdminCredential,
   isFirestoreCredentialUnavailableError,
   hasValidFirebaseIdTokenFormat,
-  isAllowedOriginUrl
+  isAllowedOriginUrl,
+  isStrictStagingAuthEnforced,
+  assertStrictStagingTokenClaims
 } from './api/_lib/auth.js';
 import {
   processParentDigestForExams,
@@ -64,12 +67,24 @@ import {
   generateSingleUseApprovalToken,
   hashApprovalToken,
   validateBoundApprovalConsumption,
+  stableCanonicalStringify,
   formatPermanentStudentLedgerId,
   parsePermanentStudentLedgerSequence,
   DEFAULT_APPROVAL_TOKEN_TTL_MS,
   DEFAULT_MAX_PIN_FAILURES,
   DEFAULT_PIN_LOCKOUT_MS
 } from './api/_lib/feeGovernanceCrypto.js';
+import {
+  computeMultiBillReversals,
+  computeMultiFeeReversals,
+  computeTransactionNetCash
+} from './api/_lib/feeReversalAllocator.js';
+import {
+  formatBSDate,
+  formatBSDateYMD,
+  getBSYearMonthDate,
+  NEPALI_MONTHS
+} from './src/lib/nepaliDate.js';
 
 function parseCookieHeader(req: Request): Record<string, string> {
   const rawCookieHeader = String(req.headers.cookie || '');
@@ -211,6 +226,28 @@ async function syncUserSessionState(
   }
 }
 
+const PROTECTED_PRODUCTION_PROJECT_ID = 'project-4b410c97-a152-49e7-940';
+const PROTECTED_PRODUCTION_DATABASE_ID = 'ai-studio-2507c181-4e37-4730-b71a-25b639c27e22';
+
+function extractServerServiceAccountProjectId(): string {
+  const rawServiceAccount = String(
+    process.env.FIREBASE_SERVICE_ACCOUNT_KEY || process.env.GOOGLE_SERVICE_ACCOUNT_KEY || ''
+  ).trim();
+  if (!rawServiceAccount) return '';
+  try {
+    const jsonText = rawServiceAccount.startsWith('{')
+      ? rawServiceAccount
+      : Buffer.from(rawServiceAccount, 'base64').toString('utf8');
+    const parsed = JSON.parse(jsonText);
+    if (parsed && typeof parsed === 'object' && typeof parsed.project_id === 'string') {
+      return parsed.project_id.trim();
+    }
+  } catch {
+    // Ignore malformed service account JSON
+  }
+  return '';
+}
+
 function loadServerFirebaseConfig(): { projectId: string; firestoreDatabaseId: string } {
   if (process.env.USE_FIREBASE_EMULATOR === 'true' && process.env.GCLOUD_PROJECT) {
     return {
@@ -218,6 +255,38 @@ function loadServerFirebaseConfig(): { projectId: string; firestoreDatabaseId: s
       firestoreDatabaseId: '(default)'
     };
   }
+
+  const explicitEnvProjectId = String(
+    process.env.FIREBASE_PROJECT_ID ||
+    process.env.STAGING_FIREBASE_PROJECT_ID ||
+    extractServerServiceAccountProjectId() ||
+    ''
+  ).trim();
+  const explicitEnvDatabaseId = String(process.env.FIREBASE_DATABASE_ID || process.env.STAGING_FIREBASE_DATABASE_ID || '').trim();
+
+  if (process.env.REQUIRE_ISOLATED_STAGING === 'true') {
+    if (!explicitEnvProjectId) {
+      throw new Error('FATAL_STAGING_GUARD: REQUIRE_ISOLATED_STAGING=true but FIREBASE_PROJECT_ID is not set. Refusing to fall back to production.');
+    }
+    if (explicitEnvProjectId === PROTECTED_PRODUCTION_PROJECT_ID) {
+      throw new Error(`FATAL_STAGING_GUARD: FIREBASE_PROJECT_ID (${explicitEnvProjectId}) matches protected production project!`);
+    }
+    if (explicitEnvDatabaseId === PROTECTED_PRODUCTION_DATABASE_ID) {
+      throw new Error(`FATAL_STAGING_GUARD: FIREBASE_DATABASE_ID (${explicitEnvDatabaseId}) matches protected production database!`);
+    }
+    return {
+      projectId: explicitEnvProjectId,
+      firestoreDatabaseId: explicitEnvDatabaseId || '(default)'
+    };
+  }
+
+  if (explicitEnvProjectId) {
+    return {
+      projectId: explicitEnvProjectId,
+      firestoreDatabaseId: explicitEnvDatabaseId || '(default)'
+    };
+  }
+
   try {
     const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
     if (fs.existsSync(configPath)) {
@@ -227,8 +296,8 @@ function loadServerFirebaseConfig(): { projectId: string; firestoreDatabaseId: s
     // Fallback to environment variables
   }
   return {
-    projectId: process.env.VITE_FIREBASE_PROJECT_ID || process.env.FIREBASE_PROJECT_ID || 'project-4b410c97-a152-49e7-940',
-    firestoreDatabaseId: process.env.VITE_FIREBASE_DATABASE_ID || process.env.FIREBASE_DATABASE_ID || 'ai-studio-2507c181-4e37-4730-b71a-25b639c27e22'
+    projectId: process.env.VITE_FIREBASE_PROJECT_ID || PROTECTED_PRODUCTION_PROJECT_ID,
+    firestoreDatabaseId: process.env.VITE_FIREBASE_DATABASE_ID || PROTECTED_PRODUCTION_DATABASE_ID
   };
 }
 
@@ -244,10 +313,37 @@ export function getAdminApp() {
   );
 }
 
+export async function verifyServerIdTokenWithBridge(token: string, checkRevoked: boolean): Promise<admin.auth.DecodedIdToken> {
+  const activeCfg = loadServerFirebaseConfig();
+  const strictStaging = isStrictStagingAuthEnforced(activeCfg.projectId);
+  if (strictStaging) {
+    try {
+      const parts = token.split('.');
+      if (parts.length === 3) {
+        const claims = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+        if (claims?.aud || claims?.iss) {
+          assertStrictStagingTokenClaims(claims, activeCfg.projectId);
+        }
+      }
+    } catch (claimErr: any) {
+      if (String(claimErr?.message || '').startsWith('STAGING_AUTH_')) {
+        throw claimErr;
+      }
+    }
+  }
+  const mainApp = getAdminApp();
+  const decoded = await getAuth(mainApp).verifyIdToken(token, checkRevoked);
+  if (strictStaging) {
+    assertStrictStagingTokenClaims(decoded, activeCfg.projectId);
+  }
+  return decoded;
+}
+
 export function getAdminDb() {
   const app = getAdminApp();
+  const activeCfg = loadServerFirebaseConfig();
   const isEmulator = process.env.USE_FIREBASE_EMULATOR === 'true' || Boolean(process.env.FIRESTORE_EMULATOR_HOST);
-  const databaseId = isEmulator ? '(default)' : (firebaseConfig.firestoreDatabaseId || '(default)');
+  const databaseId = isEmulator ? '(default)' : (activeCfg.firestoreDatabaseId || '(default)');
   return databaseId && databaseId !== '(default)' ? getFirestore(app, databaseId) : getFirestore(app);
 }
 
@@ -272,6 +368,13 @@ import {
 } from './src/lib/nepalGradingEngine.js';
 import { resolveStudentRemark } from './src/lib/studentRemarksEngine.js';
 import { normalizeClass, getClassConfiguredSubjects, resolveSubjectTeachersForClass, generateAssignmentKey } from './src/lib/teacherAssignmentEngine.js';
+import { buildStructuredBackupBundle } from './src/lib/backupExportEngine.js';
+import {
+  resolveGoogleSheetsServiceAccount,
+  extractGoogleResourceId,
+  pushBackupSnapshotViaServiceAccount,
+  GoogleSheetsBackupError
+} from './api/_lib/googleSheetsServiceAccount.js';
 
 try {
   if (process.env.USE_FIREBASE_EMULATOR === 'true') {
@@ -961,8 +1064,21 @@ async function resolveAcademicYearPolicy(
   };
 }
 
-export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker?: boolean }) {
+export async function createApp(options?: {
+  skipVite?: boolean;
+  skipOutboxWorker?: boolean;
+  injectedDb?: any;
+  mockAuthResolver?: (req: Request) => ServerCaller | null;
+  mockAuthAdmin?: {
+    getUserByEmail: (email: string) => Promise<any>;
+    createUser: (data: any) => Promise<{ uid: string }>;
+    deleteUser?: (uid: string) => Promise<void>;
+  };
+}) {
   const app = express();
+  const isTestInjectionActive = process.env.NODE_ENV === 'test' || process.env.ALLOW_TEST_INJECTION === '1';
+  const resolveServerDb = () => (isTestInjectionActive && options?.injectedDb ? options.injectedDb : getAdminDb());
+  const resolveServerAuthAdmin = () => (isTestInjectionActive && options?.mockAuthAdmin ? options.mockAuthAdmin : admin.auth());
 
   app.disable('x-powered-by');
 
@@ -1027,8 +1143,21 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
   async function verifyUserAuth(
     req: Request,
     res: Response,
-    options?: { allowPendingDeviceVerification?: boolean }
+    authOptions?: { allowPendingDeviceVerification?: boolean }
   ): Promise<ServerCaller | null> {
+    if (isTestInjectionActive && options?.mockAuthResolver) {
+      const injectedCaller = options.mockAuthResolver(req);
+      if (!injectedCaller) {
+        res.status(401).json({ error: 'Unauthorized: Test auth resolver rejected request.' });
+        return null;
+      }
+      if (isUserProfileInactive(injectedCaller.userData || {})) {
+        res.status(403).json({ error: 'Forbidden: User account is inactive, pending, or deleted.' });
+        return null;
+      }
+      return injectedCaller;
+    }
+
     const authHeader = req.headers.authorization;
     if (!authHeader || !authHeader.startsWith('Bearer ')) {
       res.status(401).json({ error: "Unauthorized: Missing or malformed Authorization header. Expected 'Bearer <token>'." });
@@ -1044,7 +1173,7 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
     let decoded: admin.auth.DecodedIdToken;
     if (shouldSkipAdminFirestore()) {
       try {
-        decoded = await admin.auth().verifyIdToken(token, false);
+        decoded = await verifyServerIdTokenWithBridge(token, false);
       } catch {
         res.status(401).json({
           error: 'Unauthorized: Invalid, expired, or malformed authentication token.'
@@ -1053,7 +1182,7 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
       }
     } else {
       try {
-        decoded = await admin.auth().verifyIdToken(token, true);
+        decoded = await verifyServerIdTokenWithBridge(token, true);
       } catch (err: any) {
         const msg = String(err?.message || err || '');
         const isHostProjectIamLookupError =
@@ -1066,11 +1195,11 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
           msg.includes('identitytoolkit.googleapis.com');
 
         if (isHostProjectIamLookupError) {
-          if (isFirestoreCredentialUnavailableError(err) || isAdminCredentialError(err)) {
+          if ((isFirestoreCredentialUnavailableError(err) || isAdminCredentialError(err)) && !extractServerServiceAccountProjectId()) {
             markAdminCredentialsUnavailable();
           }
           try {
-            decoded = await admin.auth().verifyIdToken(token, false);
+            decoded = await verifyServerIdTokenWithBridge(token, false);
           } catch {
             res.status(401).json({
               error: 'Unauthorized: Invalid, expired, or malformed authentication token.'
@@ -1148,7 +1277,7 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
       }
     }
 
-    if (!options?.allowPendingDeviceVerification && (role === 'admin' || role === 'teacher' || role === 'student')) {
+    if (!authOptions?.allowPendingDeviceVerification && (role === 'admin' || role === 'teacher' || role === 'student')) {
       const parsedCookies = parseCookieHeader(req);
       const reqSessionId = String(req.headers['x-shikshantar-session-id'] || parsedCookies.shikshantar_sid || '').trim();
       const reqDeviceToken = String(req.headers['x-shikshantar-device-token'] || parsedCookies.shikshantar_dt || '').trim();
@@ -1269,6 +1398,8 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
     studentClass?: string;
     academicYear?: string;
     enrollmentId?: string;
+    transactionId?: string;
+    receipt?: string;
     previousValue?: string;
     newValue?: string;
     beforeState?: any;
@@ -1285,12 +1416,13 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
       `[SECURITY AUDIT] ${timestamp} | Actor: ${entry.actorUid} (${entry.actorEmail || 'no-email'}) [${entry.actorRole}] | Action: ${entry.action} | Target: ${entry.targetName || entry.targetUid || entry.targetId || 'system'} | Result: ${entry.result} | Reason: ${entry.reason || 'N/A'}`
     );
 
-    if (shouldSkipAdminFirestore()) {
+    const hasInjectedDb = Boolean(isTestInjectionActive && options?.injectedDb);
+    if (!hasInjectedDb && shouldSkipAdminFirestore()) {
       return;
     }
 
     try {
-      const db = getAdminDb();
+      const db = resolveServerDb();
       const resolvedTargetName = entry.targetName || entry.studentName || '';
       const logPayload: Record<string, any> = {
         actionType: entry.action,
@@ -1314,6 +1446,8 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
         studentClass: entry.studentClass || '-',
         academicYear: entry.academicYear || '',
         enrollmentId: entry.enrollmentId || '',
+        ...(entry.transactionId ? { transactionId: entry.transactionId } : {}),
+        ...(entry.receipt ? { receipt: entry.receipt } : {}),
         previousValue: entry.previousValue !== undefined ? String(entry.previousValue) : 'N/A',
         newValue: entry.newValue !== undefined ? String(entry.newValue) : 'N/A',
         beforeState: entry.beforeState !== undefined ? entry.beforeState : null,
@@ -1334,14 +1468,24 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
     }
   }
 
-  // Public non-secret client config (provides runtime Turnstile Site Key even if Vite static build omitted it)
+  // Public non-secret client config (provides runtime Turnstile Site Key and read-only server project diagnostics)
   app.get('/api/auth/public-config', rateLimiter(120, 60000), (_req: Request, res: Response) => {
     const publicSiteKey = String(process.env.VITE_TURNSTILE_SITE_KEY || process.env.TURNSTILE_SITE_KEY || '')
       .trim()
       .replace(/^["']|["']$/g, '')
       .trim();
+    const activeCfg = loadServerFirebaseConfig();
+    const strictStaging = isStrictStagingAuthEnforced(activeCfg.projectId);
     return res.status(200).json({
-      turnstileSiteKey: publicSiteKey
+      turnstileSiteKey: publicSiteKey,
+      activeFirebaseProjectId: activeCfg.projectId,
+      activeFirestoreDatabaseId: activeCfg.firestoreDatabaseId || '(default)',
+      stagingIsolated: activeCfg.projectId !== PROTECTED_PRODUCTION_PROJECT_ID,
+      crossProjectTokenBridgeDisabled: strictStaging,
+      strictStagingTokenVerification: strictStaging,
+      expectedAuthDomain: activeCfg.projectId !== PROTECTED_PRODUCTION_PROJECT_ID
+        ? `${activeCfg.projectId}.firebaseapp.com`
+        : `${PROTECTED_PRODUCTION_PROJECT_ID}.firebaseapp.com`
     });
   });
 
@@ -7461,12 +7605,14 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
           error: 'Valid Bikram Sambat (B.S.) source and target academic years are required (e.g., 2083 and 2084).'
         });
       }
-      if (targetBsYear <= sourceBsYear) {
+      if (targetBsYear !== sourceBsYear + 1) {
         return res.status(400).json({
           error:
             targetBsYear === sourceBsYear
               ? `Source year (${sourceBsYear} BS) and Target year (${targetBsYear} BS) cannot be the same.`
-              : `Backward academic year promotion from ${sourceBsYear} BS to ${targetBsYear} BS is prohibited.`,
+              : targetBsYear < sourceBsYear
+              ? `Backward academic year promotion from ${sourceBsYear} BS to ${targetBsYear} BS is prohibited.`
+              : `Invalid academic year jump (${sourceBsYear} BS → ${targetBsYear} BS). Academic promotion can only advance by +1 academic year (${sourceBsYear} BS → ${sourceBsYear + 1} BS).`,
           code: 'INVALID_YEAR_TRANSITION',
         });
       }
@@ -7555,6 +7701,28 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
       };
 
       const validOutcomes = new Set(['PROMOTED', 'RETAINED', 'TRANSFERRED', 'GRADUATED', 'INACTIVE']);
+      const CANONICAL_SERVER_CLASSES = [
+        'play group',
+        'nursery',
+        'lkg',
+        'ukg',
+        '1',
+        '2',
+        '3',
+        '4',
+        '5',
+        '6',
+        '7',
+        '8',
+        '9',
+        '10',
+      ];
+      const normalizeClassKeyServer = (val: unknown): string => {
+        const raw = String(val || '').replace(/^Class\s+/i, '').trim().toLowerCase();
+        if (raw === 'playgroup' || raw === 'pg') return 'play group';
+        return raw;
+      };
+      const class8IndexServer = CANONICAL_SERVER_CLASSES.indexOf('8');
 
       // Baseline counts used ONLY if sequence counter documents do not yet exist (never for idempotency)
       const [baselineTargetEnrSnap, baselineSourceEnrSnap] = await Promise.all([
@@ -7611,6 +7779,11 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
             const targetSection = String(candidate.targetSection || prevSection || 'A').trim().toUpperCase() || 'A';
             let targetRoll = String(candidate.targetRoll ?? '').trim();
 
+            const prevClassKey = normalizeClassKeyServer(prevClass);
+            const targetClassKey = normalizeClassKeyServer(targetClass);
+            const prevIdx = CANONICAL_SERVER_CLASSES.indexOf(prevClassKey);
+            const targetIdx = CANONICAL_SERVER_CLASSES.indexOf(targetClassKey);
+
             if (outcome === 'RETAINED') {
               enrStatus = 'retained';
               targetClass = prevClass;
@@ -7619,6 +7792,11 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
               targetClass = targetClass || prevClass;
               targetRoll = '';
             } else if (outcome === 'GRADUATED') {
+              if (prevClassKey !== '10') {
+                throw new Error(
+                  `Class ${prevClass} students cannot be marked as GRADUATED (Alumni). Only Class 10 students can graduate.`
+                );
+              }
               enrStatus = 'graduated';
               targetClass = 'Graduated';
               targetRoll = '';
@@ -7630,6 +7808,37 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
               enrStatus = 'promoted';
               if (!targetClass) {
                 throw new Error(`Target class is required to promote ${studentName}.`);
+              }
+              if (/^graduated/i.test(targetClass)) {
+                throw new Error(
+                  prevClassKey === '10'
+                    ? `Target class "Graduated" for ${studentName} requires the GRADUATED outcome.`
+                    : `Class ${prevClass} students cannot be graduated to Alumni. Only Class 10 students can graduate.`
+                );
+              }
+              if (prevClassKey === '10') {
+                throw new Error(
+                  `Class 10 is the final school class; ${studentName} must use GRADUATED or RETAINED instead of PROMOTED.`
+                );
+              }
+              if (prevIdx === -1 || targetIdx === -1) {
+                throw new Error(`Invalid class transition from Class ${prevClass} to Class ${targetClass}.`);
+              }
+              if (targetIdx <= prevIdx) {
+                throw new Error(
+                  `Cannot promote ${studentName} from Class ${prevClass} to Class ${targetClass}. Target class must be higher than current class.`
+                );
+              }
+              if (prevIdx < class8IndexServer && targetIdx > class8IndexServer) {
+                throw new Error(
+                  `Class jump from Class ${prevClass} to Class ${targetClass} is prohibited. Students cannot enter Class 9 or Class 10 without passing Class 8.`
+                );
+              }
+              if (prevClassKey === '8' && targetClassKey !== '9') {
+                throw new Error(`Class 8 students can only be promoted to Class 9 (not Class ${targetClass}).`);
+              }
+              if (prevClassKey === '9' && targetClassKey !== '10') {
+                throw new Error(`Class 9 students can only be promoted to Class 10 (not Class ${targetClass}).`);
               }
             }
 
@@ -8091,7 +8300,73 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
         return res.status(403).json({ error: 'Forbidden: Only Primary Administrators can create Administrator accounts.' });
       }
 
-      const db = getAdminDb();
+      const db = resolveServerDb();
+      const authAdmin = resolveServerAuthAdmin();
+
+      // Pre-creation Concession / Scholarship Threshold Enforcement (Phase 2)
+      const requestedScholarshipStatus = String(body.scholarshipStatus || 'Not Provided').trim();
+      const requestedScholarshipAmount = requestedScholarshipStatus === 'Provided'
+        ? Math.max(0, Math.round(Number(body.scholarshipAmount || 0)))
+        : 0;
+      const approvalRequestIdCreate = String(body.approvalRequestId || '').trim();
+      const approvalTokenCreate = String(body.approvalToken || '').trim();
+
+      if (role === 'student' && requestedScholarshipStatus === 'Provided' && requestedScholarshipAmount > 0) {
+        const policySnap = await db.collection('settings').doc('fee_policy').get();
+        const policy = { ...DEFAULT_SERVER_FEE_POLICY, ...(policySnap.exists ? policySnap.data() : {}) };
+        const threshold = Math.max(0, Math.round(Number(policy.concessionApprovalThreshold ?? 500)));
+        if (requestedScholarshipAmount > threshold && adminUser.adminTier !== 'primary') {
+          if (!approvalRequestIdCreate || !approvalTokenCreate) {
+            return res.status(403).json({
+              code: 'PRIMARY_APPROVAL_REQUIRED',
+              error: `Scholarship of NPR ${requestedScholarshipAmount.toLocaleString()} exceeds threshold (NPR ${threshold.toLocaleString()}). Only Primary Admin or a valid Primary Admin approval token may authorize it.`
+            });
+          }
+          const reqRef = db.collection('fee_approval_requests').doc(approvalRequestIdCreate);
+          const tokenCheck = await db.runTransaction(async (tx) => {
+            const reqSnap = await tx.get(reqRef);
+            if (!reqSnap.exists) {
+              return { ok: false, status: 404, code: 'APPROVAL_NOT_FOUND', error: 'Primary Admin approval request not found.' };
+            }
+            const rec = reqSnap.data() as any;
+            const check = validateBoundApprovalConsumption({
+              record: rec,
+              rawToken: approvalTokenCreate,
+              operationType: 'CONCESSION_ABOVE_THRESHOLD',
+              studentId: String(rec.studentId || email),
+              amount: requestedScholarshipAmount,
+              targetId: String(rec.targetId || email),
+              payloadHash: computeServerApprovalPayloadHash({
+                operationType: 'CONCESSION_ABOVE_THRESHOLD',
+                studentId: String(rec.studentId || email),
+                amount: requestedScholarshipAmount,
+                targetId: String(rec.targetId || email),
+                extra: {}
+              }),
+              nowMs: Date.now()
+            });
+            if (!check.valid) {
+              return { ok: false, status: 403, code: check.code, error: check.error || 'Primary Admin approval token rejected.' };
+            }
+            const nowMs = Date.now();
+            tx.set(reqRef, {
+              status: 'EXECUTED',
+              consumedAtMs: nowMs,
+              consumedAtIso: new Date(nowMs).toISOString(),
+              consumedByUid: adminUser.uid,
+              consumedByEmail: adminUser.email,
+              updatedAt: FieldValue.serverTimestamp()
+            }, { merge: true });
+            return { ok: true };
+          });
+          if (!tokenCheck.ok) {
+            return res.status((tokenCheck as any).status || 403).json({
+              code: (tokenCheck as any).code,
+              error: (tokenCheck as any).error
+            });
+          }
+        }
+      }
 
       // For staff (teacher/admin), strictly reject duplicate email.
       // For students, siblings from the same parent may share the same Parent/Guardian Email in Firestore,
@@ -8103,7 +8378,7 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
       }
 
       try {
-        await admin.auth().getUserByEmail(email);
+        await authAdmin.getUserByEmail(email);
         if (role !== 'student') {
           return res.status(409).json({ error: 'This email address is already registered in Firebase Authentication.' });
         }
@@ -8152,18 +8427,82 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
         return m ? `${m[1].toUpperCase()}${m[2].toUpperCase()}` : t.toUpperCase();
       };
 
-      // Generate authoritative sequential ID if not already provided
-      let permanentId = normalizeIncomingId(String(body.permanentId || '').trim());
-      if (!permanentId && (role === 'student' || role === 'teacher' || role === 'admin')) {
-        const seqType = role === 'student' ? 'student_id' : role === 'teacher' ? 'teacher_id' : 'admin_id';
-        const prefix = role === 'student' ? 'STU' : role === 'teacher' ? 'TCH' : 'ADM';
+      // Generate authoritative sequential ID on server
+      // For students, ALWAYS allocate from the unified canonical SEQ_STUDENT counter (never trust client-computed next IDs)
+      const requestedLegacyId = normalizeIncomingId(String(body.permanentId || '').trim());
+      let permanentId = '';
+      if (role === 'student') {
+        const canonicalSeqRef = db.collection('document_sequences').doc('SEQ_STUDENT');
+        const legacySeqRef = db.collection('document_sequences').doc('PERMANENT_STUDENT_ID');
+        const createSeqRef = db.collection('document_sequences').doc('student_id');
+
+        const [canonicalPreSnap, legacyPreSnap, createPreSnap] = await Promise.all([
+          canonicalSeqRef.get(),
+          legacySeqRef.get(),
+          createSeqRef.get()
+        ]);
+        let scannedMaxSeq = 0;
+        if (!canonicalPreSnap.exists && !legacyPreSnap.exists && !createPreSnap.exists) {
+          const existingStudents = await db.collection('users').where('role', '==', 'student').get();
+          existingStudents.forEach((docSnap: any) => {
+            const d = docSnap.data() || {};
+            const parsed = Math.max(
+              parsePermanentStudentLedgerSequence(d.permanentStudentId),
+              parsePermanentStudentLedgerSequence(d.studentId)
+            );
+            if (parsed > scannedMaxSeq) scannedMaxSeq = parsed;
+          });
+        }
+
         permanentId = await db.runTransaction(async (txn) => {
-          const seqRef = db.collection('document_sequences').doc(seqType);
-          const seqSnap = await txn.get(seqRef);
-          const nextNum = (seqSnap.exists ? Number(seqSnap.data()?.lastNumber || 0) : 0) + 1;
-          txn.set(seqRef, { lastNumber: nextNum, updatedAt: new Date().toISOString() }, { merge: true });
-          return `${prefix}${formatServerLifetimeSeq(nextNum)}`;
+          const [cSnap, lSnap, sSnap] = await Promise.all([
+            txn.get(canonicalSeqRef),
+            txn.get(legacySeqRef),
+            txn.get(createSeqRef)
+          ]);
+          const cData = cSnap.exists ? cSnap.data() || {} : {};
+          const lData = lSnap.exists ? lSnap.data() || {} : {};
+          const sData = sSnap.exists ? sSnap.data() || {} : {};
+          const currentSeq = Math.max(
+            scannedMaxSeq,
+            Number(cData.lastIssuedSequence || 0),
+            Number(cData.lastNumber || 0),
+            Number(cData.current || 0),
+            Number(lData.lastIssuedSequence || 0),
+            Number(lData.lastNumber || 0),
+            Number(sData.lastNumber || 0),
+            Number(sData.current || 0)
+          );
+          const nextNum = currentSeq + 1;
+          const assignedId = formatPermanentStudentLedgerId(nextNum);
+          const seqUpdate = {
+            docType: 'PERMANENT_STUDENT_ID',
+            prefix: 'STU',
+            current: nextNum,
+            lastIssuedSequence: nextNum,
+            lastNumber: nextNum,
+            lastAssignedId: assignedId,
+            updatedAtIso: new Date().toISOString(),
+            updatedAt: FieldValue.serverTimestamp()
+          };
+          txn.set(canonicalSeqRef, seqUpdate, { merge: true });
+          txn.set(legacySeqRef, seqUpdate, { merge: true });
+          txn.set(createSeqRef, seqUpdate, { merge: true });
+          return assignedId;
         });
+      } else if (role === 'teacher' || role === 'admin') {
+        permanentId = requestedLegacyId;
+        if (!permanentId) {
+          const seqType = role === 'teacher' ? 'teacher_id' : 'admin_id';
+          const prefix = role === 'teacher' ? 'TCH' : 'ADM';
+          permanentId = await db.runTransaction(async (txn) => {
+            const seqRef = db.collection('document_sequences').doc(seqType);
+            const seqSnap = await txn.get(seqRef);
+            const nextNum = (seqSnap.exists ? Number(seqSnap.data()?.lastNumber || 0) : 0) + 1;
+            txn.set(seqRef, { lastNumber: nextNum, updatedAt: new Date().toISOString() }, { merge: true });
+            return `${prefix}${formatServerLifetimeSeq(nextNum)}`;
+          });
+        }
       }
 
       const firebaseAuthEmail =
@@ -8171,7 +8510,7 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
           ? `${(permanentId || `stu_${Date.now()}`).toLowerCase().replace(/[^a-z0-9._-]/g, '')}@shikshantar.edu.np`
           : email;
 
-      const authRecord = await admin.auth().createUser({
+      const authRecord = await authAdmin.createUser({
         email: firebaseAuthEmail,
         password,
         displayName: fullName,
@@ -8212,6 +8551,9 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
       } else if (role === 'student') {
         profilePayload.permanentStudentId = permanentId;
         profilePayload.studentId = permanentId;
+        profilePayload.permanentStudentIdImmutable = true;
+        profilePayload.permanentStudentIdAssignedAtIso = nowIso;
+        profilePayload.permanentStudentIdAssignedByUid = adminUser.uid;
         profilePayload.emisNumber = cleanEmis;
         profilePayload.studentEmis = cleanEmis;
         profilePayload.class = String(body.class || '');
@@ -8232,8 +8574,9 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
         profilePayload.transportFee = profilePayload.hasTransportation === 'Yes' ? Number(body.transportFee || 0) : 0;
         profilePayload.hasComputer = String(body.hasComputer || 'No');
         profilePayload.computerFee = profilePayload.hasComputer === 'Yes' ? Number(body.computerFee || 0) : 0;
-        profilePayload.scholarshipStatus = String(body.scholarshipStatus || 'Not Provided');
-        profilePayload.scholarshipAmount = profilePayload.scholarshipStatus === 'Provided' ? Number(body.scholarshipAmount || 0) : 0;
+        profilePayload.scholarshipStatus = requestedScholarshipStatus;
+        profilePayload.scholarshipAmount = requestedScholarshipAmount;
+        profilePayload.tuitionScholarshipNPR = requestedScholarshipAmount;
       } else if (role === 'teacher') {
         profilePayload.permanentTeacherId = permanentId;
         profilePayload.teacherId = permanentId;
@@ -8256,7 +8599,9 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
       try {
         await db.collection('users').doc(uid).set(profilePayload);
       } catch (fsErr) {
-        await admin.auth().deleteUser(uid).catch(() => {});
+        if (authAdmin.deleteUser) {
+          await authAdmin.deleteUser(uid).catch(() => {});
+        }
         throw fsErr;
       }
 
@@ -12192,18 +12537,200 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
     'CONCESSION_ABOVE_THRESHOLD',
     'BILL_VOID',
     'PAYMENT_REFUND',
+    'PAYMENT_CANCELLATION',
+    'UNDO_OUT_OF_WINDOW',
     'UNDO_OUTSIDE_WINDOW',
     'DAILY_CLOSING_VARIANCE',
+    'DAILY_CASH_REOPEN_OVERRIDE',
+    'POST_CLOSING_PAYMENT',
     'BACKDATED_MUTATION',
     'PETTY_CASH_ABOVE_THRESHOLD',
     'FEE_STRUCTURE_UPDATE',
+    'EXCESS_PAYMENT_DECISION',
     'PHYSICAL_REGISTER_CORRECTION',
     'SCHOLARSHIP_OVERRIDE',
     'YEAR_ROLLOVER',
-    'RECONCILIATION_REPAIR'
+    'RECONCILIATION_REPAIR',
+    'EXCESS_PAYMENT_DECISION'
   ]);
 
   const BACKUP_SENSITIVE_KEY_REGEX = /(password|passhash|pinhash|salth|salt|token|secret|privatekey|apikey|cookie|sessionseal|otp)/i;
+
+  function isServerDailyClosingLocked(data: Record<string, any> | null | undefined): boolean {
+    if (!data) return false;
+    const status = String(data.status || '').trim().toUpperCase();
+    return status === 'CLOSED' || status === 'LOCKED' || data.isLocked === true;
+  }
+
+  function canonicalizeServerBSDateYMD(rawDate: string): string {
+    const clean = String(rawDate || '').trim();
+    if (!clean) return '';
+    const ymd = clean.replace(/\//g, '-').match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:\b|$)/);
+    if (ymd) return `${ymd[1]}-${ymd[2].padStart(2, '0')}-${ymd[3].padStart(2, '0')}`;
+    const mMap: Record<string, string> = {
+      baisakh: '01', baishakh: '01', jestha: '02', jeth: '02', ashadh: '03', ashad: '03', asar: '03',
+      shrawan: '04', shravan: '04', saun: '04', bhadra: '05', bhadau: '05', ashwin: '06', asoj: '06',
+      ashuj: '06', kartik: '07', mangsir: '08', manghsir: '08', poush: '09', paush: '09', pus: '09',
+      magh: '10', falgun: '11', phalgun: '11', phagun: '11', chaitra: '12', chait: '12'
+    };
+    const dmy = clean.replace(/\s*B\.?S\.?$/i, '').trim().match(/^(\d{1,2})\s+([A-Za-z]+)\s+(\d{4})$/);
+    if (dmy && mMap[dmy[2].toLowerCase()]) {
+      return `${dmy[3]}-${mMap[dmy[2].toLowerCase()]}-${dmy[1].padStart(2, '0')}`;
+    }
+    return clean;
+  }
+
+  function isStrictNonNegativeWholeNPR(val: unknown): boolean {
+    if (val === undefined || val === null || typeof val === 'boolean') return false;
+    if (typeof val === 'number') {
+      return Number.isFinite(val) && Number.isInteger(val) && val >= 0 && Number.isSafeInteger(val);
+    }
+    if (typeof val === 'string') {
+      const trimmed = val.trim();
+      if (!/^[0-9]+$/.test(trimmed)) return false;
+      const num = Number(trimmed);
+      return Number.isSafeInteger(num) && num >= 0;
+    }
+    return false;
+  }
+
+  function computeFeeStructurePayloadHash(input: {
+    academicYear: string;
+    effectiveFromBS: string;
+    classes: Record<string, Record<string, any>>;
+    feeStructureSettings?: Record<string, any> | null;
+  }): string {
+    return crypto
+      .createHash('sha256')
+      .update(
+        stableCanonicalStringify({
+          academicYear: String(input.academicYear || '').trim(),
+          effectiveFromBS: String(input.effectiveFromBS || '').trim(),
+          classes: input.classes || {},
+          feeStructureSettings: input.feeStructureSettings ?? null
+        })
+      )
+      .digest('hex');
+  }
+
+  function computeCanonicalStep7Hash(payload: Record<string, any>): string {
+    return crypto.createHash('sha256').update(stableCanonicalStringify(payload)).digest('hex');
+  }
+
+  const SERVER_NEPALI_MONTHS = [
+    'Baisakh', 'Jestha', 'Ashadh', 'Shrawan', 'Bhadra', 'Ashwin',
+    'Kartik', 'Mangsir', 'Poush', 'Magh', 'Falgun', 'Chaitra'
+  ] as const;
+
+  function resolveCanonicalNepaliMonth(raw: unknown): { monthName: string; monthId: string; index: number } | null {
+    const clean = String(raw || '').trim();
+    if (!clean) return null;
+    const stripped = clean.replace(/^\d{1,2}[_-]/, '').trim().toLowerCase();
+    const aliases: Record<string, number> = {
+      baisakh: 0, baishakh: 0,
+      jestha: 1, jeth: 1,
+      ashadh: 2, ashad: 2, asar: 2, ashar: 2,
+      shrawan: 3, shravan: 3, sawan: 3, saun: 3,
+      bhadra: 4, bhadau: 4,
+      ashwin: 5, asoj: 5, aswin: 5,
+      kartik: 6,
+      mangsir: 7, mangsirh: 7,
+      poush: 8, push: 8, paush: 8,
+      magh: 9,
+      falgun: 10, phagun: 10,
+      chaitra: 11, chait: 11
+    };
+    const idx = aliases[stripped];
+    if (idx === undefined) return null;
+    const monthName = SERVER_NEPALI_MONTHS[idx];
+    const monthId = `${String(idx + 1).padStart(2, '0')}_${monthName}`;
+    return { monthName, monthId, index: idx };
+  }
+
+  function parseNumericFeeFromCatalog(rawVal: unknown): number {
+    if (rawVal === undefined || rawVal === null) return 0;
+    const cleaned = String(rawVal).replace(/[^0-9.]/g, '').trim();
+    if (!cleaned) return 0;
+    const parsed = Number(cleaned);
+    if (!Number.isFinite(parsed) || parsed < 0) return 0;
+    return Math.round(parsed);
+  }
+
+  function computeInitialStudentFeeRows(params: {
+    studentUid: string;
+    studentData: Record<string, any>;
+    feeStructureData: Record<string, any> | null;
+    academicYear: string;
+  }): Array<{ docId: string; payload: Record<string, any> }> {
+    const { studentUid, studentData, feeStructureData, academicYear } = params;
+    if (!feeStructureData || !Array.isArray(feeStructureData.academic)) return [];
+    const rawClass = String(studentData.class || '').trim();
+    if (!rawClass) return [];
+    const formattedClass = ['PG', 'Play Group', 'Nursery', 'LKG', 'UKG'].includes(rawClass)
+      ? rawClass
+      : rawClass.startsWith('Class ')
+        ? rawClass
+        : `Class ${rawClass}`;
+    const feeStruct = feeStructureData.academic.find(
+      (s: any) => String(s?.className || '').trim() === rawClass || String(s?.className || '').trim() === formattedClass
+    );
+    if (!feeStruct) return [];
+
+    let tuitionFee = parseNumericFeeFromCatalog(feeStruct.tuition);
+    const admissionFee = parseNumericFeeFromCatalog(feeStruct.admission);
+
+    const schStatus = String(studentData.scholarshipStatus || '').trim();
+    const rawSchAmount = Math.max(0, Math.round(Number(studentData.scholarshipAmount || 0) || 0));
+    if (schStatus === 'Provided' && rawSchAmount > 0) {
+      tuitionFee = Math.max(0, tuitionFee - Math.min(tuitionFee, rawSchAmount));
+    }
+
+    const nowIso = new Date().toISOString();
+    const rows: Array<{ docId: string; payload: Record<string, any> }> = [];
+    if (admissionFee > 0) {
+      rows.push({
+        docId: `${studentUid}_Admission`,
+        payload: {
+          studentId: studentUid,
+          academicYear,
+          month: 'Admission Fee',
+          type: 'Admission Fee',
+          totalFee: admissionFee,
+          paidAmount: 0,
+          dueAmount: admissionFee,
+          status: 'due',
+          createdAt: nowIso
+        }
+      });
+    }
+    rows.push({
+      docId: `${studentUid}_Baisakh`,
+      payload: {
+        studentId: studentUid,
+        academicYear,
+        month: 'Baisakh',
+        type: 'Tuition Fee',
+        totalFee: tuitionFee,
+        paidAmount: 0,
+        dueAmount: tuitionFee,
+        status: tuitionFee <= 0 ? 'paid' : 'due',
+        createdAt: nowIso
+      }
+    });
+    return rows;
+  }
+
+  function containsSensitiveKeyRecursive(obj: unknown): boolean {
+    if (!obj || typeof obj !== 'object') return false;
+    if (Array.isArray(obj)) {
+      return obj.some((item) => containsSensitiveKeyRecursive(item));
+    }
+    for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
+      if (BACKUP_SENSITIVE_KEY_REGEX.test(k)) return true;
+      if (containsSensitiveKeyRecursive(v)) return true;
+    }
+    return false;
+  }
 
   function sanitizeRecordForBackup(rec: Record<string, any>): Record<string, any> {
     const clean: Record<string, any> = {};
@@ -12225,15 +12752,46 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
   }
 
   function sanitizeStudentLedgerBill(docId: string, raw: Record<string, any>) {
+    const rawItems = Array.isArray(raw.items) ? raw.items : [];
+    const rawItemized = Array.isArray(raw.itemizedCharges) ? raw.itemizedCharges : [];
+    const itemizedCharges = rawItemized.length > 0
+      ? rawItemized.map((c: any) => ({
+          name: String(c?.name || c?.title || 'Fee'),
+          rate: Math.round(Number(c?.rate || 0)),
+          months: Number(c?.months || 0),
+          total: Math.round(Number(c?.total ?? c?.amount ?? 0)),
+          category: String(c?.category || 'other')
+        }))
+      : rawItems.map((it: any) => ({
+          name: String(it?.title || it?.name || 'Fee'),
+          rate: Math.round(Number(it?.rate ?? it?.amount ?? 0)),
+          months: Number(it?.months || 1),
+          total: Math.round(Number(it?.amount ?? it?.total ?? 0)),
+          category: String(it?.category || 'other')
+        }));
+
+    const items = rawItems.length > 0
+      ? rawItems.map((it: any) => ({
+          title: String(it?.title || it?.name || 'Fee'),
+          category: String(it?.category || 'other'),
+          amount: Math.round(Number(it?.amount ?? it?.total ?? 0))
+        }))
+      : itemizedCharges.map((c: any) => ({
+          title: c.name,
+          category: c.category,
+          amount: c.total
+        }));
+
     return {
       id: docId,
       billNo: String(raw.billNo || raw.receiptNo || docId),
       studentId: String(raw.studentId || ''),
       permanentStudentId: String(raw.permanentStudentId || ''),
       academicYear: String(raw.academicYear || ''),
-      billingPeriodLabel: String(raw.billingPeriodLabel || raw.month || ''),
+      billingPeriod: String(raw.billingPeriod || raw.billingPeriodLabel || raw.month || ''),
+      billingPeriodLabel: String(raw.billingPeriodLabel || raw.billingPeriod || raw.month || ''),
       monthsCovered: Array.isArray(raw.monthsCovered) ? raw.monthsCovered : [],
-      issueDateBS: String(raw.issueDateBS || raw.dateBS || ''),
+      issueDateBS: String(raw.issueDateBS || raw.dateBS || raw.date || ''),
       dueDateBS: String(raw.dueDateBS || ''),
       status: String(raw.status || 'unpaid'),
       totalAmount: Math.round(Number(raw.totalAmount || 0)),
@@ -12242,34 +12800,82 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
       discountAmount: Math.round(Number(raw.discountAmount || raw.scholarshipAmount || 0)),
       feeStructureVersion: String(raw.feeStructureVersion || ''),
       physicalRegisterRef: String(raw.physicalRegisterRef || ''),
-      items: Array.isArray(raw.items)
-        ? raw.items.map((it: any) => ({
-            title: String(it?.title || it?.name || 'Fee'),
-            category: String(it?.category || 'other'),
-            amount: Math.round(Number(it?.amount || 0))
-          }))
-        : []
+      ledgerPageNo: String(raw.ledgerPageNo || raw.handwrittenLedgerNo || ''),
+      remarks: String(raw.publicRemarks || raw.remarks || ''),
+      items,
+      itemizedCharges
     };
   }
 
   function sanitizeStudentLedgerTx(docId: string, raw: Record<string, any>) {
+    const cashReceived = Math.round(Number(raw.cashReceived ?? raw.cashTendered ?? raw.amountPaid ?? raw.amount ?? 0));
+    const amountApplied = Math.round(Number(raw.amountApplied ?? raw.amount ?? 0));
+    const remainingDue = Math.max(0, Math.round(Number(raw.remainingDue ?? raw.remainingOutstanding ?? 0)));
     return {
       id: docId,
+      receipt: String(raw.receipt || raw.receiptNo || docId),
       receiptNo: String(raw.receiptNo || raw.receipt || docId),
       studentId: String(raw.studentId || ''),
+      permanentStudentId: String(raw.permanentStudentId || ''),
+      studentName: String(raw.studentName || ''),
+      class: String(raw.class || raw.className || ''),
+      rollNo: String(raw.rollNo || ''),
       academicYear: String(raw.academicYear || ''),
+      date: String(raw.date || raw.dateBS || ''),
       dateBS: String(raw.dateBS || raw.date || ''),
-      status: String(raw.status || 'paid'),
+      englishDate: String(raw.englishDate || ''),
+      status: String(raw.status || 'SUCCESS'),
       type: String(raw.type || 'Fee Payment'),
+      method: 'Cash',
       paymentMethod: 'Cash',
-      cashTendered: Math.round(Number(raw.cashTendered ?? raw.amountPaid ?? raw.amount ?? 0)),
-      amountApplied: Math.round(Number(raw.amountApplied ?? raw.amount ?? 0)),
-      existingAdvanceConsumed: Math.round(Number(raw.existingAdvanceConsumed || 0)),
-      changeReturned: Math.round(Number(raw.changeReturned || 0)),
+      amount: Math.round(Number(raw.amount ?? amountApplied)),
+      netPayable: Math.round(Number(raw.netPayable ?? raw.totalPayable ?? amountApplied)),
+      cashReceived,
+      cashTendered: cashReceived,
+      amountApplied,
+      existingAdvanceConsumed: Math.round(Number(raw.existingAdvanceConsumed || raw.advanceConsumed || 0)),
+      changeReturned: Math.round(Number(raw.changeReturned || raw.excessReturned || 0)),
+      excessAmount: Math.round(Number(raw.excessAmount || 0)),
       advanceCreated: Math.round(Number(raw.advanceCreated || raw.advanceAmount || 0)),
       refundedAmount: Math.round(Number(raw.refundedAmount || 0)),
-      monthsCovered: Array.isArray(raw.monthsCovered) ? raw.monthsCovered : (raw.month ? [String(raw.month)] : []),
-      physicalPostingStatus: String(raw.physicalPostingStatus || 'Pending')
+      remainingDue,
+      remainingOutstanding: remainingDue,
+      isPartial: raw.isPartial !== undefined ? Boolean(raw.isPartial) : remainingDue > 0,
+      remitBillId: String(raw.remitBillId || raw.billNo || ''),
+      billNo: String(raw.billNo || ''),
+      billingPeriod: String(raw.billingPeriod || raw.month || ''),
+      particulars: String(raw.particulars || raw.billingPeriod || 'Official Cash Receipt'),
+      coveredMonths: Array.isArray(raw.coveredMonths) ? raw.coveredMonths : (Array.isArray(raw.monthsCovered) ? raw.monthsCovered : (Array.isArray(raw.months) ? raw.months : [])),
+      monthsCovered: Array.isArray(raw.monthsCovered) ? raw.monthsCovered : (Array.isArray(raw.coveredMonths) ? raw.coveredMonths : (raw.month ? [String(raw.month)] : [])),
+      allocations: Array.isArray(raw.allocations)
+        ? raw.allocations.map((al: any) => ({
+            feeHead: String(al?.feeHead || al?.feeName || al?.name || 'Fee Charge'),
+            allocatedAmount: Math.round(Number(al?.allocatedAmount ?? al?.amount ?? 0))
+          }))
+        : [],
+      handwrittenLedgerNo: String(raw.handwrittenLedgerNo || raw.ledgerPageNo || ''),
+      physicalRegisterRef: String(raw.physicalRegisterRef || ''),
+      physicalPostingStatus: String(raw.physicalPostingStatus || 'Pending'),
+      cashierName: 'Accounts Administration'
+    };
+  }
+
+  function sanitizeStudentLegacyFee(docId: string, raw: Record<string, any>) {
+    const breakdown = raw.breakdown && typeof raw.breakdown === 'object' ? raw.breakdown : undefined;
+    return {
+      id: docId,
+      studentId: String(raw.studentId || ''),
+      month: String(raw.month || ''),
+      academicYear: String(raw.academicYear || ''),
+      feeName: String(raw.feeName || ''),
+      totalFee: Math.round(Number(raw.totalFee ?? raw.totalAmount ?? raw.amount ?? 0)),
+      totalAmount: Math.round(Number(raw.totalAmount ?? raw.totalFee ?? raw.amount ?? 0)),
+      paidAmount: Math.round(Number(raw.paidAmount || 0)),
+      dueAmount: Math.max(0, Math.round(Number(raw.dueAmount ?? (Number(raw.totalFee ?? raw.amount ?? 0) - Number(raw.paidAmount || 0))))),
+      status: String(raw.status || 'unpaid'),
+      ledgerPageNo: String(raw.ledgerPageNo || ''),
+      remarks: String(raw.publicRemarks || raw.remarks || ''),
+      ...(breakdown ? { breakdown } : {})
     };
   }
 
@@ -12278,11 +12884,14 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
     try {
       const adminUser = await requireAdminAuth(req, res);
       if (!adminUser) return;
-      const db = getAdminDb();
-      const snap = await hybridGetDoc(db, adminUser.rawToken, 'settings', 'fee_policy');
+      const db = resolveServerDb();
+      const snap = isTestInjectionActive && options?.injectedDb
+        ? await db.collection('settings').doc('fee_policy').get()
+        : await hybridGetDoc(db, adminUser.rawToken, 'settings', 'fee_policy');
+      const snapData = typeof snap.data === 'function' ? snap.data() : snap.data;
       const policy = {
         ...DEFAULT_SERVER_FEE_POLICY,
-        ...(snap.exists && snap.data ? snap.data : {})
+        ...(snap.exists && snapData ? snapData : {})
       };
       return res.json({ success: true, policy });
     } catch (err: any) {
@@ -12306,7 +12915,7 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
         return Math.min(max, Math.max(min, n));
       };
 
-      const db = getAdminDb();
+      const db = resolveServerDb();
       const prevSnap = await db.collection('settings').doc('fee_policy').get();
       const prevData = prevSnap.exists ? prevSnap.data() : DEFAULT_SERVER_FEE_POLICY;
 
@@ -12356,7 +12965,7 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
     try {
       const adminUser = await requireAdminAuth(req, res);
       if (!adminUser) return;
-      const db = getAdminDb();
+      const db = resolveServerDb();
       const [pinSnap, policySnap] = await Promise.all([
         db.collection('settings').doc('primary_approval_security').get(),
         db.collection('settings').doc('fee_policy').get()
@@ -12402,7 +13011,7 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
         setByEmail: adminUser.email
       });
 
-      const db = getAdminDb();
+      const db = resolveServerDb();
       await db.collection('settings').doc('primary_approval_security').set({
         ...pinRecord,
         updatedAt: FieldValue.serverTimestamp()
@@ -12462,7 +13071,7 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
         extra
       });
 
-      const db = getAdminDb();
+      const db = resolveServerDb();
       const reqId = `APRREQ_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
       const nowIso = new Date().toISOString();
       const actorName = adminUser.userData?.fullName || adminUser.email;
@@ -12517,7 +13126,7 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
       const adminUser = await requireAdminAuth(req, res);
       if (!adminUser) return;
       const statusFilter = String(req.query.status || '').trim().toUpperCase();
-      const db = getAdminDb();
+      const db = resolveServerDb();
       let q: FirebaseFirestore.Query = db.collection('fee_approval_requests');
       if (statusFilter && ['PENDING', 'APPROVED', 'REJECTED', 'EXECUTED', 'EXPIRED'].includes(statusFilter)) {
         q = q.where('status', '==', statusFilter);
@@ -12553,7 +13162,7 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
         return res.status(400).json({ error: 'requestId is required.' });
       }
 
-      const db = getAdminDb();
+      const db = resolveServerDb();
       const [reqSnap, policySnap] = await Promise.all([
         db.collection('fee_approval_requests').doc(requestId).get(),
         db.collection('settings').doc('fee_policy').get()
@@ -12688,7 +13297,7 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
         return res.status(400).json({ error: 'requestId and rejection reason are required.' });
       }
 
-      const db = getAdminDb();
+      const db = resolveServerDb();
       const ref = db.collection('fee_approval_requests').doc(requestId);
       const snap = await ref.get();
       if (!snap.exists) return res.status(404).json({ error: 'Approval request not found.' });
@@ -12755,7 +13364,7 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
         extra
       });
 
-      const db = getAdminDb();
+      const db = resolveServerDb();
       const reqRef = db.collection('fee_approval_requests').doc(requestId);
 
       const txResult = await db.runTransaction(async (tx) => {
@@ -12772,6 +13381,7 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
           amount,
           targetId,
           payloadHash: expectedHash,
+          extra,
           nowMs: Date.now()
         });
 
@@ -12841,6 +13451,10965 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
     }
   });
 
+  // 3a-2. Server-Enforced Closed-Day & Backdated Cash Payment Verification / Single-Use Approval Consumption
+  app.post('/api/fees/payments/verify-closed-day-override', rateLimiter(60, 60000), async (req: Request, res: Response) => {
+    try {
+      const adminUser = await requireAdminAuth(req, res);
+      if (!adminUser) return;
+
+      const body = req.body || {};
+      const dateBS = String(body.dateBS || body.businessDateBS || body.date || '').trim();
+      const studentId = String(body.studentId || '').trim();
+      const receiptNo = String(body.receiptNo || '').trim();
+      const targetId = String(body.targetId || receiptNo || dateBS).trim();
+      const amount = Math.round(Number(body.amount || 0));
+      const approvalRequestId = String(body.approvalRequestId || body.requestId || '').trim();
+      const approvalToken = String(body.approvalToken || '').trim();
+      const isBackdated = body.isBackdated === true;
+      const extra = typeof body.extra === 'object' && body.extra && !Array.isArray(body.extra) ? body.extra : {};
+
+      if (!dateBS || !studentId || !Number.isFinite(amount) || amount <= 0) {
+        return res.status(400).json({ error: 'dateBS, studentId, and positive integer NPR amount are required.' });
+      }
+
+      const canonicalDateYMD = canonicalizeServerBSDateYMD(dateBS);
+      const closingDocIds = Array.from(new Set([canonicalDateYMD, dateBS].filter(Boolean)));
+      const db = resolveServerDb();
+      const reqRef = approvalRequestId ? db.collection('fee_approval_requests').doc(approvalRequestId) : null;
+
+      const txResult = await db.runTransaction(async (tx: any) => {
+        const closingSnaps = await Promise.all(
+          closingDocIds.map((cid) => tx.get(db.collection('daily_cash_closings').doc(cid)))
+        );
+        const reqSnap = reqRef ? await tx.get(reqRef) : null;
+
+        let isClosedOrLocked = false;
+        let lockedStatusLabel = '';
+        for (const cSnap of closingSnaps) {
+          if (cSnap.exists && isServerDailyClosingLocked(cSnap.data())) {
+            isClosedOrLocked = true;
+            lockedStatusLabel = String(cSnap.data()?.status || 'LOCKED').toUpperCase();
+            break;
+          }
+        }
+
+        const requiresOverrideToken = isClosedOrLocked || isBackdated || Boolean(approvalRequestId || approvalToken);
+        if (!requiresOverrideToken) {
+          return {
+            ok: true,
+            status: 200,
+            isClosedOrLocked: false,
+            requiresOverrideToken: false,
+            verifiedApproval: null
+          };
+        }
+
+        if (!reqRef || !approvalToken) {
+          return {
+            ok: false,
+            status: 403,
+            code: 'DAILY_CASH_CLOSED',
+            error: isClosedOrLocked
+              ? `Daily cash register for ${canonicalDateYMD || dateBS} is already ${lockedStatusLabel || 'CLOSED/LOCKED'}. A bound single-use Primary Admin approval token is required before recording or backdating any payment on this date.`
+              : `Backdated payment onto ${canonicalDateYMD || dateBS} requires a bound single-use Primary Admin approval token.`
+          };
+        }
+
+        if (!reqSnap || !reqSnap.exists) {
+          return { ok: false, status: 404, code: 'APPROVAL_NOT_FOUND', error: 'Primary Admin approval request not found.' };
+        }
+
+        const rec = reqSnap.data() as any;
+        const requestedOpType = String(body.operationType || rec.operationType || '').trim().toUpperCase();
+        const allowedClosedDayOps = new Set([
+          'DAILY_CASH_REOPEN_OVERRIDE',
+          'POST_CLOSING_PAYMENT',
+          'BACKDATED_MUTATION'
+        ]);
+        if (!allowedClosedDayOps.has(String(rec.operationType || '').trim().toUpperCase())) {
+          return {
+            ok: false,
+            status: 403,
+            code: 'OPERATION_MISMATCH',
+            error: `Approval token operationType "${rec.operationType}" cannot authorize a closed-day or backdated cash payment.`
+          };
+        }
+
+        const effectiveOpType = allowedClosedDayOps.has(requestedOpType)
+          ? requestedOpType
+          : String(rec.operationType || '').trim().toUpperCase();
+
+        const expectedHash = computeServerApprovalPayloadHash({
+          operationType: effectiveOpType,
+          studentId,
+          amount,
+          targetId,
+          extra
+        });
+
+        const check = validateBoundApprovalConsumption({
+          record: rec,
+          rawToken: approvalToken,
+          operationType: effectiveOpType,
+          studentId,
+          amount,
+          targetId,
+          payloadHash: expectedHash,
+          extra,
+          nowMs: Date.now()
+        });
+
+        if (!check.valid) {
+          if (check.code === 'EXPIRED' && rec.status === 'APPROVED') {
+            tx.set(reqRef, { status: 'EXPIRED', updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+          }
+          return { ok: false, status: 403, code: check.code, error: check.error || 'Primary Admin approval token rejected.' };
+        }
+
+        const nowMs = Date.now();
+        const nowIso = new Date(nowMs).toISOString();
+        tx.set(
+          reqRef,
+          {
+            status: 'CONSUMED',
+            consumedAtMs: nowMs,
+            consumedAtIso: nowIso,
+            consumedByUid: adminUser.uid,
+            consumedByEmail: adminUser.email,
+            consumedForDateBS: canonicalDateYMD || dateBS,
+            consumedForReceiptNo: receiptNo || targetId,
+            updatedAt: FieldValue.serverTimestamp()
+          },
+          { merge: true }
+        );
+
+        return {
+          ok: true,
+          status: 200,
+          isClosedOrLocked,
+          requiresOverrideToken: true,
+          verifiedApproval: {
+            requestId: approvalRequestId,
+            operationType: rec.operationType,
+            studentId: rec.studentId,
+            amount: rec.amount,
+            targetId: rec.targetId,
+            approvedByUid: rec.approvedByUid,
+            approvedByName: rec.approvedByName,
+            consumedAtIso: nowIso
+          }
+        };
+      });
+
+      if (!txResult.ok) {
+        return res.status(txResult.status).json({ error: (txResult as any).error, code: (txResult as any).code });
+      }
+
+      if ((txResult as any).verifiedApproval) {
+        await recordServerAuditLog({
+          actorUid: adminUser.uid,
+          actorEmail: adminUser.email,
+          actorName: adminUser.userData?.fullName || adminUser.email,
+          actorRole: adminUser.role,
+          adminTier: adminUser.adminTier,
+          targetType: 'closed_day_payment_override',
+          targetId: receiptNo || targetId,
+          studentId,
+          action: 'CLOSED_DAY_PAYMENT_OVERRIDE_CONSUMED',
+          category: 'fee_governance',
+          afterState: (txResult as any).verifiedApproval,
+          result: 'SUCCESS',
+          reason: `Single-use Primary Admin approval token consumed for closed-day/backdated payment on ${canonicalDateYMD || dateBS}`,
+          includeLedger: true
+        });
+      }
+
+      return res.json({
+        success: true,
+        isClosedOrLocked: (txResult as any).isClosedOrLocked,
+        requiresOverrideToken: (txResult as any).requiresOverrideToken,
+        verifiedApproval: (txResult as any).verifiedApproval
+      });
+    } catch (err: any) {
+      console.error('[FEE_PAYMENTS] verify-closed-day-override error:', err);
+      return res.status(500).json({ error: 'Failed to verify closed-day payment override.' });
+    }
+  });
+
+  // 3b. Immutable Append-Only Fee Structure Version Publisher (Phase 10 Step 6B Hardened: P2-API-07, NEW-04 Defect C)
+  app.post('/api/fees/structure-versions/publish', rateLimiter(30, 60000), async (req: Request, res: Response) => {
+    try {
+      const adminUser = await requireAdminAuth(req, res);
+      if (!adminUser) return;
+
+      const body = req.body || {};
+      const rawYear = body.academicYear !== undefined && body.academicYear !== null ? String(body.academicYear).trim() : '2083';
+      const cleanYear = rawYear.replace(/[^0-9]/g, '');
+      const yearNum = Number(cleanYear);
+      if (!/^\d{4}$/.test(cleanYear) || yearNum < 2050 || yearNum > 2110) {
+        return res.status(400).json({
+          code: 'INVALID_ACADEMIC_YEAR',
+          error: `Invalid academic year "${rawYear}". Expected a 4-digit BS academic year (e.g. 2083).`
+        });
+      }
+
+      const rawClasses = body.classes && typeof body.classes === 'object' && !Array.isArray(body.classes) ? body.classes : null;
+      if (!rawClasses || Object.keys(rawClasses).length === 0) {
+        return res.status(400).json({
+          code: 'INVALID_CLASSES',
+          error: 'Fee structure classes snapshot is required.'
+        });
+      }
+
+      const rawEffectiveBS = String(body.effectiveFromBS || '').trim();
+      const canonicalEffectiveBS = rawEffectiveBS
+        ? canonicalizeServerBSDateYMD(rawEffectiveBS)
+        : formatBSDateYMD(new Date());
+      if (!canonicalEffectiveBS || !isValidCanonicalBSDateYMD(canonicalEffectiveBS)) {
+        return res.status(400).json({
+          code: 'INVALID_BS_DATE',
+          error: `Invalid effectiveFromBS date "${rawEffectiveBS}". Expected valid BS YYYY-MM-DD (e.g. 2083-01-01) or DD Month YYYY.`
+        });
+      }
+
+      const feeStructureSettings =
+        body.feeStructureSettings && typeof body.feeStructureSettings === 'object' && !Array.isArray(body.feeStructureSettings)
+          ? body.feeStructureSettings
+          : null;
+
+      const rawIdempotencyKey = String(body.idempotencyKey || body.clientRequestId || '').trim();
+      const cleanIdempotencyKey = rawIdempotencyKey ? rawIdempotencyKey.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 80) : '';
+      if (rawIdempotencyKey && !cleanIdempotencyKey) {
+        return res.status(400).json({
+          code: 'INVALID_IDEMPOTENCY_KEY',
+          error: 'Invalid idempotencyKey format.'
+        });
+      }
+
+      const approvalRequestId = String(body.approvalRequestId || body.requestId || '').trim();
+      const approvalToken = String(body.approvalToken || '').trim();
+      if (approvalRequestId && approvalRequestId.includes('/')) {
+        return res.status(400).json({
+          code: 'INVALID_APPROVAL_REQUEST_ID',
+          error: 'Invalid approvalRequestId format.'
+        });
+      }
+
+      const parseStrictOptionalFeeInt = (rawVal: unknown, fieldLabel: string): { ok: boolean; value: number; error?: string } => {
+        if (rawVal === undefined || rawVal === null || String(rawVal).trim() === '') {
+          return { ok: true, value: 0 };
+        }
+        if (!isStrictNonNegativeWholeNPR(rawVal)) {
+          return {
+            ok: false,
+            value: 0,
+            error: `Invalid fee amount "${String(rawVal)}" for ${fieldLabel}. Fee rates must be non-negative whole integer NPR.`
+          };
+        }
+        return { ok: true, value: Number(String(rawVal).trim()) };
+      };
+
+      const normalizedClasses: Record<string, Record<string, any>> = {};
+      for (const [clsName, raw] of Object.entries<any>(rawClasses)) {
+        const cleanCls = String(clsName || raw?.className || '').trim();
+        if (!cleanCls || !raw || typeof raw !== 'object' || Array.isArray(raw)) {
+          return res.status(400).json({
+            code: 'INVALID_CLASSES',
+            error: `Invalid class fee snapshot entry for "${clsName}".`
+          });
+        }
+
+        const otherFees: Record<string, number> = {};
+        if (raw.otherFees !== undefined && raw.otherFees !== null) {
+          if (typeof raw.otherFees !== 'object' || Array.isArray(raw.otherFees)) {
+            return res.status(400).json({
+              code: 'INVALID_CLASSES',
+              error: `Invalid otherFees map for "${cleanCls}".`
+            });
+          }
+          for (const [k, v] of Object.entries(raw.otherFees)) {
+            const parsedOther = parseStrictOptionalFeeInt(v, `${cleanCls}.otherFees.${k}`);
+            if (!parsedOther.ok) {
+              return res.status(400).json({ code: 'INVALID_WHOLE_NPR_INTEGER', error: parsedOther.error });
+            }
+            otherFees[k] = parsedOther.value;
+          }
+        }
+
+        const tuitionSource = raw.tuitionFee ?? raw.monthlyTuition ?? raw.tuition;
+        const parsedFields = {
+          tuitionFee: parseStrictOptionalFeeInt(tuitionSource, `${cleanCls}.tuitionFee`),
+          admissionFee: parseStrictOptionalFeeInt(raw.admissionFee, `${cleanCls}.admissionFee`),
+          annualFee: parseStrictOptionalFeeInt(raw.annualFee, `${cleanCls}.annualFee`),
+          examFee: parseStrictOptionalFeeInt(raw.examFee, `${cleanCls}.examFee`),
+          computerFee: parseStrictOptionalFeeInt(raw.computerFee, `${cleanCls}.computerFee`),
+          labFee: parseStrictOptionalFeeInt(raw.labFee, `${cleanCls}.labFee`),
+          libraryFee: parseStrictOptionalFeeInt(raw.libraryFee, `${cleanCls}.libraryFee`),
+          transportFee: parseStrictOptionalFeeInt(raw.transportFee, `${cleanCls}.transportFee`)
+        };
+
+        for (const parsed of Object.values(parsedFields)) {
+          if (!parsed.ok) {
+            return res.status(400).json({ code: 'INVALID_WHOLE_NPR_INTEGER', error: parsed.error });
+          }
+        }
+
+        normalizedClasses[cleanCls] = {
+          className: cleanCls,
+          tuitionFee: parsedFields.tuitionFee.value,
+          admissionFee: parsedFields.admissionFee.value,
+          annualFee: parsedFields.annualFee.value,
+          examFee: parsedFields.examFee.value,
+          computerFee: parsedFields.computerFee.value,
+          labFee: parsedFields.labFee.value,
+          libraryFee: parsedFields.libraryFee.value,
+          transportFee: parsedFields.transportFee.value,
+          otherFees
+        };
+      }
+
+      if (Object.keys(normalizedClasses).length === 0) {
+        return res.status(400).json({
+          code: 'INVALID_CLASSES',
+          error: 'At least one valid class fee snapshot is required.'
+        });
+      }
+
+      const liveStructurePayloadHash = computeFeeStructurePayloadHash({
+        academicYear: cleanYear,
+        effectiveFromBS: canonicalEffectiveBS,
+        classes: normalizedClasses,
+        feeStructureSettings
+      });
+
+      const db = resolveServerDb();
+      const seqRef = db.collection('document_sequences').doc(`FEE_STRUCT_VER_${cleanYear}`);
+
+      // One-time pre-tx bootstrap scan ONLY if sequence counter does not exist yet
+      const seqPreSnap = await seqRef.get();
+      let bootstrapMaxVer = 0;
+      if (!seqPreSnap.exists) {
+        const existingSnap = await db.collection('fee_structure_versions').where('academicYear', '==', cleanYear).get();
+        existingSnap.docs.forEach((d: any) => {
+          const vNum = Number(d.data()?.versionNumber || 0);
+          if (vNum > bootstrapMaxVer) bootstrapMaxVer = vNum;
+        });
+      }
+
+      const reqRef = approvalRequestId ? db.collection('fee_approval_requests').doc(approvalRequestId) : null;
+      const idemLockRef = cleanIdempotencyKey ? db.collection('fee_structure_publish_locks').doc(cleanIdempotencyKey) : null;
+
+      const txRes = await db.runTransaction(async (tx) => {
+        // Strict Firestore transaction ordering: ALL reads before ANY writes
+        const [seqSnap, reqSnap, idemSnap] = await Promise.all([
+          tx.get(seqRef),
+          reqRef ? tx.get(reqRef) : Promise.resolve(null),
+          idemLockRef ? tx.get(idemLockRef) : Promise.resolve(null)
+        ]);
+
+        if (idemSnap && idemSnap.exists) {
+          return {
+            ok: false,
+            status: 409,
+            code: 'DUPLICATE_PUBLISH',
+            error: `Duplicate fee structure publish request (idempotencyKey "${cleanIdempotencyKey}" already committed as ${(idemSnap.data() as any)?.versionTag || 'published'}).`
+          };
+        }
+
+        const seqLast = seqSnap.exists ? Number(seqSnap.data()?.lastVersionNumber || 0) : 0;
+        const prevVersionNum = Math.max(bootstrapMaxVer, seqLast);
+        const prevVersionTag = prevVersionNum > 0 ? `${cleanYear}_v${prevVersionNum}` : null;
+        const prevVersionRef = prevVersionTag ? db.collection('fee_structure_versions').doc(prevVersionTag) : null;
+        const nextVersionNumber = prevVersionNum + 1;
+        const versionTag = `${cleanYear}_v${nextVersionNumber}`;
+        const versionRef = db.collection('fee_structure_versions').doc(versionTag);
+
+        // Read previous version + target version inside tx before any writes
+        const [prevSnap, existingTarget] = await Promise.all([
+          prevVersionRef ? tx.get(prevVersionRef) : Promise.resolve(null),
+          tx.get(versionRef)
+        ]);
+        if (existingTarget.exists) {
+          return {
+            ok: false,
+            status: 409,
+            code: 'VERSION_ALREADY_EXISTS',
+            error: `Version ${versionTag} already exists and is immutable.`
+          };
+        }
+
+        // Unconditional server-side Primary Admin governance (NO test-mode or unconfigured-PIN bypass):
+        // - Non-Primary Admins MUST present a valid bound single-use FEE_STRUCTURE_UPDATE token.
+        // - Primary Admins may publish directly, OR if they supply approval credentials they are strictly validated & consumed.
+        const hasTokenCredentials = Boolean(approvalRequestId || approvalToken);
+        const requiresTokenValidation = adminUser.adminTier !== 'primary' || hasTokenCredentials;
+
+        let verifiedApprovalByName = '';
+        let verifiedApprovalByUid = '';
+        if (requiresTokenValidation) {
+          if (!reqRef || !approvalToken) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'PRIMARY_APPROVAL_REQUIRED',
+              suggestedTargetId: versionTag,
+              academicYear: cleanYear,
+              nextVersionNumber,
+              versionTag,
+              effectiveFromBS: canonicalEffectiveBS,
+              structurePayloadHash: liveStructurePayloadHash,
+              error: 'Only Primary Admin (or an Admin with a bound single-use Primary Admin FEE_STRUCTURE_UPDATE approval token) may publish a new fee structure version.'
+            };
+          }
+          if (!reqSnap || !reqSnap.exists) {
+            return {
+              ok: false,
+              status: 404,
+              code: 'APPROVAL_NOT_FOUND',
+              error: 'Primary Admin approval request not found.'
+            };
+          }
+          const rec = reqSnap.data() as any;
+          const opType = String(rec.operationType || '').trim().toUpperCase();
+          if (opType !== 'FEE_STRUCTURE_UPDATE') {
+            return {
+              ok: false,
+              status: 403,
+              code: 'OPERATION_MISMATCH',
+              error: `Approval token operationType "${rec.operationType}" cannot authorize a fee structure version publication. Exact FEE_STRUCTURE_UPDATE approval is required.`
+            };
+          }
+
+          // Institutional fee structure publish must not be bound to a student or non-zero monetary amount
+          if (String(rec.studentId || '').trim() !== '') {
+            return {
+              ok: false,
+              status: 403,
+              code: 'STUDENT_MISMATCH',
+              error: 'FEE_STRUCTURE_UPDATE approval token cannot be bound to a specific student.'
+            };
+          }
+          if (Math.round(Number(rec.amount || 0)) !== 0) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'AMOUNT_MISMATCH',
+              error: 'FEE_STRUCTURE_UPDATE approval token must have bound amount 0.'
+            };
+          }
+
+          // Exact version target binding (prevents reusing a v1 approval against v2 or another academic year)
+          const recTargetId = String(rec.targetId || '').trim();
+          const clientTargetId = body.targetId !== undefined && body.targetId !== null ? String(body.targetId).trim() : '';
+          if (recTargetId !== versionTag || (clientTargetId && clientTargetId !== versionTag)) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'TARGET_MISMATCH',
+              suggestedTargetId: versionTag,
+              versionTag,
+              structurePayloadHash: liveStructurePayloadHash,
+              error: `Approval token targetId "${recTargetId || 'empty'}" does not match exact target version "${versionTag}".`
+            };
+          }
+
+          // Strict canonical payload binding (prevents modifying fee rates/effective date/academic year after approval)
+          const recExtra = rec.extra && typeof rec.extra === 'object' && !Array.isArray(rec.extra) ? rec.extra : {};
+          const boundStructureHash = typeof recExtra.structurePayloadHash === 'string' ? recExtra.structurePayloadHash.trim() : '';
+          if (!boundStructureHash || boundStructureHash !== liveStructurePayloadHash) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'PAYLOAD_TAMPERED',
+              suggestedTargetId: versionTag,
+              versionTag,
+              structurePayloadHash: liveStructurePayloadHash,
+              error: 'Approval payload hash mismatch. Fee structure rates or effective date differ from the Primary Admin approved payload.'
+            };
+          }
+          if (recExtra.academicYear !== undefined && String(recExtra.academicYear).trim() !== cleanYear) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'PAYLOAD_TAMPERED',
+              error: `Approval academicYear ("${String(recExtra.academicYear)}") does not match "${cleanYear}".`
+            };
+          }
+          if (
+            recExtra.effectiveFromBS !== undefined &&
+            canonicalizeServerBSDateYMD(String(recExtra.effectiveFromBS)) !== canonicalEffectiveBS
+          ) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'PAYLOAD_TAMPERED',
+              error: `Approval effectiveFromBS ("${String(recExtra.effectiveFromBS)}") does not match "${canonicalEffectiveBS}".`
+            };
+          }
+          if (recExtra.versionTag !== undefined && String(recExtra.versionTag).trim() !== versionTag) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'TARGET_MISMATCH',
+              error: `Approval versionTag ("${String(recExtra.versionTag)}") does not match "${versionTag}".`
+            };
+          }
+
+          const expectedHash = computeServerApprovalPayloadHash({
+            operationType: 'FEE_STRUCTURE_UPDATE',
+            studentId: '',
+            amount: 0,
+            targetId: versionTag,
+            extra: recExtra
+          });
+          const check = validateBoundApprovalConsumption({
+            record: rec,
+            rawToken: approvalToken,
+            operationType: 'FEE_STRUCTURE_UPDATE',
+            studentId: '',
+            amount: 0,
+            targetId: versionTag,
+            payloadHash: expectedHash,
+            extra: recExtra,
+            nowMs: Date.now()
+          });
+          if (!check.valid) {
+            if (check.code === 'EXPIRED' && String(rec.status || '').toUpperCase() === 'APPROVED') {
+              tx.set(reqRef, { status: 'EXPIRED', updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+            }
+            return {
+              ok: false,
+              status: 403,
+              code: check.code,
+              error: check.error || 'Primary Admin approval token rejected.'
+            };
+          }
+
+          const nowMs = Date.now();
+          tx.set(
+            reqRef,
+            {
+              status: 'CONSUMED',
+              consumedAtMs: nowMs,
+              consumedAtIso: new Date(nowMs).toISOString(),
+              consumedByUid: adminUser.uid,
+              consumedByEmail: adminUser.email,
+              executedVersionTag: versionTag,
+              structurePayloadHash: liveStructurePayloadHash,
+              updatedAt: FieldValue.serverTimestamp()
+            },
+            { merge: true }
+          );
+          verifiedApprovalByName = String(rec.approvedByName || '');
+          verifiedApprovalByUid = String(rec.approvedByUid || '');
+        }
+
+        const latestExistingDoc = prevSnap && prevSnap.exists ? ({ id: prevSnap.id, ...(prevSnap.data() || {}) } as Record<string, any>) : null;
+        const prevClasses: Record<string, any> = latestExistingDoc?.classes || {};
+        const numericFields = ['tuitionFee', 'admissionFee', 'annualFee', 'examFee', 'computerFee', 'labFee', 'libraryFee', 'transportFee'];
+        const allKeys = Array.from(new Set([...Object.keys(prevClasses), ...Object.keys(normalizedClasses)])).sort();
+        const diffSummary: Array<{ className: string; field: string; previousValue: number; newValue: number }> = [];
+        for (const cls of allKeys) {
+          const p = prevClasses[cls];
+          const n = normalizedClasses[cls];
+          for (const f of numericFields) {
+            const pVal = Math.round(Number(p ? p[f] : 0)) || 0;
+            const nVal = Math.round(Number(n ? n[f] : 0)) || 0;
+            if (pVal !== nVal) {
+              diffSummary.push({ className: cls, field: f, previousValue: pVal, newValue: nVal });
+            }
+          }
+        }
+
+        const nowIso = new Date().toISOString();
+        const versionRecord = {
+          id: versionTag,
+          academicYear: cleanYear,
+          versionNumber: nextVersionNumber,
+          versionTag,
+          previousVersionId: prevVersionTag,
+          supersededBy: null,
+          effectiveFromBS: canonicalEffectiveBS,
+          effectiveFromIso: nowIso,
+          status: 'ACTIVE',
+          classes: normalizedClasses,
+          structurePayloadHash: liveStructurePayloadHash,
+          diffSummary,
+          changeReason: String(body.changeReason || 'Fee structure updated').trim().slice(0, 400),
+          approvedByName: String(verifiedApprovalByName || adminUser.userData?.fullName || adminUser.email || 'Administrator').trim(),
+          approvedByEmail: String(adminUser.email || ''),
+          approvedByUid: verifiedApprovalByUid || adminUser.uid,
+          publishedByUid: adminUser.uid,
+          publishedByEmail: String(adminUser.email || ''),
+          approvalRequestId: requiresTokenValidation ? approvalRequestId : '',
+          createdAtIso: nowIso
+        };
+
+        // Append-only write: NEVER mutate previous fee_structure_versions documents
+        tx.set(versionRef, {
+          ...versionRecord,
+          createdAt: FieldValue.serverTimestamp()
+        });
+        tx.set(seqRef, {
+          academicYear: cleanYear,
+          lastVersionNumber: nextVersionNumber,
+          lastVersionTag: versionTag,
+          updatedAtIso: nowIso,
+          updatedAt: FieldValue.serverTimestamp()
+        }, { merge: true });
+
+        if (idemLockRef) {
+          tx.set(idemLockRef, {
+            idempotencyKey: cleanIdempotencyKey,
+            versionTag,
+            academicYear: cleanYear,
+            structurePayloadHash: liveStructurePayloadHash,
+            publishedByUid: adminUser.uid,
+            createdAtIso: nowIso,
+            createdAt: FieldValue.serverTimestamp()
+          });
+        }
+
+        // Atomically sync live settings/fee_structure catalog in the SAME transaction when provided
+        if (feeStructureSettings) {
+          const liveRef = db.collection('settings').doc('fee_structure');
+          tx.set(liveRef, {
+            ...feeStructureSettings,
+            activeVersionTag: versionTag,
+            activeEffectiveFromBS: canonicalEffectiveBS,
+            structurePayloadHash: liveStructurePayloadHash,
+            updatedAtIso: nowIso,
+            updatedAt: FieldValue.serverTimestamp(),
+            updatedByUid: adminUser.uid
+          });
+        }
+
+        return { ok: true, status: 201, version: versionRecord, prevTag: prevVersionTag || 'NONE' };
+      });
+
+      if (!txRes.ok) {
+        const failRes = txRes as any;
+        return res.status(failRes.status).json({
+          error: failRes.error,
+          code: failRes.code,
+          ...(failRes.suggestedTargetId ? { suggestedTargetId: failRes.suggestedTargetId } : {}),
+          ...(failRes.academicYear ? { academicYear: failRes.academicYear } : {}),
+          ...(failRes.nextVersionNumber ? { nextVersionNumber: failRes.nextVersionNumber } : {}),
+          ...(failRes.versionTag ? { versionTag: failRes.versionTag } : {}),
+          ...(failRes.effectiveFromBS ? { effectiveFromBS: failRes.effectiveFromBS } : {}),
+          ...(failRes.structurePayloadHash ? { structurePayloadHash: failRes.structurePayloadHash } : {})
+        });
+      }
+
+      const published = (txRes as any).version;
+      await recordServerAuditLog({
+        actorUid: adminUser.uid,
+        actorEmail: adminUser.email,
+        actorName: adminUser.userData?.fullName || adminUser.email,
+        actorRole: adminUser.role,
+        adminTier: adminUser.adminTier,
+        targetType: 'fee_structure_version',
+        targetId: published.id,
+        academicYear: cleanYear,
+        action: 'FEE_STRUCTURE_VERSION_PUBLISHED',
+        category: 'fee_structure',
+        previousValue: (txRes as any).prevTag,
+        newValue: published.versionTag,
+        afterState: {
+          versionTag: published.versionTag,
+          effectiveFromBS: published.effectiveFromBS,
+          structurePayloadHash: published.structurePayloadHash,
+          approvalRequestId: published.approvalRequestId || null,
+          diffCount: published.diffSummary.length,
+          syncedLiveCatalog: Boolean(feeStructureSettings)
+        },
+        result: 'SUCCESS',
+        reason: published.changeReason,
+        includeLedger: true
+      });
+
+      return res.status(201).json({ success: true, version: published });
+    } catch (err: any) {
+      console.error('[FEE_STRUCTURE_VERSION] publish error:', err);
+      return res.status(500).json({ error: 'Failed to publish immutable fee structure version.' });
+    }
+  });
+
+  // 3c. Server-Enforced Scholarship / Concession & Discount Application (FIX-06: configurable threshold + bound Primary Admin token)
+  app.post('/api/fees/concessions/apply', rateLimiter(40, 60000), async (req: Request, res: Response) => {
+    try {
+      const adminUser = await requireAdminAuth(req, res);
+      if (!adminUser) return;
+
+      const body = req.body || {};
+      const studentUid = String(body.studentUid || '').trim();
+      const scholarshipStatus = String(body.scholarshipStatus || 'Not Provided').trim();
+      const rawScholarshipAmount = scholarshipStatus === 'Provided' ? Math.max(0, Math.round(Number(body.scholarshipAmount || 0))) : 0;
+      const scholarshipReason = String(body.scholarshipReason || '').trim().slice(0, 300);
+      const scholarshipStartMonth = String(body.scholarshipStartMonth || '').trim().slice(0, 40);
+      const scholarshipEndMonth = String(body.scholarshipEndMonth || '').trim().slice(0, 40);
+      const rawDiscount = body.discount && typeof body.discount === 'object' && !Array.isArray(body.discount)
+        ? body.discount
+        : null;
+      const approvalRequestId = String(body.approvalRequestId || '').trim();
+      const approvalToken = String(body.approvalToken || '').trim();
+
+      if (!studentUid || !/^[a-zA-Z0-9_-]{3,128}$/.test(studentUid)) {
+        return res.status(400).json({ error: 'Valid studentUid is required.' });
+      }
+      if (!['Provided', 'Not Provided'].includes(scholarshipStatus)) {
+        return res.status(400).json({ error: 'Invalid scholarshipStatus.' });
+      }
+      if (rawDiscount) {
+        const dVal = Number(rawDiscount.value);
+        const dValueType = String(rawDiscount.valueType || '');
+        if (!Number.isFinite(dVal) || dVal < 0 || (dValueType === 'Percentage' && dVal > 100)) {
+          return res.status(400).json({ error: 'Invalid discount value.' });
+        }
+      }
+
+      const db = resolveServerDb();
+      const policySnap = await db.collection('settings').doc('fee_policy').get();
+      const policy = { ...DEFAULT_SERVER_FEE_POLICY, ...(policySnap.exists ? policySnap.data() : {}) };
+      const threshold = Math.max(0, Math.round(Number(policy.concessionApprovalThreshold ?? 500)));
+
+      const userRef = db.collection('users').doc(studentUid);
+      const reqRef = approvalRequestId ? db.collection('fee_approval_requests').doc(approvalRequestId) : null;
+
+      const txOutcome = await db.runTransaction(async (tx) => {
+        const [userSnap, reqSnap] = await Promise.all([
+          tx.get(userRef),
+          reqRef ? tx.get(reqRef) : Promise.resolve(null)
+        ]);
+        if (!userSnap.exists) {
+          return { ok: false, status: 404, error: 'Student account not found.' };
+        }
+        const userData = userSnap.data() || {};
+        if (String(userData.role || '').toLowerCase() !== 'student') {
+          return { ok: false, status: 400, error: 'Concessions can only be applied to student accounts.' };
+        }
+
+        let discountEffectiveNPR = 0;
+        let normalizedDiscount: Record<string, any> | null = null;
+        if (rawDiscount) {
+          const dType = String(rawDiscount.type || 'Custom').trim().slice(0, 80);
+          const dValueType = String(rawDiscount.valueType || 'Fixed').trim();
+          const dValue = Math.round(Number(rawDiscount.value || 0));
+          const studentBaseTuition = Math.round(Number(userData.monthlyFee || 0));
+          discountEffectiveNPR = dValueType === 'Percentage'
+            ? (studentBaseTuition > 0 ? Math.round((studentBaseTuition * dValue) / 100) : rawScholarshipAmount)
+            : dValue;
+          normalizedDiscount = {
+            type: dType,
+            valueType: dValueType,
+            value: dValue,
+            effectiveNPR: discountEffectiveNPR,
+            updatedAt: new Date().toISOString()
+          };
+        }
+
+        const effectiveAmount = Math.max(rawScholarshipAmount, discountEffectiveNPR);
+        const effectiveStatus = (scholarshipStatus === 'Provided' || effectiveAmount > 0) ? 'Provided' : 'Not Provided';
+        const requiresPrimaryApproval = effectiveStatus === 'Provided' && effectiveAmount > threshold;
+
+        let verifiedApproval: any = null;
+        if (requiresPrimaryApproval) {
+          if (!reqRef || !reqSnap || !approvalToken) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'PRIMARY_APPROVAL_REQUIRED',
+              error: `Concession of NPR ${effectiveAmount.toLocaleString()} exceeds threshold (NPR ${threshold.toLocaleString()}). A bound Primary Admin approval token is required.`
+            };
+          }
+          if (!reqSnap.exists) {
+            return { ok: false, status: 404, code: 'APPROVAL_NOT_FOUND', error: 'Primary Admin approval request not found.' };
+          }
+          const rec = reqSnap.data() as any;
+          const expectedHash = computeServerApprovalPayloadHash({
+            operationType: 'CONCESSION_ABOVE_THRESHOLD',
+            studentId: studentUid,
+            amount: effectiveAmount,
+            targetId: studentUid,
+            extra: {}
+          });
+          const check = validateBoundApprovalConsumption({
+            record: rec,
+            rawToken: approvalToken,
+            operationType: 'CONCESSION_ABOVE_THRESHOLD',
+            studentId: studentUid,
+            amount: effectiveAmount,
+            targetId: studentUid,
+            payloadHash: expectedHash,
+            nowMs: Date.now()
+          });
+          if (!check.valid) {
+            if (check.code === 'EXPIRED' && rec.status === 'APPROVED') {
+              tx.set(reqRef, { status: 'EXPIRED', updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+            }
+            return { ok: false, status: 403, code: check.code, error: check.error || 'Primary Admin approval token rejected.' };
+          }
+
+          const nowMs = Date.now();
+          const nowIso = new Date(nowMs).toISOString();
+          tx.set(reqRef, {
+            status: 'EXECUTED',
+            consumedAtMs: nowMs,
+            consumedAtIso: nowIso,
+            consumedByUid: adminUser.uid,
+            consumedByEmail: adminUser.email,
+            updatedAt: FieldValue.serverTimestamp()
+          }, { merge: true });
+
+          verifiedApproval = {
+            requestId: approvalRequestId,
+            approvedByUid: rec.approvedByUid,
+            approvedByName: rec.approvedByName,
+            consumedAtIso: nowIso
+          };
+        }
+
+        const updateFields: Record<string, any> = {
+          scholarshipStatus: effectiveStatus,
+          scholarshipAmount: effectiveAmount,
+          tuitionScholarshipNPR: effectiveAmount,
+          scholarshipDescription: effectiveStatus === 'Provided' ? scholarshipReason : '',
+          scholarshipReason: effectiveStatus === 'Provided' ? scholarshipReason : '',
+          scholarshipStartMonth: effectiveStatus === 'Provided' ? scholarshipStartMonth : '',
+          scholarshipEndMonth: effectiveStatus === 'Provided' ? scholarshipEndMonth : '',
+          scholarshipUpdatedAtIso: new Date().toISOString(),
+          scholarshipUpdatedByUid: adminUser.uid,
+          updatedAt: FieldValue.serverTimestamp()
+        };
+        if (normalizedDiscount) {
+          updateFields.discount = normalizedDiscount;
+        }
+        if (verifiedApproval) {
+          updateFields.scholarshipApprovalRequestId = verifiedApproval.requestId;
+          updateFields.scholarshipApprovedByUid = verifiedApproval.approvedByUid;
+        }
+        tx.set(userRef, updateFields, { merge: true });
+
+        return {
+          ok: true,
+          status: 200,
+          studentName: String(userData.fullName || userData.name || 'Student'),
+          previousAmount: Math.round(Number(userData.scholarshipAmount || 0)),
+          previousStatus: String(userData.scholarshipStatus || 'Not Provided'),
+          effectiveStatus,
+          effectiveAmount,
+          requiresPrimaryApproval,
+          verifiedApproval
+        };
+      });
+
+      if (!txOutcome.ok) {
+        return res.status(txOutcome.status).json({ error: (txOutcome as any).error, code: (txOutcome as any).code });
+      }
+
+      await recordServerAuditLog({
+        actorUid: adminUser.uid,
+        actorEmail: adminUser.email,
+        actorName: adminUser.userData?.fullName || adminUser.email,
+        actorRole: adminUser.role,
+        adminTier: adminUser.adminTier,
+        targetType: 'student_concession',
+        targetUid: studentUid,
+        targetId: studentUid,
+        studentUid,
+        studentName: (txOutcome as any).studentName,
+        action: (txOutcome as any).requiresPrimaryApproval ? 'CONCESSION_ABOVE_THRESHOLD_APPLIED' : 'CONCESSION_APPLIED',
+        category: 'fee_governance',
+        previousValue: `${(txOutcome as any).previousStatus} (NPR ${(txOutcome as any).previousAmount})`,
+        newValue: `${(txOutcome as any).effectiveStatus} (NPR ${(txOutcome as any).effectiveAmount})`,
+        afterState: {
+          scholarshipStatus: (txOutcome as any).effectiveStatus,
+          scholarshipAmount: (txOutcome as any).effectiveAmount,
+          threshold,
+          verifiedApproval: (txOutcome as any).verifiedApproval
+        },
+        result: 'SUCCESS',
+        reason: scholarshipReason || 'Student scholarship / concession updated',
+        includeLedger: true
+      });
+
+      return res.json({
+        success: true,
+        studentUid,
+        scholarshipStatus: (txOutcome as any).effectiveStatus,
+        scholarshipAmount: (txOutcome as any).effectiveAmount,
+        requiresPrimaryApproval: (txOutcome as any).requiresPrimaryApproval,
+        verifiedApproval: (txOutcome as any).verifiedApproval
+      });
+    } catch (err: any) {
+      console.error('[FEE_CONCESSION] apply error:', err);
+      return res.status(500).json({ error: 'Failed to apply student scholarship/concession.' });
+    }
+  });
+
+  // 3d. Server-Enforced Payment Refund Execution (Phase 10 Step 6A Hardened: NEW-03, P2-API-08)
+  app.post('/api/fees/refunds/execute', rateLimiter(30, 60000), async (req: Request, res: Response) => {
+    try {
+      const adminUser = await requireAdminAuth(req, res);
+      if (!adminUser) return;
+
+      const body = req.body || {};
+
+      // Enforce strict cash-only policy (no QR, eSewa, Khalti, Fonepay, bank, or cheque refunds)
+      const rawMethod = body.method ?? body.paymentMethod;
+      if (!isCashOnlyMethodAllowed(rawMethod)) {
+        return res.status(400).json({
+          code: 'CASH_ONLY_POLICY_VIOLATION',
+          error: `Refund method "${String(rawMethod)}" is not allowed. Shikshantar Academy processes physical cash refunds only.`
+        });
+      }
+
+      const transactionId = String(body.transactionId || '').trim();
+      const approvalRequestId = String(body.approvalRequestId || '').trim();
+      const approvalToken = String(body.approvalToken || '').trim();
+      const reason = String(body.reason || '').trim().slice(0, 400);
+
+      if (!transactionId || !approvalRequestId || !approvalToken) {
+        return res.status(400).json({
+          code: 'PRIMARY_APPROVAL_REQUIRED',
+          error: 'transactionId, approvalRequestId, and Primary Admin approvalToken are strictly required for refunds.'
+        });
+      }
+      if (transactionId.includes('/')) {
+        return res.status(400).json({ code: 'INVALID_TRANSACTION_ID', error: 'Invalid transactionId format.' });
+      }
+      if (approvalRequestId.includes('/')) {
+        return res.status(400).json({ code: 'INVALID_APPROVAL_REQUEST_ID', error: 'Invalid approvalRequestId format.' });
+      }
+
+      const rawIdempotencyKey = String(body.idempotencyKey || body.clientRequestId || '').trim();
+      const cleanIdempotencyKey = rawIdempotencyKey ? rawIdempotencyKey.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 80) : '';
+      if (rawIdempotencyKey && !cleanIdempotencyKey) {
+        return res.status(400).json({ code: 'INVALID_IDEMPOTENCY_KEY', error: 'Invalid idempotencyKey format.' });
+      }
+
+      // Strict whole-integer NPR validation for client-supplied amount / refundAmount
+      const hasBodyAmount = body.amount !== undefined && body.amount !== null && String(body.amount).trim() !== '';
+      const hasBodyRefundAmount = body.refundAmount !== undefined && body.refundAmount !== null && String(body.refundAmount).trim() !== '';
+      if (hasBodyAmount && !isStrictPositiveWholeNPR(body.amount)) {
+        return res.status(400).json({
+          code: 'INVALID_WHOLE_NPR_INTEGER',
+          error: `Invalid refund amount "${String(body.amount)}". Refund amounts must be strictly positive whole integer NPR.`
+        });
+      }
+      if (hasBodyRefundAmount && !isStrictPositiveWholeNPR(body.refundAmount)) {
+        return res.status(400).json({
+          code: 'INVALID_WHOLE_NPR_INTEGER',
+          error: `Invalid refundAmount "${String(body.refundAmount)}". Refund amounts must be strictly positive whole integer NPR.`
+        });
+      }
+      const parsedAmount = hasBodyAmount ? Number(String(body.amount).trim()) : null;
+      const parsedRefundAmount = hasBodyRefundAmount ? Number(String(body.refundAmount).trim()) : null;
+      if (parsedAmount !== null && parsedRefundAmount !== null && parsedAmount !== parsedRefundAmount) {
+        return res.status(400).json({
+          code: 'INVALID_AMOUNT',
+          error: 'Conflicting amount and refundAmount fields provided.'
+        });
+      }
+      const clientAmount = parsedAmount ?? parsedRefundAmount;
+      const hasClientAmount = clientAmount !== null;
+
+      // Strict canonical BS date validation + no-future-date check for explicit refund date
+      const explicitRefundDateBS = String(body.dateBS || '').trim();
+      const canonicalExplicitDateBS = explicitRefundDateBS ? canonicalizeServerBSDateYMD(explicitRefundDateBS) : '';
+      const nowDate = new Date();
+      const todayBsDateYMD = formatBSDateYMD(nowDate);
+      const todayBsDateFormatted = formatBSDate(nowDate);
+
+      if (explicitRefundDateBS) {
+        if (!isValidCanonicalBSDateYMD(canonicalExplicitDateBS)) {
+          return res.status(400).json({
+            code: 'INVALID_BS_DATE',
+            error: `Invalid refund BS date "${explicitRefundDateBS}". Expected valid BS YYYY-MM-DD (e.g. 2083-01-15) or DD Month YYYY.`
+          });
+        }
+        if (todayBsDateYMD && /^\d{4}-\d{2}-\d{2}$/.test(todayBsDateYMD) && canonicalExplicitDateBS > todayBsDateYMD) {
+          return res.status(400).json({
+            code: 'FUTURE_DATE_NOT_ALLOWED',
+            error: `Cannot post refund cash outflow for future BS date ${canonicalExplicitDateBS} (today is ${todayBsDateYMD}).`
+          });
+        }
+      }
+
+      const db = resolveServerDb();
+      const targetTxSnap = await db.collection('transactions').doc(transactionId).get();
+      if (!targetTxSnap.exists) {
+        return res.status(404).json({ code: 'TRANSACTION_NOT_FOUND', error: `Transaction ${transactionId} not found.` });
+      }
+      const targetTx = targetTxSnap.data() || {};
+      if (String(targetTx.status || '').toUpperCase() === 'REFUNDED') {
+        return res.status(409).json({ code: 'ALREADY_REFUNDED', error: `Transaction ${transactionId} is already REFUNDED.` });
+      }
+      if (['CANCELLED', 'VOID', 'VOIDED'].includes(String(targetTx.status || '').toUpperCase())) {
+        return res.status(409).json({ code: 'ALREADY_CANCELLED', error: `Transaction ${transactionId} is already ${targetTx.status}.` });
+      }
+
+      const paymentGroupId = String(targetTx.paymentGroupId || body.paymentGroupId || '').trim();
+      const receiptNo = String(targetTx.receipt || targetTx.receiptNo || '').trim();
+
+      const txIdsSet = new Set<string>([transactionId]);
+      if (paymentGroupId) {
+        const gSnap = await db.collection('transactions').where('paymentGroupId', '==', paymentGroupId).get();
+        gSnap.docs.forEach((d: any) => txIdsSet.add(d.id));
+      } else if (receiptNo) {
+        const rSnap = await db.collection('transactions').where('receipt', '==', receiptNo).get();
+        rSnap.docs.forEach((d: any) => txIdsSet.add(d.id));
+      }
+      const allTxIds = Array.from(txIdsSet).sort();
+
+      const feeIdsSet = new Set<string>();
+      const remitIdsSet = new Set<string>();
+      const advCreatedIdsSet = new Set<string>();
+      const advConsumedMap = new Map<string, number>();
+
+      for (const tid of allTxIds) {
+        const [fSnap, rByTxSnap, aSnap] = await Promise.all([
+          db.collection('studentFees').where('transactionId', '==', tid).get(),
+          db.collection('remitBills').where('transactionId', '==', tid).get(),
+          db.collection('student_advances').where('sourceTransactionId', '==', tid).get()
+        ]);
+        fSnap.docs.forEach((d: any) => feeIdsSet.add(d.id));
+        rByTxSnap.docs.forEach((d: any) => remitIdsSet.add(d.id));
+        aSnap.docs.forEach((d: any) => advCreatedIdsSet.add(d.id));
+      }
+      if (paymentGroupId) {
+        const [agSnap, rbGroupSnap] = await Promise.all([
+          db.collection('student_advances').where('paymentGroupId', '==', paymentGroupId).get(),
+          db.collection('remitBills').where('paymentGroupId', '==', paymentGroupId).get()
+        ]);
+        agSnap.docs.forEach((d: any) => advCreatedIdsSet.add(d.id));
+        rbGroupSnap.docs.forEach((d: any) => remitIdsSet.add(d.id));
+      }
+
+      const preTxDocs = await Promise.all(allTxIds.map((id) => db.collection('transactions').doc(id).get()));
+      let primaryStudentId = String(targetTx.studentId || '').trim();
+
+      for (const d of preTxDocs) {
+        if (!d.exists) continue;
+        const txData = d.data() || {};
+        if (!primaryStudentId && txData.studentId) primaryStudentId = String(txData.studentId).trim();
+        if (txData.remitBillId) remitIdsSet.add(String(txData.remitBillId));
+        if (txData.billId) remitIdsSet.add(String(txData.billId));
+        if (Array.isArray(txData.billAllocations)) {
+          txData.billAllocations.forEach((al: any) => {
+            if (al?.remitBillId || al?.billId) remitIdsSet.add(String(al.remitBillId || al.billId));
+          });
+        }
+        if (Array.isArray(txData.allocations)) {
+          txData.allocations.forEach((al: any) => {
+            if (al?.feeId) feeIdsSet.add(String(al.feeId));
+            if (al?.remitBillId || al?.billId) remitIdsSet.add(String(al.remitBillId || al.billId));
+          });
+        }
+        if (Array.isArray(txData.consumedAdvances)) {
+          txData.consumedAdvances.forEach((ca: any) => {
+            const aid = String(ca?.advanceId || ca?.id || '');
+            const amt = Math.round(Number(ca?.amount || ca?.consumedAmount || 0));
+            if (aid && amt > 0) advConsumedMap.set(aid, (advConsumedMap.get(aid) || 0) + amt);
+          });
+        } else if (txData.consumedAdvanceId && Number(txData.advanceConsumed || txData.existingAdvanceConsumed || 0) > 0) {
+          const aid = String(txData.consumedAdvanceId);
+          const amt = Math.round(Number(txData.advanceConsumed || txData.existingAdvanceConsumed || 0));
+          advConsumedMap.set(aid, (advConsumedMap.get(aid) || 0) + amt);
+        }
+      }
+      if (receiptNo) {
+        const rbSnap = await db.collection('remitBills').where('transactionId', '==', receiptNo).get();
+        rbSnap.docs.forEach((d: any) => remitIdsSet.add(d.id));
+      }
+
+      const clientStudentId = body.studentId !== undefined && body.studentId !== null ? String(body.studentId).trim() : '';
+      if (clientStudentId && primaryStudentId && clientStudentId !== primaryStudentId) {
+        return res.status(403).json({
+          code: 'STUDENT_MISMATCH',
+          error: `Client studentId "${clientStudentId}" does not match authoritative transaction owner "${primaryStudentId}".`
+        });
+      }
+
+      const reqRef = db.collection('fee_approval_requests').doc(approvalRequestId);
+      const idemLockRef = cleanIdempotencyKey ? db.collection('refund_idempotency_locks').doc(cleanIdempotencyKey) : null;
+      const refundRecordRef = db.collection('refund_records').doc();
+      const cashExpenseRef = db.collection('cash_ledger').doc();
+      const txOriginalDateBS = String(targetTx.dateBS || targetTx.date || '').trim();
+      const canonicalTxOriginalDateBS = txOriginalDateBS ? canonicalizeServerBSDateYMD(txOriginalDateBS) : '';
+
+      // Pre-collect ALL candidate BS closing keys (explicit, original tx, and today's BS date) for atomic transaction read
+      const refundClosingCandidateIds = Array.from(
+        new Set(
+          [
+            canonicalExplicitDateBS,
+            explicitRefundDateBS,
+            canonicalTxOriginalDateBS,
+            txOriginalDateBS,
+            todayBsDateYMD,
+            todayBsDateFormatted
+          ].filter(Boolean)
+        )
+      );
+
+      const txOutcome = await db.runTransaction(async (tx: any) => {
+        // READ PHASE FIRST (all documents read inside transaction before any mutation)
+        const [idemSnap, reqSnap, txSnaps, feeSnaps, remitSnaps, advCreatedSnaps, advConsumedSnaps, refundClosingSnaps] = await Promise.all([
+          idemLockRef ? tx.get(idemLockRef) : Promise.resolve(null),
+          tx.get(reqRef),
+          Promise.all(allTxIds.map((id) => tx.get(db.collection('transactions').doc(id)))),
+          Promise.all(Array.from(feeIdsSet).sort().map((id) => tx.get(db.collection('studentFees').doc(id)))),
+          Promise.all(Array.from(remitIdsSet).sort().map((id) => tx.get(db.collection('remitBills').doc(id)))),
+          Promise.all(Array.from(advCreatedIdsSet).sort().map((id) => tx.get(db.collection('student_advances').doc(id)))),
+          Promise.all(Array.from(advConsumedMap.keys()).sort().map((id) => tx.get(db.collection('student_advances').doc(id)))),
+          Promise.all(refundClosingCandidateIds.map((cid) => tx.get(db.collection('daily_cash_closings').doc(cid))))
+        ]);
+
+        const studentRef = primaryStudentId ? db.collection('users').doc(primaryStudentId) : null;
+        const studentSnap = studentRef ? await tx.get(studentRef) : null;
+
+        if (idemSnap && idemSnap.exists) {
+          return {
+            ok: false,
+            status: 409,
+            code: 'DUPLICATE_REFUND',
+            error: `Duplicate refund request (idempotencyKey "${cleanIdempotencyKey}" already processed).`
+          };
+        }
+
+        if (!reqSnap.exists) {
+          return { ok: false, status: 404, code: 'APPROVAL_NOT_FOUND', error: 'Approval request not found.' };
+        }
+
+        const closingSnapById = new Map<string, any>();
+        refundClosingSnaps.forEach((cs: any, idx: number) => {
+          closingSnapById.set(refundClosingCandidateIds[idx], cs);
+        });
+        const isCandidateDateClosed = (rawDt: string) => {
+          if (!rawDt) return false;
+          const canDt = canonicalizeServerBSDateYMD(rawDt);
+          const s1 = closingSnapById.get(canDt);
+          const s2 = closingSnapById.get(rawDt);
+          return Boolean(
+            (s1?.exists && isServerDailyClosingLocked(s1.data())) ||
+            (s2?.exists && isServerDailyClosingLocked(s2.data()))
+          );
+        };
+
+        // Strict server-authoritative closed-day outflow guard (NO client bypass flag honored):
+        // - Explicit dateBS on a closed/locked day -> ALWAYS 403 DAILY_CASH_CLOSED without consuming approval token.
+        // - Omitted dateBS when original tx date is closed -> defaults to today's BS date, which MUST ALSO be open.
+        let effectiveRefundDateBS = '';
+        if (explicitRefundDateBS) {
+          if (isCandidateDateClosed(explicitRefundDateBS) || isCandidateDateClosed(canonicalExplicitDateBS)) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'DAILY_CASH_CLOSED',
+              dateBS: canonicalExplicitDateBS,
+              error: `Daily cash register for ${explicitRefundDateBS} (${canonicalExplicitDateBS}) is CLOSED/LOCKED. Refund cash outflows cannot be posted onto a closed financial day.`
+            };
+          }
+          effectiveRefundDateBS = canonicalExplicitDateBS;
+        } else {
+          const origClosed = !txOriginalDateBS || isCandidateDateClosed(txOriginalDateBS) || isCandidateDateClosed(canonicalTxOriginalDateBS);
+          if (origClosed) {
+            if (isCandidateDateClosed(todayBsDateYMD) || isCandidateDateClosed(todayBsDateFormatted)) {
+              return {
+                ok: false,
+                status: 403,
+                code: 'DAILY_CASH_CLOSED',
+                dateBS: todayBsDateYMD,
+                error: `Daily cash register for today (${todayBsDateYMD}) is CLOSED/LOCKED. Refund cash outflows cannot be posted onto a closed financial day.`
+              };
+            }
+            effectiveRefundDateBS = todayBsDateYMD;
+          } else {
+            effectiveRefundDateBS = canonicalTxOriginalDateBS || txOriginalDateBS;
+          }
+        }
+
+        // Compute authoritative totalRefundCash inside the transaction from live Firestore tx records
+        let totalRefundCash = 0;
+        const liveTxRecords: any[] = [];
+        for (const s of txSnaps) {
+          if (!s.exists) continue;
+          const d = s.data() || {};
+          const st = String(d.status || '').toUpperCase();
+          if (st === 'REFUNDED') {
+            return { ok: false, status: 409, code: 'ALREADY_REFUNDED', error: `Transaction ${s.id} was already refunded.` };
+          }
+          if (['CANCELLED', 'VOID', 'VOIDED'].includes(st)) {
+            return { ok: false, status: 409, code: 'ALREADY_CANCELLED', error: `Transaction ${s.id} is already ${st}.` };
+          }
+          totalRefundCash += computeTransactionNetCash(d);
+          liveTxRecords.push({ id: s.id, ...d });
+        }
+
+        if (liveTxRecords.length === 0) {
+          return { ok: false, status: 404, code: 'TRANSACTION_NOT_FOUND', error: `Transaction ${transactionId} not found.` };
+        }
+        if (!Number.isSafeInteger(totalRefundCash) || totalRefundCash <= 0) {
+          return {
+            ok: false,
+            status: 400,
+            code: 'INVALID_REFUND_TOTAL',
+            error: `Authoritative refundable cash amount for transaction ${transactionId} is NPR ${totalRefundCash}. Only positive whole-integer NPR refunds are permitted.`
+          };
+        }
+
+        // Never trust a mismatched client-provided amount
+        if (hasClientAmount && clientAmount !== totalRefundCash) {
+          return {
+            ok: false,
+            status: 403,
+            code: 'AMOUNT_MISMATCH',
+            error: `Client refund amount (NPR ${clientAmount}) does not match authoritative Firestore total (NPR ${totalRefundCash}).`
+          };
+        }
+
+        const rec = reqSnap.data() as any;
+        if (Math.round(Number(rec.amount || 0)) !== totalRefundCash) {
+          return {
+            ok: false,
+            status: 403,
+            code: 'AMOUNT_MISMATCH',
+            error: `Primary Admin approval amount (NPR ${Math.round(Number(rec.amount || 0))}) does not match exact authoritative refund total (NPR ${totalRefundCash}).`
+          };
+        }
+
+        const expectedHash = computeServerApprovalPayloadHash({
+          operationType: 'PAYMENT_REFUND',
+          studentId: primaryStudentId,
+          amount: totalRefundCash,
+          targetId: transactionId,
+          extra: {}
+        });
+        const check = validateBoundApprovalConsumption({
+          record: rec,
+          rawToken: approvalToken,
+          operationType: 'PAYMENT_REFUND',
+          studentId: primaryStudentId,
+          amount: totalRefundCash,
+          targetId: transactionId,
+          payloadHash: expectedHash,
+          nowMs: Date.now()
+        });
+        if (!check.valid) {
+          if (check.code === 'EXPIRED' && String(rec.status || '').toUpperCase() === 'APPROVED') {
+            tx.set(reqRef, { status: 'EXPIRED', updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+          }
+          return { ok: false, status: 403, code: check.code, error: check.error || 'Primary Admin approval token rejected.' };
+        }
+
+        const nowMs = Date.now();
+        const nowIso = new Date(nowMs).toISOString();
+
+        // 1. Consume single-use Primary Admin approval token atomically
+        tx.set(reqRef, {
+          status: 'EXECUTED',
+          consumedAtMs: nowMs,
+          consumedAtIso: nowIso,
+          consumedByUid: adminUser.uid,
+          consumedByEmail: adminUser.email,
+          updatedAt: FieldValue.serverTimestamp()
+        }, { merge: true });
+
+        if (idemLockRef) {
+          tx.set(idemLockRef, {
+            idempotencyKey: cleanIdempotencyKey,
+            transactionId,
+            refundRecordId: refundRecordRef.id,
+            processedByUid: adminUser.uid,
+            createdAtIso: nowIso,
+            createdAt: FieldValue.serverTimestamp()
+          });
+        }
+
+        // 2. Mark transactions REFUNDED
+        for (const s of txSnaps) {
+          if (!s.exists) continue;
+          const d = s.data() || {};
+          tx.set(s.ref, {
+            status: 'REFUNDED',
+            refundedAmount: computeTransactionNetCash(d),
+            refundRecordId: refundRecordRef.id,
+            refundReason: reason || rec.reason || 'Approved administrative refund',
+            refundedAtIso: nowIso,
+            refundedByUid: adminUser.uid,
+            refundApprovalRequestId: approvalRequestId,
+            updatedAt: FieldValue.serverTimestamp()
+          }, { merge: true });
+        }
+
+        // 3. Pool-bounded Multi-Fee reversal
+        const feePlan = computeMultiFeeReversals({
+          transactions: liveTxRecords,
+          fees: feeSnaps.filter((fs: any) => fs.exists).map((fs: any) => ({ id: fs.id, ...(fs.data() || {}) }))
+        });
+        let feesRestoredCount = 0;
+        const feeSnapMap = new Map<string, any>();
+        feeSnaps.forEach((fs: any) => { if (fs.exists) feeSnapMap.set(fs.id, fs); });
+        for (const fAlloc of feePlan.allocations) {
+          if (fAlloc.reversedAmount <= 0) continue;
+          const fs = feeSnapMap.get(fAlloc.feeId);
+          if (!fs) continue;
+          const updateFeePayload: Record<string, any> = {
+            paidAmount: fAlloc.nextPaid,
+            dueAmount: fAlloc.nextDue,
+            status: fAlloc.nextStatus,
+            refundedAtIso: nowIso,
+            updatedAt: FieldValue.serverTimestamp()
+          };
+          if (fAlloc.nextPaid === 0) {
+            updateFeePayload.transactionId = FieldValue.delete();
+            updateFeePayload.receiptNo = FieldValue.delete();
+          }
+          tx.set(fs.ref, updateFeePayload, { merge: true });
+          feesRestoredCount++;
+        }
+
+        // 4. Pool-bounded Multi-Bill reversal (never reverses more than a bill's eligible allocation / pool)
+        const billPlan = computeMultiBillReversals({
+          transactions: liveTxRecords,
+          bills: remitSnaps.filter((rs: any) => rs.exists).map((rs: any) => ({ id: rs.id, ...(rs.data() || {}) })),
+          reversalStatus: 'REFUNDED'
+        });
+        let billsRestoredCount = 0;
+        const remitSnapMap = new Map<string, any>();
+        remitSnaps.forEach((rs: any) => { if (rs.exists) remitSnapMap.set(rs.id, rs); });
+        for (const bAlloc of billPlan.allocations) {
+          if (bAlloc.reversedAmount <= 0) continue;
+          const rs = remitSnapMap.get(bAlloc.billId);
+          if (!rs) continue;
+          const updateBillPayload: Record<string, any> = {
+            paidAmount: bAlloc.nextPaid,
+            dueAmount: bAlloc.nextDue,
+            status: bAlloc.nextStatus,
+            lastRefundRecordId: refundRecordRef.id,
+            lastReversalAtIso: nowIso,
+            updatedAt: FieldValue.serverTimestamp()
+          };
+          if (bAlloc.updatedPaymentAllocations !== undefined) {
+            updateBillPayload.paymentAllocations = bAlloc.updatedPaymentAllocations;
+          }
+          if (bAlloc.nextPaid === 0) {
+            updateBillPayload.transactionId = FieldValue.delete();
+            updateBillPayload.paidAt = FieldValue.delete();
+          }
+          tx.set(rs.ref, updateBillPayload, { merge: true });
+          billsRestoredCount++;
+        }
+
+        // 5. Reverse created advances & restore consumed advances
+        let advancesCancelledAmount = 0;
+        for (const ac of advCreatedSnaps) {
+          if (!ac.exists) continue;
+          const ad = ac.data() || {};
+          if (String(ad.status || 'ACTIVE').toUpperCase() !== 'ACTIVE') continue;
+          const rem = Math.round(Number(ad.remainingAmount ?? ad.remainingCredit ?? ad.amount ?? 0));
+          advancesCancelledAmount += Math.max(0, rem);
+          tx.set(ac.ref, {
+            status: 'REFUNDED',
+            remainingAmount: 0,
+            remainingCredit: 0,
+            refundRecordId: refundRecordRef.id,
+            updatedAt: FieldValue.serverTimestamp()
+          }, { merge: true });
+        }
+
+        let advancesRestoredAmount = 0;
+        for (const ac of advConsumedSnaps) {
+          if (!ac.exists) continue;
+          const ad = ac.data() || {};
+          const restoreAmt = advConsumedMap.get(ac.id) || 0;
+          const origAmt = Math.round(Number(ad.originalAmount ?? ad.amount ?? restoreAmt));
+          const prevRem = Math.round(Number(ad.remainingAmount ?? ad.remainingCredit ?? 0));
+          const nextRem = Math.min(origAmt, prevRem + restoreAmt);
+          advancesRestoredAmount += Math.max(0, nextRem - prevRem);
+          tx.set(ac.ref, {
+            status: nextRem > 0 ? 'ACTIVE' : 'CONSUMED',
+            remainingAmount: nextRem,
+            remainingCredit: nextRem,
+            updatedAt: FieldValue.serverTimestamp()
+          }, { merge: true });
+        }
+
+        if (studentRef && studentSnap?.exists && (advancesCancelledAmount > 0 || advancesRestoredAmount > 0)) {
+          const prevBal = Math.round(Number(studentSnap.data()?.advanceBalance || 0));
+          const nextBal = Math.max(0, prevBal - advancesCancelledAmount + advancesRestoredAmount);
+          tx.set(studentRef, { advanceBalance: nextBal, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+        }
+
+        const cleanBillAllocations = billPlan.allocations
+          .filter((b) => b.reversedAmount > 0)
+          .map(({ updatedPaymentAllocations: _pa, ...rest }) => rest);
+        const cleanFeeAllocations = feePlan.allocations.filter((f) => f.reversedAmount > 0);
+
+        // 6. Create immutable refund_records + cash_ledger outflow on server-verified open BS date
+        const dateBS = effectiveRefundDateBS;
+        tx.set(refundRecordRef, {
+          id: refundRecordRef.id,
+          transactionId,
+          refundedTransactionIds: allTxIds,
+          paymentGroupId: paymentGroupId || `PAY_${transactionId}`,
+          receiptNo,
+          studentId: primaryStudentId,
+          studentName: String(targetTx.studentName || ''),
+          academicYear: String(targetTx.academicYear || ''),
+          refundAmount: totalRefundCash,
+          totalBillsReversed: billPlan.totalBillsReversed,
+          totalFeesReversed: feePlan.totalFeesReversed,
+          billAllocations: cleanBillAllocations,
+          feeAllocations: cleanFeeAllocations,
+          paymentMethod: 'Cash',
+          reason: reason || rec.reason || 'Approved administrative refund',
+          approvalRequestId,
+          approvedByUid: rec.approvedByUid,
+          approvedByName: rec.approvedByName,
+          processedByUid: adminUser.uid,
+          processedByName: adminUser.userData?.fullName || adminUser.email,
+          dateBS,
+          createdAtIso: nowIso,
+          createdAt: FieldValue.serverTimestamp()
+        });
+
+        let cashLedgerExpenseId: string | null = null;
+        if (totalRefundCash > 0) {
+          cashLedgerExpenseId = cashExpenseRef.id;
+          tx.set(cashExpenseRef, {
+            id: cashExpenseRef.id,
+            type: 'Expense',
+            direction: 'OUTFLOW',
+            category: 'Fee Refund',
+            entryKind: 'REFUND_OUTFLOW',
+            amount: totalRefundCash,
+            paymentMethod: 'Cash',
+            studentId: primaryStudentId,
+            studentName: String(targetTx.studentName || ''),
+            transactionId,
+            refundRecordId: refundRecordRef.id,
+            receiptNo,
+            dateBS,
+            date: dateBS,
+            remarks: `Cash Refund (${receiptNo || transactionId}): ${reason || rec.reason || 'Approved refund'}`,
+            recordedByUid: adminUser.uid,
+            recordedByName: adminUser.userData?.fullName || adminUser.email,
+            createdAtIso: nowIso,
+            createdAt: FieldValue.serverTimestamp()
+          });
+        }
+
+        return {
+          ok: true,
+          status: 200,
+          result: {
+            success: true,
+            paymentGroupId: paymentGroupId || `PAY_${transactionId}`,
+            refundedTransactionIds: allTxIds,
+            refundRecordId: refundRecordRef.id,
+            cashLedgerExpenseId,
+            dateBS,
+            totalRefundAmount: totalRefundCash,
+            totalBillsReversed: billPlan.totalBillsReversed,
+            totalFeesReversed: feePlan.totalFeesReversed,
+            billAllocations: cleanBillAllocations,
+            feeAllocations: cleanFeeAllocations,
+            billsRestoredCount,
+            feesRestoredCount,
+            advancesCancelledAmount,
+            advancesRestoredAmount,
+            approvedByName: rec.approvedByName
+          }
+        };
+      });
+
+      if (!txOutcome.ok) {
+        const fail = txOutcome as any;
+        return res.status(fail.status).json({
+          error: fail.error,
+          code: fail.code,
+          ...(fail.dateBS ? { dateBS: fail.dateBS } : {})
+        });
+      }
+
+      const rData = (txOutcome as any).result;
+      await recordServerAuditLog({
+        actorUid: adminUser.uid,
+        actorEmail: adminUser.email,
+        actorName: adminUser.userData?.fullName || adminUser.email,
+        actorRole: adminUser.role,
+        adminTier: adminUser.adminTier,
+        targetType: 'payment_refund',
+        targetId: rData.refundRecordId,
+        studentUid: primaryStudentId,
+        studentId: primaryStudentId,
+        studentName: String(targetTx.studentName || ''),
+        academicYear: String(targetTx.academicYear || ''),
+        action: 'PAYMENT_REFUND_EXECUTED',
+        category: 'fee_refund',
+        newValue: `Refunded NPR ${rData.totalRefundAmount} (${receiptNo || transactionId}) on ${rData.dateBS} across ${rData.billsRestoredCount} bill(s)`,
+        afterState: rData,
+        result: 'SUCCESS',
+        reason: reason || 'Server-verified Primary Admin approved refund',
+        includeLedger: true
+      });
+
+      return res.json(rData);
+    } catch (err: any) {
+      console.error('[FEE_REFUND] execute error:', err);
+      return res.status(500).json({ error: 'Failed to execute payment refund.' });
+    }
+  });
+
+  // 3e. Server-Enforced Payment Cancellation / Undo (checks server undoWindowHours + binds exact authoritative group total + pool-bounded allocation)
+  app.post('/api/fees/cancellations/execute', rateLimiter(30, 60000), async (req: Request, res: Response) => {
+    try {
+      const adminUser = await requireAdminAuth(req, res);
+      if (!adminUser) return;
+
+      const body = req.body || {};
+      const transactionId = String(body.transactionId || '').trim();
+      const approvalRequestId = String(body.approvalRequestId || '').trim();
+      const approvalToken = String(body.approvalToken || '').trim();
+      const reason = String(body.reason || '').trim().slice(0, 400);
+
+      if (!transactionId) {
+        return res.status(400).json({ error: 'transactionId is required.' });
+      }
+
+      const hasClientAmount = body.amount !== undefined && body.amount !== null && String(body.amount).trim() !== '';
+      const clientAmount = hasClientAmount ? Math.round(Number(body.amount)) : null;
+      if (hasClientAmount && (!Number.isFinite(Number(body.amount)) || Number(clientAmount) < 0)) {
+        return res.status(400).json({ code: 'INVALID_AMOUNT', error: 'Invalid cancellation amount.' });
+      }
+
+      const db = resolveServerDb();
+      const [targetTxSnap, policySnap] = await Promise.all([
+        db.collection('transactions').doc(transactionId).get(),
+        db.collection('settings').doc('fee_policy').get()
+      ]);
+
+      if (!targetTxSnap.exists) {
+        return res.status(404).json({ error: `Transaction ${transactionId} not found.` });
+      }
+      const targetTx = targetTxSnap.data() || {};
+      if (['CANCELLED', 'REFUNDED', 'VOID', 'VOIDED'].includes(String(targetTx.status || '').toUpperCase())) {
+        return res.status(409).json({ code: 'ALREADY_CANCELLED', error: `Transaction ${transactionId} is already ${targetTx.status}.` });
+      }
+
+      const policy = { ...DEFAULT_SERVER_FEE_POLICY, ...(policySnap.exists ? policySnap.data() : {}) };
+      const undoWindowHours = Math.max(1, Math.round(Number(policy.undoWindowHours ?? 3)));
+
+      // Determine whether transaction is outside the same-day undo window
+      let createdMs = 0;
+      if (targetTx.createdAtIso) createdMs = Date.parse(String(targetTx.createdAtIso));
+      else if (targetTx.timestamp?._seconds) createdMs = targetTx.timestamp._seconds * 1000;
+      else if (targetTx.timestamp?.seconds) createdMs = targetTx.timestamp.seconds * 1000;
+      else if (targetTx.createdAt?._seconds) createdMs = targetTx.createdAt._seconds * 1000;
+      else if (targetTx.createdAt?.seconds) createdMs = targetTx.createdAt.seconds * 1000;
+
+      const ageHours = createdMs > 0 ? (Date.now() - createdMs) / (1000 * 60 * 60) : 9999;
+      const isOutOfWindow = ageHours > undoWindowHours;
+
+      // Closed-date check: if the transaction's BS date is closed in daily_cash_closings, Secondary Admin requires Primary Admin approval
+      const rawTxDateBS = String(targetTx.dateBS || targetTx.date || '').trim();
+      const canonicalTxYMD = (() => {
+        const ymd = rawTxDateBS.replace(/\//g, '-').match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:\b|$)/);
+        if (ymd) return `${ymd[1]}-${ymd[2].padStart(2, '0')}-${ymd[3].padStart(2, '0')}`;
+        const mMap: Record<string, string> = {
+          baisakh: '01', baishakh: '01', jestha: '02', jeth: '02', ashadh: '03', ashad: '03', asar: '03',
+          shrawan: '04', shravan: '04', saun: '04', bhadra: '05', bhadau: '05', ashwin: '06', asoj: '06',
+          ashuj: '06', kartik: '07', mangsir: '08', manghsir: '08', poush: '09', paush: '09', pus: '09',
+          magh: '10', falgun: '11', phalgun: '11', phagun: '11', chaitra: '12', chait: '12'
+        };
+        const dmy = rawTxDateBS.replace(/\s*B\.?S\.?$/i, '').trim().match(/^(\d{1,2})\s+([A-Za-z]+)\s+(\d{4})$/);
+        if (dmy && mMap[dmy[2].toLowerCase()]) return `${dmy[3]}-${mMap[dmy[2].toLowerCase()]}-${dmy[1].padStart(2, '0')}`;
+        return rawTxDateBS;
+      })();
+      let isClosedDate = false;
+      const closingDocCandidates = Array.from(new Set([canonicalTxYMD, rawTxDateBS].filter(Boolean)));
+      for (const cid of closingDocCandidates) {
+        const cSnap = await db.collection('daily_cash_closings').doc(cid).get();
+        if (cSnap.exists && isServerDailyClosingLocked(cSnap.data())) {
+          isClosedDate = true;
+          break;
+        }
+      }
+
+      // Secondary Admin ALWAYS requires Primary Admin approval when outside the undo window or on a CLOSED daily cash register
+      const requiresPrimaryApproval = isOutOfWindow || isClosedDate || Boolean(approvalRequestId || approvalToken);
+
+      const paymentGroupId = String(targetTx.paymentGroupId || body.paymentGroupId || '').trim();
+      const receiptNo = String(targetTx.receipt || targetTx.receiptNo || '').trim();
+      const primaryStudentId = String(targetTx.studentId || '');
+
+      const txIdsSet = new Set<string>([transactionId]);
+      if (paymentGroupId) {
+        const gSnap = await db.collection('transactions').where('paymentGroupId', '==', paymentGroupId).get();
+        gSnap.docs.forEach((d: any) => txIdsSet.add(d.id));
+      } else if (receiptNo) {
+        const rSnap = await db.collection('transactions').where('receipt', '==', receiptNo).get();
+        rSnap.docs.forEach((d: any) => txIdsSet.add(d.id));
+      }
+      const allTxIds = Array.from(txIdsSet).sort();
+
+      const feeIdsSet = new Set<string>();
+      const remitIdsSet = new Set<string>();
+      const advCreatedIdsSet = new Set<string>();
+      const advConsumedMap = new Map<string, number>();
+
+      for (const tid of allTxIds) {
+        const [fSnap, rByTxSnap, aSnap] = await Promise.all([
+          db.collection('studentFees').where('transactionId', '==', tid).get(),
+          db.collection('remitBills').where('transactionId', '==', tid).get(),
+          db.collection('student_advances').where('sourceTransactionId', '==', tid).get()
+        ]);
+        fSnap.docs.forEach((d: any) => feeIdsSet.add(d.id));
+        rByTxSnap.docs.forEach((d: any) => remitIdsSet.add(d.id));
+        aSnap.docs.forEach((d: any) => advCreatedIdsSet.add(d.id));
+      }
+      if (paymentGroupId) {
+        const [agSnap, rbGroupSnap] = await Promise.all([
+          db.collection('student_advances').where('paymentGroupId', '==', paymentGroupId).get(),
+          db.collection('remitBills').where('paymentGroupId', '==', paymentGroupId).get()
+        ]);
+        agSnap.docs.forEach((d: any) => advCreatedIdsSet.add(d.id));
+        rbGroupSnap.docs.forEach((d: any) => remitIdsSet.add(d.id));
+      }
+
+      const preTxDocs = await Promise.all(allTxIds.map((id) => db.collection('transactions').doc(id).get()));
+      for (const d of preTxDocs) {
+        if (!d.exists) continue;
+        const txData = d.data() || {};
+        if (txData.remitBillId) remitIdsSet.add(String(txData.remitBillId));
+        if (txData.billId) remitIdsSet.add(String(txData.billId));
+        if (Array.isArray(txData.billAllocations)) {
+          txData.billAllocations.forEach((al: any) => {
+            if (al?.remitBillId || al?.billId) remitIdsSet.add(String(al.remitBillId || al.billId));
+          });
+        }
+        if (Array.isArray(txData.allocations)) {
+          txData.allocations.forEach((al: any) => {
+            if (al?.feeId) feeIdsSet.add(String(al.feeId));
+            if (al?.remitBillId || al?.billId) remitIdsSet.add(String(al.remitBillId || al.billId));
+          });
+        }
+        if (Array.isArray(txData.consumedAdvances)) {
+          txData.consumedAdvances.forEach((ca: any) => {
+            const aid = String(ca?.advanceId || ca?.id || '');
+            const amt = Math.round(Number(ca?.amount || ca?.consumedAmount || 0));
+            if (aid && amt > 0) advConsumedMap.set(aid, (advConsumedMap.get(aid) || 0) + amt);
+          });
+        } else if (txData.consumedAdvanceId && Number(txData.advanceConsumed || txData.existingAdvanceConsumed || 0) > 0) {
+          const aid = String(txData.consumedAdvanceId);
+          const amt = Math.round(Number(txData.advanceConsumed || txData.existingAdvanceConsumed || 0));
+          advConsumedMap.set(aid, (advConsumedMap.get(aid) || 0) + amt);
+        }
+      }
+      if (receiptNo) {
+        const rbSnap = await db.collection('remitBills').where('transactionId', '==', receiptNo).get();
+        rbSnap.docs.forEach((d: any) => remitIdsSet.add(d.id));
+      }
+
+      const reqRef = approvalRequestId ? db.collection('fee_approval_requests').doc(approvalRequestId) : null;
+
+      const txOutcome = await db.runTransaction(async (tx: any) => {
+        // READ PHASE FIRST: Read all affected records before any write
+        const [reqSnap, txSnaps, feeSnaps, remitSnaps, advCreatedSnaps, advConsumedSnaps] = await Promise.all([
+          reqRef ? tx.get(reqRef) : Promise.resolve(null),
+          Promise.all(allTxIds.map((id) => tx.get(db.collection('transactions').doc(id)))),
+          Promise.all(Array.from(feeIdsSet).sort().map((id) => tx.get(db.collection('studentFees').doc(id)))),
+          Promise.all(Array.from(remitIdsSet).sort().map((id) => tx.get(db.collection('remitBills').doc(id)))),
+          Promise.all(Array.from(advCreatedIdsSet).sort().map((id) => tx.get(db.collection('student_advances').doc(id)))),
+          Promise.all(Array.from(advConsumedMap.keys()).sort().map((id) => tx.get(db.collection('student_advances').doc(id))))
+        ]);
+        const studentRef = primaryStudentId ? db.collection('users').doc(primaryStudentId) : null;
+        const studentSnap = studentRef ? await tx.get(studentRef) : null;
+
+        // Compute authoritative totalReversed from live txSnaps inside transaction
+        let totalReversed = 0;
+        const liveTxRecords: any[] = [];
+        for (const s of txSnaps) {
+          if (!s.exists) continue;
+          const d = s.data() || {};
+          const st = String(d.status || '').toUpperCase();
+          if (['CANCELLED', 'REFUNDED', 'VOID', 'VOIDED'].includes(st)) {
+            return { ok: false, status: 409, code: 'ALREADY_CANCELLED', error: `Transaction ${s.id} is already cancelled/refunded.` };
+          }
+          totalReversed += computeTransactionNetCash(d);
+          liveTxRecords.push({ id: s.id, ...d });
+        }
+
+        if (liveTxRecords.length === 0) {
+          return { ok: false, status: 404, error: `Transaction ${transactionId} not found.` };
+        }
+
+        if (hasClientAmount && clientAmount !== totalReversed) {
+          return {
+            ok: false,
+            status: 403,
+            code: 'AMOUNT_MISMATCH',
+            error: `Client cancellation amount (NPR ${clientAmount}) does not match authoritative Firestore total (NPR ${totalReversed}).`
+          };
+        }
+
+        let verifiedApproval: any = null;
+        if (requiresPrimaryApproval) {
+          if (!reqRef || !approvalToken) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'PRIMARY_APPROVAL_REQUIRED',
+              error: `Transaction is outside the ${undoWindowHours}-hour undo window. A bound Primary Admin approval token is required.`
+            };
+          }
+          if (!reqSnap || !reqSnap.exists) {
+            return { ok: false, status: 404, code: 'APPROVAL_NOT_FOUND', error: 'Primary Admin approval request not found.' };
+          }
+          const rec = reqSnap.data() as any;
+          const opType = String(rec.operationType || 'PAYMENT_CANCELLATION').toUpperCase();
+          if (!['PAYMENT_CANCELLATION', 'UNDO_OUT_OF_WINDOW', 'UNDO_OUTSIDE_WINDOW'].includes(opType)) {
+            return { ok: false, status: 403, code: 'OPERATION_MISMATCH', error: 'Approval request operation type does not authorize cancellation.' };
+          }
+          if (Math.round(Number(rec.amount || 0)) !== totalReversed) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'AMOUNT_MISMATCH',
+              error: `Primary Admin approval amount (NPR ${Math.round(Number(rec.amount || 0))}) does not match exact authoritative reversal total (NPR ${totalReversed}).`
+            };
+          }
+          const expectedHash = computeServerApprovalPayloadHash({
+            operationType: opType,
+            studentId: primaryStudentId,
+            amount: totalReversed,
+            targetId: transactionId,
+            extra: {}
+          });
+          const check = validateBoundApprovalConsumption({
+            record: rec,
+            rawToken: approvalToken,
+            operationType: opType,
+            studentId: primaryStudentId,
+            amount: totalReversed,
+            targetId: transactionId,
+            payloadHash: expectedHash,
+            nowMs: Date.now()
+          });
+          if (!check.valid) {
+            if (check.code === 'EXPIRED' && rec.status === 'APPROVED') {
+              tx.set(reqRef, { status: 'EXPIRED', updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+            }
+            return { ok: false, status: 403, code: check.code, error: check.error || 'Primary Admin approval token rejected.' };
+          }
+          const nowMs = Date.now();
+          const nowIso = new Date(nowMs).toISOString();
+          tx.set(reqRef, {
+            status: 'EXECUTED',
+            consumedAtMs: nowMs,
+            consumedAtIso: nowIso,
+            consumedByUid: adminUser.uid,
+            consumedByEmail: adminUser.email,
+            updatedAt: FieldValue.serverTimestamp()
+          }, { merge: true });
+          verifiedApproval = { requestId: approvalRequestId, approvedByUid: rec.approvedByUid, approvedByName: rec.approvedByName };
+        }
+
+        const nowIso = new Date().toISOString();
+        for (const s of txSnaps) {
+          if (!s.exists) continue;
+          tx.set(s.ref, {
+            status: 'CANCELLED',
+            cancelledAt: nowIso,
+            cancelledBy: adminUser.userData?.fullName || adminUser.email,
+            cancelledByUid: adminUser.uid,
+            cancelReason: reason || 'Payment cancelled',
+            ...(verifiedApproval ? { cancelApprovalRequestId: verifiedApproval.requestId } : {}),
+            updatedAt: FieldValue.serverTimestamp()
+          }, { merge: true });
+        }
+
+        // Pool-bounded Multi-Fee reversal
+        const feePlan = computeMultiFeeReversals({
+          transactions: liveTxRecords,
+          fees: feeSnaps.filter((fs: any) => fs.exists).map((fs: any) => ({ id: fs.id, ...(fs.data() || {}) }))
+        });
+        let feesRestoredCount = 0;
+        const feeSnapMap = new Map<string, any>();
+        feeSnaps.forEach((fs: any) => { if (fs.exists) feeSnapMap.set(fs.id, fs); });
+        for (const fAlloc of feePlan.allocations) {
+          if (fAlloc.reversedAmount <= 0) continue;
+          const fs = feeSnapMap.get(fAlloc.feeId);
+          if (!fs) continue;
+          const updateFeePayload: Record<string, any> = {
+            paidAmount: fAlloc.nextPaid,
+            dueAmount: fAlloc.nextDue,
+            status: fAlloc.nextStatus,
+            cancelledAtIso: nowIso,
+            updatedAt: FieldValue.serverTimestamp()
+          };
+          if (fAlloc.nextPaid === 0) {
+            updateFeePayload.transactionId = FieldValue.delete();
+            updateFeePayload.receiptNo = FieldValue.delete();
+          }
+          tx.set(fs.ref, updateFeePayload, { merge: true });
+          feesRestoredCount++;
+        }
+
+        // Pool-bounded Multi-Bill reversal
+        const billPlan = computeMultiBillReversals({
+          transactions: liveTxRecords,
+          bills: remitSnaps.filter((rs: any) => rs.exists).map((rs: any) => ({ id: rs.id, ...(rs.data() || {}) })),
+          reversalStatus: 'CANCELLED'
+        });
+        let billsRestoredCount = 0;
+        const remitSnapMap = new Map<string, any>();
+        remitSnaps.forEach((rs: any) => { if (rs.exists) remitSnapMap.set(rs.id, rs); });
+        for (const bAlloc of billPlan.allocations) {
+          if (bAlloc.reversedAmount <= 0) continue;
+          const rs = remitSnapMap.get(bAlloc.billId);
+          if (!rs) continue;
+          const updateBillPayload: Record<string, any> = {
+            paidAmount: bAlloc.nextPaid,
+            dueAmount: bAlloc.nextDue,
+            status: bAlloc.nextStatus,
+            lastReversalAtIso: nowIso,
+            updatedAt: FieldValue.serverTimestamp()
+          };
+          if (bAlloc.updatedPaymentAllocations !== undefined) {
+            updateBillPayload.paymentAllocations = bAlloc.updatedPaymentAllocations;
+          }
+          if (bAlloc.nextPaid === 0) {
+            updateBillPayload.transactionId = FieldValue.delete();
+            updateBillPayload.paidAt = FieldValue.delete();
+          }
+          tx.set(rs.ref, updateBillPayload, { merge: true });
+          billsRestoredCount++;
+        }
+
+        let advancesReversedAmount = 0;
+        for (const ac of advCreatedSnaps) {
+          if (!ac.exists) continue;
+          const ad = ac.data() || {};
+          if (String(ad.status || 'ACTIVE').toUpperCase() !== 'ACTIVE') continue;
+          const rem = Math.round(Number(ad.remainingAmount ?? ad.remainingCredit ?? ad.amount ?? 0));
+          advancesReversedAmount += Math.max(0, rem);
+          tx.set(ac.ref, { status: 'CANCELLED', remainingAmount: 0, remainingCredit: 0, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+        }
+
+        let advancesRestoredAmount = 0;
+        for (const ac of advConsumedSnaps) {
+          if (!ac.exists) continue;
+          const ad = ac.data() || {};
+          const restoreAmt = advConsumedMap.get(ac.id) || 0;
+          const origAmt = Math.round(Number(ad.originalAmount ?? ad.amount ?? restoreAmt));
+          const prevRem = Math.round(Number(ad.remainingAmount ?? ad.remainingCredit ?? 0));
+          const nextRem = Math.min(origAmt, prevRem + restoreAmt);
+          advancesRestoredAmount += Math.max(0, nextRem - prevRem);
+          tx.set(ac.ref, { status: nextRem > 0 ? 'ACTIVE' : 'CONSUMED', remainingAmount: nextRem, remainingCredit: nextRem, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+        }
+
+        if (studentRef && studentSnap?.exists && (advancesReversedAmount > 0 || advancesRestoredAmount > 0)) {
+          const prevBal = Math.round(Number(studentSnap.data()?.advanceBalance || 0));
+          const nextBal = Math.max(0, prevBal - advancesReversedAmount + advancesRestoredAmount);
+          tx.set(studentRef, { advanceBalance: nextBal, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+        }
+
+        const cleanBillAllocations = billPlan.allocations
+          .filter((b) => b.reversedAmount > 0)
+          .map(({ updatedPaymentAllocations: _pa, ...rest }) => rest);
+        const cleanFeeAllocations = feePlan.allocations.filter((f) => f.reversedAmount > 0);
+
+        return {
+          ok: true,
+          status: 200,
+          result: {
+            success: true,
+            paymentGroupId: paymentGroupId || `PAY_${transactionId}`,
+            cancelledTransactionIds: allTxIds,
+            totalAmountReversed: totalReversed,
+            totalBillsReversed: billPlan.totalBillsReversed,
+            totalFeesReversed: feePlan.totalFeesReversed,
+            billAllocations: cleanBillAllocations,
+            feeAllocations: cleanFeeAllocations,
+            billsRestoredCount,
+            feesRestoredCount,
+            advancesReversedAmount,
+            advancesRestoredAmount,
+            isOutOfWindow,
+            verifiedApproval
+          }
+        };
+      });
+
+      if (!txOutcome.ok) {
+        return res.status(txOutcome.status).json({ error: (txOutcome as any).error, code: (txOutcome as any).code });
+      }
+
+      const cData = (txOutcome as any).result;
+      await recordServerAuditLog({
+        actorUid: adminUser.uid,
+        actorEmail: adminUser.email,
+        actorName: adminUser.userData?.fullName || adminUser.email,
+        actorRole: adminUser.role,
+        adminTier: adminUser.adminTier,
+        targetType: 'payment_cancellation',
+        targetId: transactionId,
+        studentUid: primaryStudentId,
+        studentId: primaryStudentId,
+        studentName: String(targetTx.studentName || ''),
+        academicYear: String(targetTx.academicYear || ''),
+        action: isOutOfWindow ? 'PAYMENT_CANCELLED_OUT_OF_WINDOW' : 'PAYMENT_CANCELLED_WITHIN_WINDOW',
+        category: 'fee_cancellation',
+        newValue: `Cancelled NPR ${cData.totalAmountReversed} (${receiptNo || transactionId}) across ${cData.billsRestoredCount} bill(s)`,
+        afterState: cData,
+        result: 'SUCCESS',
+        reason: reason || 'Payment cancelled via verified server route',
+        includeLedger: true
+      });
+
+      return res.json(cData);
+    } catch (err: any) {
+      console.error('[FEE_CANCELLATION] execute error:', err);
+      return res.status(500).json({ error: 'Failed to execute payment cancellation.' });
+    }
+  });
+
+  // 3f. Server-Enforced Cash Ledger & Transaction Remarks Routes (Phase 10 Step 3 Hardened: P1-API-05, P1-API-06, NEW-04)
+  const isStrictPositiveWholeNPR = (val: unknown): boolean => {
+    if (val === undefined || val === null || typeof val === 'boolean') return false;
+    if (typeof val === 'number') {
+      return Number.isFinite(val) && Number.isInteger(val) && val > 0 && Number.isSafeInteger(val);
+    }
+    if (typeof val === 'string') {
+      const trimmed = val.trim();
+      if (!/^[0-9]+$/.test(trimmed)) return false;
+      const num = Number(trimmed);
+      return Number.isSafeInteger(num) && num > 0;
+    }
+    return false;
+  };
+
+  const isValidCanonicalBSDateYMD = (ymd: string): boolean => {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(ymd || '').trim());
+    if (!m) return false;
+    const yr = Number(m[1]);
+    const mo = Number(m[2]);
+    const dy = Number(m[3]);
+    return yr >= 2050 && yr <= 2100 && mo >= 1 && mo <= 12 && dy >= 1 && dy <= 32;
+  };
+
+  const isProtectedFeeLedgerCategory = (category: unknown): boolean => {
+    const norm = String(category || '').trim().toLowerCase();
+    return norm === 'fee collection' || norm === 'fee refund' || norm === 'excess return to guardian';
+  };
+
+  const isFeeLinkedCashLedgerRecord = (cur: Record<string, any> | null | undefined): boolean => {
+    if (!cur || typeof cur !== 'object') return false;
+    return Boolean(
+      isProtectedFeeLedgerCategory(cur.category) ||
+      String(cur.entryKind || '').trim().toUpperCase() === 'REFUND_OUTFLOW' ||
+      cur.transactionId ||
+      cur.sourceTransactionId ||
+      cur.relatedTransactionId ||
+      cur.receiptNo ||
+      cur.paymentGroupId
+    );
+  };
+
+  const resolveServerPettyCashThreshold = (
+    feePolicyData: Record<string, any> | null,
+    feeControlPolicyData: Record<string, any> | null
+  ): number => {
+    const candidates = [
+      feePolicyData?.pettyCashReviewThreshold,
+      feeControlPolicyData?.pettyCashReviewThreshold,
+      DEFAULT_SERVER_FEE_POLICY.pettyCashReviewThreshold
+    ];
+    for (const candidate of candidates) {
+      if (candidate !== undefined && candidate !== null && candidate !== '') {
+        const parsed = Number(candidate);
+        if (Number.isFinite(parsed) && parsed >= 0) {
+          return Math.round(parsed);
+        }
+      }
+    }
+    return DEFAULT_SERVER_FEE_POLICY.pettyCashReviewThreshold;
+  };
+
+  const isCashOnlyMethodAllowed = (rawMethod: unknown): boolean => {
+    if (rawMethod === undefined || rawMethod === null || String(rawMethod).trim() === '') return true;
+    return String(rawMethod).trim().toLowerCase() === 'cash';
+  };
+
+  app.post('/api/fees/cash-ledger/save', rateLimiter(60, 60000), async (req: Request, res: Response) => {
+    try {
+      const adminUser = await requireAdminAuth(req, res);
+      if (!adminUser) return;
+      const body = req.body || {};
+
+      // Enforce strict physical cash-only policy (no QR, eSewa, Khalti, Fonepay, bank, or cheque)
+      const rawMethod = body.method ?? body.paymentMethod;
+      if (!isCashOnlyMethodAllowed(rawMethod)) {
+        return res.status(400).json({
+          code: 'CASH_ONLY_POLICY_VIOLATION',
+          error: `Payment method "${String(rawMethod)}" is not allowed. Shikshantar Academy accepts physical cash entries only.`
+        });
+      }
+
+      const type = String(body.type || 'Expense').trim();
+      const date = String(body.date || '').trim();
+      const category = String(body.category || '').trim().slice(0, 120);
+      const remarks = String(body.remarks || '').trim().slice(0, 500);
+      const expenseSource = type === 'Expense' ? String(body.expenseSource || 'A/C').trim().slice(0, 60) : null;
+
+      if (!['Income', 'Expense'].includes(type)) {
+        return res.status(400).json({
+          code: 'INVALID_LEDGER_TYPE',
+          error: 'Invalid cash ledger type. Expected Income or Expense.'
+        });
+      }
+      if (!category) {
+        return res.status(400).json({
+          code: 'INVALID_CATEGORY',
+          error: 'A valid cash ledger category is required.'
+        });
+      }
+      if (isProtectedFeeLedgerCategory(category)) {
+        return res.status(403).json({
+          code: 'PROTECTED_CATEGORY',
+          error: 'Manual creation of Fee Collection, Fee Refund, or Excess Return to Guardian entries is prohibited.'
+        });
+      }
+      if (!isStrictPositiveWholeNPR(body.amount)) {
+        return res.status(400).json({
+          code: 'INVALID_WHOLE_NPR_INTEGER',
+          error: `Invalid Amount "${String(body.amount)}". Cash ledger amounts must be strictly positive whole integer Nepalese Rupees (NPR).`
+        });
+      }
+      const amount = Number(String(body.amount).trim());
+
+      const canonicalEntryYMD = canonicalizeServerBSDateYMD(date);
+      if (!date || !isValidCanonicalBSDateYMD(canonicalEntryYMD)) {
+        return res.status(400).json({
+          code: 'INVALID_BS_DATE',
+          error: `Invalid BS date "${date}". Expected valid BS YYYY-MM-DD (e.g. 2083-01-15) or DD Month YYYY.`
+        });
+      }
+      const todayBsDateYMD = formatBSDateYMD(new Date());
+      if (todayBsDateYMD && /^\d{4}-\d{2}-\d{2}$/.test(todayBsDateYMD) && canonicalEntryYMD > todayBsDateYMD) {
+        return res.status(400).json({
+          code: 'FUTURE_DATE_NOT_ALLOWED',
+          error: `Cannot record cash ledger entry for future BS date ${canonicalEntryYMD} (today is ${todayBsDateYMD}).`
+        });
+      }
+
+      const explicitTargetId = body.targetId !== undefined && body.targetId !== null ? String(body.targetId).trim() : '';
+      if (explicitTargetId && explicitTargetId.includes('/')) {
+        return res.status(400).json({ code: 'INVALID_TARGET_ID', error: 'Invalid targetId format.' });
+      }
+
+      const rawIdempotencyKey = String(body.idempotencyKey || body.clientRequestId || '').trim();
+      const cleanIdempotencyKey = rawIdempotencyKey ? rawIdempotencyKey.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 80) : '';
+      if (rawIdempotencyKey && !cleanIdempotencyKey) {
+        return res.status(400).json({
+          code: 'INVALID_IDEMPOTENCY_KEY',
+          error: 'Invalid idempotencyKey format.'
+        });
+      }
+
+      const collector = String(adminUser.userData?.fullName || adminUser.email || 'Administrator');
+      const finalRemarks = remarks
+        ? (remarks.toLowerCase().includes('collected by:') ? remarks : `${remarks} | Collected by: ${collector}`)
+        : `Recorded by: ${collector}`;
+
+      const db = resolveServerDb();
+      const approvalRequestId = String(body.approvalRequestId || body.requestId || '').trim();
+      const approvalToken = String(body.approvalToken || '').trim();
+      const reqRef = approvalRequestId ? db.collection('fee_approval_requests').doc(approvalRequestId) : null;
+      const policyRef = db.collection('settings').doc('fee_policy');
+      const controlPolicyRef = db.collection('settings').doc('fee_control_policy');
+      const closingCandidateIds = Array.from(new Set([canonicalEntryYMD, date].filter(Boolean)));
+      const entryRef = cleanIdempotencyKey
+        ? db.collection('cash_ledger').doc(`LEDGER_MAN_${cleanIdempotencyKey}`)
+        : db.collection('cash_ledger').doc();
+
+      const txOutcome = await db.runTransaction(async (tx: any) => {
+        // Strict Firestore transaction ordering: ALL reads before ANY writes
+        const [existingEntrySnap, closingSnaps, reqSnap, policySnap, controlPolicySnap] = await Promise.all([
+          cleanIdempotencyKey ? tx.get(entryRef) : Promise.resolve(null),
+          Promise.all(closingCandidateIds.map((cid) => tx.get(db.collection('daily_cash_closings').doc(cid)))),
+          reqRef ? tx.get(reqRef) : Promise.resolve(null),
+          tx.get(policyRef),
+          tx.get(controlPolicyRef)
+        ]);
+
+        if (existingEntrySnap && existingEntrySnap.exists) {
+          return {
+            ok: false,
+            status: 409,
+            code: 'DUPLICATE_ENTRY',
+            error: `Duplicate cash ledger submission blocked for idempotency key "${cleanIdempotencyKey}".`
+          };
+        }
+
+        let isClosedDay = false;
+        let closedStatusLabel = 'CLOSED';
+        for (const cSnap of closingSnaps) {
+          if (cSnap.exists && isServerDailyClosingLocked(cSnap.data())) {
+            isClosedDay = true;
+            closedStatusLabel = String(cSnap.data()?.status || 'LOCKED').toUpperCase();
+            break;
+          }
+        }
+
+        const pettyCashThreshold = resolveServerPettyCashThreshold(
+          policySnap.exists ? (policySnap.data() || {}) : null,
+          controlPolicySnap.exists ? (controlPolicySnap.data() || {}) : null
+        );
+        const isAbovePettyCashThreshold = type === 'Expense' && amount > pettyCashThreshold;
+        const requiresPettyCashApproval =
+          isAbovePettyCashThreshold && (adminUser.adminTier !== 'primary' || Boolean(reqRef || approvalToken));
+
+        let verifiedApproval: any = null;
+        if (isClosedDay || requiresPettyCashApproval) {
+          if (!reqRef || !approvalToken) {
+            if (isClosedDay) {
+              return {
+                ok: false,
+                status: 403,
+                code: 'DAILY_CASH_CLOSED',
+                error: `Daily cash register for ${date} (${canonicalEntryYMD}) is ${closedStatusLabel} and locked. A bound single-use Primary Admin approval token is required to post or backdate cash ledger entries on a closed date.`
+              };
+            }
+            return {
+              ok: false,
+              status: 403,
+              code: 'PETTY_CASH_APPROVAL_REQUIRED',
+              error: `Petty-cash expense of NPR ${amount} exceeds the institutional review threshold (NPR ${pettyCashThreshold}). A bound single-use Primary Admin PETTY_CASH_ABOVE_THRESHOLD approval token is required.`
+            };
+          }
+          if (!reqSnap || !reqSnap.exists) {
+            return { ok: false, status: 404, code: 'APPROVAL_NOT_FOUND', error: 'Primary Admin approval request not found.' };
+          }
+          const rec = reqSnap.data() as any;
+          const opType = String(rec.operationType || '').trim().toUpperCase();
+          const allowedOps = isClosedDay
+            ? ['DAILY_CASH_REOPEN_OVERRIDE', 'POST_CLOSING_PAYMENT', 'BACKDATED_MUTATION', 'PETTY_CASH_ABOVE_THRESHOLD']
+            : ['PETTY_CASH_ABOVE_THRESHOLD', 'DAILY_CASH_REOPEN_OVERRIDE', 'BACKDATED_MUTATION'];
+          if (!allowedOps.includes(opType)) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'OPERATION_MISMATCH',
+              error: `Approval token operationType "${rec.operationType}" cannot authorize this cash ledger posting.`
+            };
+          }
+
+          // Strict target & date binding (prevent cross-date or cross-target approval token hijacking)
+          const recTargetId = String(rec.targetId || '').trim();
+          const recTargetCanonical = canonicalizeServerBSDateYMD(recTargetId);
+          const targetMatchesEntryDate = Boolean(
+            recTargetId &&
+            (recTargetId === canonicalEntryYMD || recTargetId === date || recTargetCanonical === canonicalEntryYMD)
+          );
+          if (!targetMatchesEntryDate || (explicitTargetId && explicitTargetId !== recTargetId)) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'TARGET_MISMATCH',
+              error: `Approval token targetId ("${recTargetId || 'empty'}") does not match cash ledger entry date "${canonicalEntryYMD}".`
+            };
+          }
+          if (rec.extra && typeof rec.extra === 'object' && rec.extra.dateBS) {
+            const extraDateCanonical = canonicalizeServerBSDateYMD(String(rec.extra.dateBS));
+            if (extraDateCanonical !== canonicalEntryYMD) {
+              return {
+                ok: false,
+                status: 403,
+                code: 'TARGET_MISMATCH',
+                error: `Approval token dateBS ("${String(rec.extra.dateBS)}") does not match cash ledger entry date "${canonicalEntryYMD}".`
+              };
+            }
+          }
+
+          const studentId = String(body.studentId !== undefined ? body.studentId : (rec.studentId || '')).trim();
+          const expectedHash = computeServerApprovalPayloadHash({
+            operationType: opType,
+            studentId,
+            amount,
+            targetId: recTargetId,
+            extra: rec.extra && typeof rec.extra === 'object' ? rec.extra : {}
+          });
+          const check = validateBoundApprovalConsumption({
+            record: rec,
+            rawToken: approvalToken,
+            operationType: opType,
+            studentId,
+            amount,
+            targetId: recTargetId,
+            payloadHash: expectedHash,
+            nowMs: Date.now()
+          });
+          if (!check.valid) {
+            if (check.code === 'EXPIRED' && rec.status === 'APPROVED') {
+              tx.set(reqRef, { status: 'EXPIRED', updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+            }
+            return { ok: false, status: 403, code: check.code, error: check.error || 'Primary Admin approval token rejected.' };
+          }
+          const nowMs = Date.now();
+          const nowIso = new Date(nowMs).toISOString();
+          tx.set(
+            reqRef,
+            {
+              status: 'CONSUMED',
+              consumedAtMs: nowMs,
+              consumedAtIso: nowIso,
+              consumedByUid: adminUser.uid,
+              consumedByEmail: adminUser.email,
+              updatedAt: FieldValue.serverTimestamp()
+            },
+            { merge: true }
+          );
+          verifiedApproval = {
+            requestId: approvalRequestId,
+            operationType: opType,
+            approvedByUid: rec.approvedByUid,
+            approvedByName: rec.approvedByName,
+            consumedAtIso: nowIso
+          };
+        }
+
+        const nowIso = new Date().toISOString();
+        tx.set(entryRef, {
+          type,
+          date,
+          dateBS: canonicalEntryYMD,
+          canonicalDateYMD: canonicalEntryYMD,
+          amount,
+          method: 'Cash',
+          category,
+          remarks: finalRemarks,
+          collectedBy: collector,
+          createdBy: collector,
+          createdByUid: adminUser.uid,
+          expenseSource,
+          status: 'ACTIVE',
+          ...(cleanIdempotencyKey ? { idempotencyKey: cleanIdempotencyKey } : {}),
+          ...(verifiedApproval ? { approvalRequestId: verifiedApproval.requestId } : {}),
+          createdAtIso: nowIso,
+          timestamp: FieldValue.serverTimestamp()
+        });
+
+        return { ok: true, status: 201, id: entryRef.id, verifiedApproval };
+      });
+
+      if (!txOutcome.ok) {
+        return res.status(txOutcome.status).json({ error: (txOutcome as any).error, code: (txOutcome as any).code });
+      }
+
+      await recordServerAuditLog({
+        actorUid: adminUser.uid,
+        actorEmail: adminUser.email,
+        actorName: collector,
+        actorRole: adminUser.role,
+        adminTier: adminUser.adminTier,
+        targetType: 'cash_ledger',
+        targetId: entryRef.id,
+        action: 'CASH_LEDGER_ENTRY_ADDED',
+        category: 'fee_governance',
+        newValue: `${type}: ${category} (NPR ${amount}) on ${canonicalEntryYMD}`,
+        afterState: {
+          type,
+          date,
+          dateBS: canonicalEntryYMD,
+          amount,
+          category,
+          method: 'Cash',
+          ...(cleanIdempotencyKey ? { idempotencyKey: cleanIdempotencyKey } : {}),
+          ...((txOutcome as any).verifiedApproval ? { verifiedApproval: (txOutcome as any).verifiedApproval } : {})
+        },
+        result: 'SUCCESS',
+        reason: finalRemarks,
+        includeLedger: true
+      });
+
+      return res.status(201).json({ success: true, id: entryRef.id, verifiedApproval: (txOutcome as any).verifiedApproval });
+    } catch (err: any) {
+      console.error('[CASH_LEDGER] save error:', err);
+      return res.status(500).json({ error: 'Failed to save cash ledger entry.' });
+    }
+  });
+
+  app.post('/api/fees/cash-ledger/update', rateLimiter(60, 60000), async (req: Request, res: Response) => {
+    try {
+      const adminUser = await requireAdminAuth(req, res);
+      if (!adminUser) return;
+      const body = req.body || {};
+
+      // Enforce strict physical cash-only policy
+      const rawMethod = body.method ?? body.paymentMethod;
+      if (!isCashOnlyMethodAllowed(rawMethod)) {
+        return res.status(400).json({
+          code: 'CASH_ONLY_POLICY_VIOLATION',
+          error: `Payment method "${String(rawMethod)}" is not allowed. Shikshantar Academy accepts physical cash entries only.`
+        });
+      }
+
+      const targetId = String(body.targetId || '').trim();
+      const isSystem = Boolean(body.isSystem);
+      const remarks = String(body.remarks || '').trim().slice(0, 500);
+      const hasAmount = body.amount !== undefined && body.amount !== null && body.amount !== '';
+      const hasNewDate = body.date !== undefined && body.date !== null && String(body.date).trim() !== '';
+      const approvalRequestId = String(body.approvalRequestId || body.requestId || '').trim();
+      const approvalToken = String(body.approvalToken || '').trim();
+
+      if (!targetId || targetId.includes('/')) {
+        return res.status(400).json({ code: 'INVALID_TARGET_ID', error: 'Valid targetId is required.' });
+      }
+      if (hasAmount && !isStrictPositiveWholeNPR(body.amount)) {
+        return res.status(400).json({
+          code: 'INVALID_WHOLE_NPR_INTEGER',
+          error: `Invalid Amount "${String(body.amount)}". Cash ledger amounts must be strictly positive whole integer Nepalese Rupees (NPR).`
+        });
+      }
+      const requestedAmount = hasAmount ? Number(String(body.amount).trim()) : null;
+
+      let newDateRaw = '';
+      let canonicalNewDateYMD = '';
+      if (hasNewDate) {
+        newDateRaw = String(body.date).trim();
+        canonicalNewDateYMD = canonicalizeServerBSDateYMD(newDateRaw);
+        if (!isValidCanonicalBSDateYMD(canonicalNewDateYMD)) {
+          return res.status(400).json({
+            code: 'INVALID_BS_DATE',
+            error: `Invalid BS date "${newDateRaw}". Expected valid BS YYYY-MM-DD (e.g. 2083-01-15) or DD Month YYYY.`
+          });
+        }
+        const todayBsDateYMD = formatBSDateYMD(new Date());
+        if (todayBsDateYMD && /^\d{4}-\d{2}-\d{2}$/.test(todayBsDateYMD) && canonicalNewDateYMD > todayBsDateYMD) {
+          return res.status(400).json({
+            code: 'FUTURE_DATE_NOT_ALLOWED',
+            error: `Cannot move cash ledger entry to future BS date ${canonicalNewDateYMD} (today is ${todayBsDateYMD}).`
+          });
+        }
+      }
+
+      const db = resolveServerDb();
+      const actorName = String(adminUser.userData?.fullName || adminUser.email || 'Administrator');
+
+      if (isSystem) {
+        const txRef = db.collection('transactions').doc(targetId);
+        const snap = await txRef.get();
+        if (!snap.exists) return res.status(404).json({ error: 'Transaction record not found.' });
+        const cur = snap.data() || {};
+        const oldAmt = Math.round(Number(cur.amount || 0));
+        if (hasAmount && requestedAmount !== oldAmt) {
+          return res.status(403).json({
+            code: 'AMOUNT_IMMUTABLE',
+            error: 'System fee transaction amounts are strictly immutable. Use Refund or Payment Cancellation instead.'
+          });
+        }
+        if (hasNewDate) {
+          const curDateCanonical = canonicalizeServerBSDateYMD(String(cur.date || cur.dateBS || cur.businessDateBS || ''));
+          if (canonicalNewDateYMD !== curDateCanonical) {
+            return res.status(403).json({
+              code: 'DATE_IMMUTABLE',
+              error: 'System fee transaction dates are strictly immutable.'
+            });
+          }
+        }
+        const oldRemarks = String(cur.remarks || '');
+        const nextRemarks = (oldRemarks ? oldRemarks + '\n' : '') + `Admin Note: ${remarks || 'Updated by Admin'}`;
+        await txRef.set({ remarks: nextRemarks, updatedAtIso: new Date().toISOString(), updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+
+        await recordServerAuditLog({
+          actorUid: adminUser.uid,
+          actorEmail: adminUser.email,
+          actorName,
+          actorRole: adminUser.role,
+          adminTier: adminUser.adminTier,
+          targetType: 'transaction',
+          targetId,
+          studentId: String(cur.studentId || ''),
+          studentName: String(cur.studentName || ''),
+          studentClass: String(cur.class || '-'),
+          action: 'REMARKS_MODIFIED',
+          category: 'fee_governance',
+          previousValue: `Amount: NRs. ${oldAmt} (Immutable) | Remarks: ${oldRemarks || 'None'}`,
+          newValue: `Amount: NRs. ${oldAmt} (Protected Immutable) | Remarks: ${remarks || 'Modified by Admin'}`,
+          result: 'SUCCESS',
+          reason: remarks || 'Transaction note appended by administrator',
+          includeLedger: true
+        });
+        return res.json({ success: true });
+      }
+
+      const cashRef = db.collection('cash_ledger').doc(targetId);
+      const preSnap = await cashRef.get();
+      if (!preSnap.exists) return res.status(404).json({ error: 'Cash ledger entry not found.' });
+      const preCur = preSnap.data() || {};
+      const entryDateRaw = String(preCur.date || preCur.dateBS || preCur.canonicalDateYMD || '').trim();
+      const canonicalEntryYMD = canonicalizeServerBSDateYMD(entryDateRaw);
+      const closingCandidateIds = Array.from(
+        new Set(
+          [
+            canonicalEntryYMD,
+            entryDateRaw,
+            ...(hasNewDate ? [canonicalNewDateYMD, newDateRaw] : [])
+          ].filter(Boolean)
+        )
+      );
+      const reqRef = approvalRequestId ? db.collection('fee_approval_requests').doc(approvalRequestId) : null;
+      const policyRef = db.collection('settings').doc('fee_policy');
+      const controlPolicyRef = db.collection('settings').doc('fee_control_policy');
+
+      const txRes = await db.runTransaction(async (tx: any) => {
+        // Strict Firestore transaction ordering: ALL reads before ANY writes
+        const [snap, closingSnaps, reqSnap, policySnap, controlPolicySnap] = await Promise.all([
+          tx.get(cashRef),
+          Promise.all(closingCandidateIds.map((cid) => tx.get(db.collection('daily_cash_closings').doc(cid)))),
+          reqRef ? tx.get(reqRef) : Promise.resolve(null),
+          tx.get(policyRef),
+          tx.get(controlPolicyRef)
+        ]);
+        if (!snap.exists) {
+          return { ok: false, status: 404, error: 'Cash ledger entry not found.' };
+        }
+        const cur = snap.data() || {};
+        if (String(cur.status || 'ACTIVE').toUpperCase() === 'CANCELLED') {
+          return {
+            ok: false,
+            status: 409,
+            code: 'ENTRY_CANCELLED',
+            error: 'Cannot modify a cancelled cash ledger entry.'
+          };
+        }
+
+        const oldAmt = Math.round(Number(cur.amount || 0));
+        const liveEntryDateRaw = String(cur.date || cur.dateBS || cur.canonicalDateYMD || '').trim();
+        const liveCanonicalEntryYMD = canonicalizeServerBSDateYMD(liveEntryDateRaw);
+        const isFeeLinked = isFeeLinkedCashLedgerRecord(cur);
+
+        if (isFeeLinked && hasAmount && requestedAmount !== oldAmt) {
+          return {
+            ok: false,
+            status: 403,
+            code: 'AMOUNT_IMMUTABLE',
+            error: 'Fee-linked cash ledger amounts are strictly immutable. Use Refund or Payment Cancellation instead.'
+          };
+        }
+        if (isFeeLinked && hasNewDate && canonicalNewDateYMD !== liveCanonicalEntryYMD) {
+          return {
+            ok: false,
+            status: 403,
+            code: 'DATE_IMMUTABLE',
+            error: 'Fee-linked cash ledger dates are strictly immutable.'
+          };
+        }
+
+        let isClosedDay = false;
+        let closedStatusLabel = 'CLOSED';
+        let closedDateLabel = liveCanonicalEntryYMD || liveEntryDateRaw;
+        for (const cSnap of closingSnaps) {
+          if (cSnap.exists && isServerDailyClosingLocked(cSnap.data())) {
+            isClosedDay = true;
+            closedStatusLabel = String(cSnap.data()?.status || 'LOCKED').toUpperCase();
+            closedDateLabel = String(cSnap.data()?.dateBS || cSnap.id || closedDateLabel);
+            break;
+          }
+        }
+
+        const pettyCashThreshold = resolveServerPettyCashThreshold(
+          policySnap.exists ? (policySnap.data() || {}) : null,
+          controlPolicySnap.exists ? (controlPolicySnap.data() || {}) : null
+        );
+        const effectiveNewAmount = !isFeeLinked && requestedAmount !== null ? requestedAmount : oldAmt;
+        const isAmountChanged = !isFeeLinked && requestedAmount !== null && requestedAmount !== oldAmt;
+        const isDateChanged = !isFeeLinked && hasNewDate && canonicalNewDateYMD !== liveCanonicalEntryYMD;
+        const isAbovePettyCashThreshold =
+          isAmountChanged &&
+          String(cur.type || 'Expense') === 'Expense' &&
+          effectiveNewAmount > pettyCashThreshold &&
+          adminUser.adminTier !== 'primary';
+
+        let verifiedApproval: any = null;
+        // Closed-day edits (existing or target date locked) or petty-cash threshold escalation require Primary Admin bound approval token
+        if ((isClosedDay && (!isFeeLinked || isAmountChanged || isDateChanged)) || isAbovePettyCashThreshold) {
+          if (!reqRef || !approvalToken) {
+            if (isClosedDay) {
+              return {
+                ok: false,
+                status: 403,
+                code: 'DAILY_CASH_CLOSED',
+                error: `Daily cash register for ${closedDateLabel} is ${closedStatusLabel} and locked. A bound single-use Primary Admin approval token is required to modify a cash ledger entry on a closed date.`
+              };
+            }
+            return {
+              ok: false,
+              status: 403,
+              code: 'PETTY_CASH_APPROVAL_REQUIRED',
+              error: `Updated petty-cash expense of NPR ${effectiveNewAmount} exceeds the institutional review threshold (NPR ${pettyCashThreshold}). A bound single-use Primary Admin PETTY_CASH_ABOVE_THRESHOLD approval token is required.`
+            };
+          }
+          if (!reqSnap || !reqSnap.exists) {
+            return { ok: false, status: 404, code: 'APPROVAL_NOT_FOUND', error: 'Primary Admin approval request not found.' };
+          }
+          const rec = reqSnap.data() as any;
+          const opType = String(rec.operationType || '').trim().toUpperCase();
+          const allowedOps = isClosedDay
+            ? ['DAILY_CASH_REOPEN_OVERRIDE', 'BACKDATED_MUTATION', 'PETTY_CASH_ABOVE_THRESHOLD', 'POST_CLOSING_PAYMENT']
+            : ['PETTY_CASH_ABOVE_THRESHOLD', 'DAILY_CASH_REOPEN_OVERRIDE', 'BACKDATED_MUTATION'];
+          if (!allowedOps.includes(opType)) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'OPERATION_MISMATCH',
+              error: `Approval token operationType "${rec.operationType}" cannot authorize this cash ledger modification.`
+            };
+          }
+
+          // Strict target & date binding (do NOT fallback to targetId when rec.targetId is missing)
+          const boundTargetId = String(rec.targetId || '').trim();
+          const validTargetIds = new Set(
+            [
+              targetId,
+              liveCanonicalEntryYMD,
+              liveEntryDateRaw,
+              ...(isDateChanged ? [canonicalNewDateYMD, newDateRaw] : [])
+            ].filter(Boolean)
+          );
+          if (!boundTargetId || !validTargetIds.has(boundTargetId)) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'TARGET_MISMATCH',
+              error: `Approval token targetId ("${boundTargetId || 'empty'}") does not match cash ledger entry "${targetId}".`
+            };
+          }
+          if (rec.extra && typeof rec.extra === 'object' && rec.extra.dateBS) {
+            const extraDateCanonical = canonicalizeServerBSDateYMD(String(rec.extra.dateBS));
+            if (extraDateCanonical !== liveCanonicalEntryYMD && (!isDateChanged || extraDateCanonical !== canonicalNewDateYMD)) {
+              return {
+                ok: false,
+                status: 403,
+                code: 'TARGET_MISMATCH',
+                error: `Approval token dateBS ("${String(rec.extra.dateBS)}") does not match cash ledger entry date.`
+              };
+            }
+          }
+
+          const studentId = String(body.studentId !== undefined ? body.studentId : (rec.studentId || '')).trim();
+          const expectedHash = computeServerApprovalPayloadHash({
+            operationType: opType,
+            studentId,
+            amount: effectiveNewAmount,
+            targetId: boundTargetId,
+            extra: rec.extra && typeof rec.extra === 'object' ? rec.extra : {}
+          });
+          const check = validateBoundApprovalConsumption({
+            record: rec,
+            rawToken: approvalToken,
+            operationType: opType,
+            studentId,
+            amount: effectiveNewAmount,
+            targetId: boundTargetId,
+            payloadHash: expectedHash,
+            nowMs: Date.now()
+          });
+          if (!check.valid) {
+            if (check.code === 'EXPIRED' && rec.status === 'APPROVED') {
+              tx.set(reqRef, { status: 'EXPIRED', updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+            }
+            return { ok: false, status: 403, code: check.code, error: check.error || 'Primary Admin approval token rejected.' };
+          }
+          const nowMs = Date.now();
+          const nowIso = new Date(nowMs).toISOString();
+          tx.set(
+            reqRef,
+            {
+              status: 'CONSUMED',
+              consumedAtMs: nowMs,
+              consumedAtIso: nowIso,
+              consumedByUid: adminUser.uid,
+              consumedByEmail: adminUser.email,
+              updatedAt: FieldValue.serverTimestamp()
+            },
+            { merge: true }
+          );
+          verifiedApproval = {
+            requestId: approvalRequestId,
+            operationType: opType,
+            approvedByUid: rec.approvedByUid,
+            approvedByName: rec.approvedByName,
+            consumedAtIso: nowIso
+          };
+        }
+
+        const oldRemarks = String(cur.remarks || '');
+        const nextRemarks = isFeeLinked
+          ? (oldRemarks ? oldRemarks + '\n' : '') + `Admin Note: ${remarks || 'Updated by Admin'}`
+          : (oldRemarks ? oldRemarks + '\n' : '') + `Edited: ${remarks || 'Updated by Admin'}`;
+
+        const updateFields: Record<string, any> = {
+          remarks: nextRemarks,
+          updatedAtIso: new Date().toISOString(),
+          updatedAt: FieldValue.serverTimestamp()
+        };
+        if (!isFeeLinked && requestedAmount !== null) {
+          updateFields.amount = requestedAmount;
+        }
+        if (isDateChanged) {
+          updateFields.date = newDateRaw;
+          updateFields.dateBS = canonicalNewDateYMD;
+          updateFields.canonicalDateYMD = canonicalNewDateYMD;
+        }
+        if (verifiedApproval) {
+          updateFields.approvalRequestId = verifiedApproval.requestId;
+          updateFields.lastApprovalRequestId = verifiedApproval.requestId;
+        }
+
+        tx.set(cashRef, updateFields, { merge: true });
+        return {
+          ok: true,
+          status: 200,
+          cur,
+          oldAmt,
+          oldRemarks,
+          isFeeLinked,
+          effectiveNewAmount,
+          effectiveDateYMD: isDateChanged ? canonicalNewDateYMD : liveCanonicalEntryYMD,
+          verifiedApproval
+        };
+      });
+
+      if (!txRes.ok) {
+        return res.status(txRes.status).json({ error: (txRes as any).error, code: (txRes as any).code });
+      }
+
+      const { cur, oldAmt, oldRemarks, isFeeLinked, effectiveNewAmount, effectiveDateYMD, verifiedApproval } = txRes as any;
+      await recordServerAuditLog({
+        actorUid: adminUser.uid,
+        actorEmail: adminUser.email,
+        actorName,
+        actorRole: adminUser.role,
+        adminTier: adminUser.adminTier,
+        targetType: 'cash_ledger',
+        targetId,
+        studentName: String(cur.category || 'General Ledger'),
+        action: isFeeLinked ? 'REMARKS_MODIFIED' : 'AMOUNT_MODIFIED',
+        category: 'fee_governance',
+        previousValue: `Amount: NRs. ${oldAmt} | Remarks: ${oldRemarks || 'None'}`,
+        newValue: isFeeLinked
+          ? `Amount: NRs. ${oldAmt} (Protected Immutable) | Remarks: ${remarks || 'Modified by Admin'}`
+          : `Amount: NRs. ${effectiveNewAmount} | Date: ${effectiveDateYMD} | Remarks: ${remarks || 'Modified by Admin'}`,
+        afterState: {
+          amount: effectiveNewAmount,
+          dateBS: effectiveDateYMD,
+          isFeeLinked,
+          ...(verifiedApproval ? { verifiedApproval } : {})
+        },
+        result: 'SUCCESS',
+        reason: remarks || 'Ledger entry updated by administrator',
+        includeLedger: true
+      });
+      return res.json({ success: true, verifiedApproval });
+    } catch (err: any) {
+      console.error('[CASH_LEDGER] update error:', err);
+      return res.status(500).json({ error: 'Failed to update cash ledger entry.' });
+    }
+  });
+
+  app.post('/api/fees/cash-ledger/cancel', rateLimiter(40, 60000), async (req: Request, res: Response) => {
+    try {
+      const adminUser = await requireAdminAuth(req, res);
+      if (!adminUser) return;
+      const body = req.body || {};
+      const targetId = String(body.targetId || '').trim();
+      const reason = String(body.reason || '').trim().slice(0, 400);
+      const approvalRequestId = String(body.approvalRequestId || body.requestId || '').trim();
+      const approvalToken = String(body.approvalToken || '').trim();
+      if (!targetId || targetId.includes('/')) {
+        return res.status(400).json({ code: 'INVALID_TARGET_ID', error: 'Valid targetId is required.' });
+      }
+
+      const db = resolveServerDb();
+      const cashRef = db.collection('cash_ledger').doc(targetId);
+      const preSnap = await cashRef.get();
+      if (!preSnap.exists) {
+        return res.status(404).json({ error: 'Cash ledger entry not found.' });
+      }
+      const preCur = preSnap.data() || {};
+      const entryDateRaw = String(preCur.date || preCur.dateBS || preCur.canonicalDateYMD || '').trim();
+      const canonicalEntryYMD = canonicalizeServerBSDateYMD(entryDateRaw);
+      const closingCandidateIds = Array.from(new Set([canonicalEntryYMD, entryDateRaw].filter(Boolean)));
+      const reqRef = approvalRequestId ? db.collection('fee_approval_requests').doc(approvalRequestId) : null;
+
+      const txRes = await db.runTransaction(async (tx: any) => {
+        // Strict Firestore transaction ordering: ALL reads before ANY writes
+        const [snap, closingSnaps, reqSnap] = await Promise.all([
+          tx.get(cashRef),
+          Promise.all(closingCandidateIds.map((cid) => tx.get(db.collection('daily_cash_closings').doc(cid)))),
+          reqRef ? tx.get(reqRef) : Promise.resolve(null)
+        ]);
+        if (!snap.exists) {
+          return { ok: false, status: 404, error: 'Cash ledger entry not found.' };
+        }
+        const cur = snap.data() || {};
+        const isFeeLinked = isFeeLinkedCashLedgerRecord(cur);
+        if (isFeeLinked) {
+          return {
+            ok: false,
+            status: 403,
+            code: 'FEE_LINKED_PROTECTED',
+            error: 'Fee-linked cash ledger entries cannot be cancelled directly. Use Refund or Payment Cancellation instead.'
+          };
+        }
+        if (String(cur.status || 'ACTIVE').toUpperCase() === 'CANCELLED') {
+          return { ok: false, status: 409, code: 'ALREADY_CANCELLED', error: 'Cash ledger entry is already cancelled.' };
+        }
+
+        const liveEntryDateRaw = String(cur.date || cur.dateBS || cur.canonicalDateYMD || '').trim();
+        const liveCanonicalEntryYMD = canonicalizeServerBSDateYMD(liveEntryDateRaw);
+
+        let isClosedDay = false;
+        let closedStatusLabel = 'CLOSED';
+        for (const cSnap of closingSnaps) {
+          if (cSnap.exists && isServerDailyClosingLocked(cSnap.data())) {
+            isClosedDay = true;
+            closedStatusLabel = String(cSnap.data()?.status || 'LOCKED').toUpperCase();
+            break;
+          }
+        }
+
+        let verifiedApproval: any = null;
+        if (isClosedDay) {
+          if (!reqRef || !approvalToken) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'DAILY_CASH_CLOSED',
+              error: `Daily cash register for ${liveEntryDateRaw} (${liveCanonicalEntryYMD}) is ${closedStatusLabel} and locked. A bound single-use Primary Admin approval token is required to cancel a cash ledger entry on a closed date.`
+            };
+          }
+          if (!reqSnap || !reqSnap.exists) {
+            return { ok: false, status: 404, code: 'APPROVAL_NOT_FOUND', error: 'Primary Admin approval request not found.' };
+          }
+          const rec = reqSnap.data() as any;
+          const opType = String(rec.operationType || '').trim().toUpperCase();
+          // NEW-04 Mismatch A fix: include POST_CLOSING_PAYMENT matching TransactionHistoryTab.tsx:242
+          const allowedCancelOps = [
+            'DAILY_CASH_REOPEN_OVERRIDE',
+            'POST_CLOSING_PAYMENT',
+            'BACKDATED_MUTATION',
+            'PETTY_CASH_ABOVE_THRESHOLD',
+            'PAYMENT_CANCELLATION'
+          ];
+          if (!allowedCancelOps.includes(opType)) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'OPERATION_MISMATCH',
+              error: `Approval token operationType "${rec.operationType}" cannot authorize cancelling a closed-day cash ledger entry.`
+            };
+          }
+          const entryAmt = Math.round(Number(cur.amount || 0));
+          // Strict target & date binding (do NOT fallback to targetId when rec.targetId is missing)
+          const boundTargetId = String(rec.targetId || '').trim();
+          const validCancelTargets = new Set([targetId, liveCanonicalEntryYMD, liveEntryDateRaw].filter(Boolean));
+          if (!boundTargetId || !validCancelTargets.has(boundTargetId)) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'TARGET_MISMATCH',
+              error: `Approval token targetId ("${boundTargetId || 'empty'}") does not match cash ledger entry "${targetId}".`
+            };
+          }
+          if (rec.extra && typeof rec.extra === 'object' && rec.extra.dateBS) {
+            const extraDateCanonical = canonicalizeServerBSDateYMD(String(rec.extra.dateBS));
+            if (extraDateCanonical !== liveCanonicalEntryYMD) {
+              return {
+                ok: false,
+                status: 403,
+                code: 'TARGET_MISMATCH',
+                error: `Approval token dateBS ("${String(rec.extra.dateBS)}") does not match cash ledger entry date "${liveCanonicalEntryYMD}".`
+              };
+            }
+          }
+          const studentId = String(body.studentId !== undefined ? body.studentId : (rec.studentId || '')).trim();
+          const expectedHash = computeServerApprovalPayloadHash({
+            operationType: opType,
+            studentId,
+            amount: entryAmt,
+            targetId: boundTargetId,
+            extra: rec.extra && typeof rec.extra === 'object' ? rec.extra : {}
+          });
+          const check = validateBoundApprovalConsumption({
+            record: rec,
+            rawToken: approvalToken,
+            operationType: opType,
+            studentId,
+            amount: entryAmt,
+            targetId: boundTargetId,
+            payloadHash: expectedHash,
+            nowMs: Date.now()
+          });
+          if (!check.valid) {
+            if (check.code === 'EXPIRED' && rec.status === 'APPROVED') {
+              tx.set(reqRef, { status: 'EXPIRED', updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+            }
+            return { ok: false, status: 403, code: check.code, error: check.error || 'Primary Admin approval token rejected.' };
+          }
+          const nowMs = Date.now();
+          const nowIso = new Date(nowMs).toISOString();
+          tx.set(
+            reqRef,
+            {
+              status: 'CONSUMED',
+              consumedAtMs: nowMs,
+              consumedAtIso: nowIso,
+              consumedByUid: adminUser.uid,
+              consumedByEmail: adminUser.email,
+              updatedAt: FieldValue.serverTimestamp()
+            },
+            { merge: true }
+          );
+          verifiedApproval = {
+            requestId: approvalRequestId,
+            operationType: opType,
+            approvedByUid: rec.approvedByUid,
+            approvedByName: rec.approvedByName,
+            consumedAtIso: nowIso
+          };
+        }
+
+        const actorName = String(adminUser.userData?.fullName || adminUser.email || 'Administrator');
+        tx.set(cashRef, {
+          status: 'CANCELLED',
+          cancelledAt: FieldValue.serverTimestamp(),
+          cancelledAtIso: new Date().toISOString(),
+          cancelledBy: actorName,
+          cancelledByEmail: adminUser.email,
+          cancellationReason: reason || 'Cash register entry cancelled with administrator verification',
+          physicalPostingStatus: 'Correction Required',
+          ...(verifiedApproval ? { approvalRequestId: verifiedApproval.requestId } : {}),
+          updatedAt: FieldValue.serverTimestamp()
+        }, { merge: true });
+        return { ok: true, status: 200, prev: cur, actorName, verifiedApproval };
+      });
+
+      if (!txRes.ok) {
+        return res.status(txRes.status).json({ error: (txRes as any).error, code: (txRes as any).code });
+      }
+
+      const prev = (txRes as any).prev;
+      const verifiedApproval = (txRes as any).verifiedApproval;
+      await recordServerAuditLog({
+        actorUid: adminUser.uid,
+        actorEmail: adminUser.email,
+        actorName: (txRes as any).actorName,
+        actorRole: adminUser.role,
+        adminTier: adminUser.adminTier,
+        targetType: 'cash_ledger',
+        targetId,
+        studentName: String(prev.category || 'Cash Register Entry'),
+        action: 'TRANSACTION_CANCELLED',
+        category: 'fee_governance',
+        previousValue: `Type: ${prev.type || 'Expense'} | Category: ${prev.category} | Amount: NRs. ${Number(prev.amount || 0).toLocaleString()}`,
+        newValue: 'CASH REGISTER ENTRY MARKED CANCELLED (IMMUTABLE AUDIT PRESERVED)',
+        afterState: {
+          status: 'CANCELLED',
+          ...(verifiedApproval ? { verifiedApproval } : {})
+        },
+        result: 'SUCCESS',
+        reason: reason || 'Cash register entry cancelled with authorization',
+        includeLedger: true
+      });
+      return res.json({ success: true, verifiedApproval });
+    } catch (err: any) {
+      console.error('[CASH_LEDGER] cancel error:', err);
+      return res.status(500).json({ error: 'Failed to cancel cash ledger entry.' });
+    }
+  });
+
+  // 3g. Server-Authoritative Daily Cash Closing & Variance Enforcement (P1-FIN-02)
+  app.post('/api/fees/daily-closing/submit', rateLimiter(30, 60000), async (req: Request, res: Response) => {
+    try {
+      const adminUser = await requireAdminAuth(req, res);
+      if (!adminUser) return;
+      const body = req.body || {};
+      const rawDateBS = String(body.dateBS || '').trim();
+      const canonicalDateBS = canonicalizeServerBSDateYMD(rawDateBS) || rawDateBS.replace(/[^0-9-]/g, '');
+      if (!canonicalDateBS || !/^\d{4}-\d{2}-\d{2}$/.test(canonicalDateBS)) {
+        return res.status(400).json({ code: 'INVALID_BS_DATE', error: 'Valid BS Date (YYYY-MM-DD) is required for daily cash closing.' });
+      }
+
+      const todayBsDateYMD = formatBSDateYMD(new Date());
+      if (todayBsDateYMD && /^\d{4}-\d{2}-\d{2}$/.test(todayBsDateYMD) && canonicalDateBS > todayBsDateYMD) {
+        return res.status(400).json({
+          code: 'FUTURE_DATE_NOT_ALLOWED',
+          error: `Cannot close future business date ${canonicalDateBS} (current BS date is ${todayBsDateYMD}).`
+        });
+      }
+
+      const rawOpeningInput = body.openingCashBalance !== undefined && body.openingCashBalance !== null && body.openingCashBalance !== ''
+        ? body.openingCashBalance
+        : (body.openingCash !== undefined && body.openingCash !== null && body.openingCash !== '' ? body.openingCash : 0);
+      const parsedOpening = Number(rawOpeningInput);
+      if (!Number.isFinite(parsedOpening) || !Number.isInteger(parsedOpening) || parsedOpening < 0) {
+        return res.status(400).json({
+          code: 'INVALID_WHOLE_NPR_INTEGER',
+          error: 'Opening cash balance must be a non-negative whole NPR integer.'
+        });
+      }
+      const rawOpening = parsedOpening;
+
+      const denomsInput = body.denominations && typeof body.denominations === 'object' ? body.denominations : null;
+      const denomNotes = [1000, 500, 100, 50, 20, 10, 5, 2, 1] as const;
+      const cleanDenominations: Record<string, number> = {};
+      let denomSum = 0;
+      let hasAnyDenomKey = false;
+      for (const note of denomNotes) {
+        const hasKey = Boolean(denomsInput && Object.prototype.hasOwnProperty.call(denomsInput, String(note)));
+        if (hasKey) hasAnyDenomKey = true;
+        const rawNoteCnt = hasKey ? Number((denomsInput as any)[note]) : 0;
+        if (!Number.isFinite(rawNoteCnt) || !Number.isInteger(rawNoteCnt) || rawNoteCnt < 0) {
+          return res.status(400).json({
+            code: 'INVALID_WHOLE_NPR_INTEGER',
+            error: `Denomination count for NPR ${note} must be a non-negative whole integer.`
+          });
+        }
+        cleanDenominations[String(note)] = rawNoteCnt;
+        denomSum += note * rawNoteCnt;
+      }
+      const hasCoinsKey = Boolean(denomsInput && Object.prototype.hasOwnProperty.call(denomsInput, 'coins'));
+      const rawCoinsAmt = hasCoinsKey ? Number((denomsInput as any).coins) : 0;
+      if (!Number.isFinite(rawCoinsAmt) || !Number.isInteger(rawCoinsAmt) || rawCoinsAmt < 0) {
+        return res.status(400).json({
+          code: 'INVALID_WHOLE_NPR_INTEGER',
+          error: 'Coins amount must be a non-negative whole NPR integer.'
+        });
+      }
+      if (rawCoinsAmt > 0) cleanDenominations.coins = rawCoinsAmt;
+      denomSum += rawCoinsAmt;
+
+      const hasClientCounted = body.countedActualCash !== undefined && body.countedActualCash !== null && body.countedActualCash !== '';
+      const clientCounted = hasClientCounted ? Number(body.countedActualCash) : null;
+      if (clientCounted !== null && (!Number.isFinite(clientCounted) || !Number.isInteger(clientCounted) || clientCounted < 0)) {
+        return res.status(400).json({
+          code: 'INVALID_WHOLE_NPR_INTEGER',
+          error: 'Counted actual cash must be a non-negative whole NPR integer.'
+        });
+      }
+      if (hasAnyDenomKey && denomSum > 0 && clientCounted !== null && clientCounted !== denomSum) {
+        return res.status(400).json({
+          code: 'DENOMINATION_MISMATCH',
+          error: `Denomination total (NPR ${denomSum}) does not match countedActualCash (NPR ${clientCounted}).`
+        });
+      }
+      const countedActualCash = (hasAnyDenomKey && (denomSum > 0 || clientCounted === null))
+        ? denomSum
+        : Math.max(0, clientCounted ?? 0);
+
+      const varianceExplanation = String(body.varianceExplanation || '').trim().slice(0, 500);
+      const handoverNote = String(body.handoverNote || '').trim().slice(0, 500);
+      const handedOverTo = String(body.handedOverTo || '').trim().slice(0, 150);
+      const approvalRequestId = String(body.approvalRequestId || body.primaryApprovalRequestId || body.requestId || '').trim();
+      const approvalToken = String(body.approvalToken || body.primaryApprovalToken || '').trim();
+
+      const db = resolveServerDb();
+      // Query authoritative transactions, refund_records, and cash_ledger to compute server-side expectedClosingCash
+      const [txSnap, refundSnap, ledgerSnap] = await Promise.all([
+        db.collection('transactions').get(),
+        db.collection('refund_records').get(),
+        db.collection('cash_ledger').get()
+      ]);
+
+      let grossFeeCashCollections = 0;
+      let collectionCount = 0;
+      txSnap.docs.forEach((d: any) => {
+        const txData = d.data() || {};
+        const st = String(txData.status || 'SUCCESS').toUpperCase();
+        if (st === 'CANCELLED' || st === 'VOID' || st === 'VOIDED') return;
+        const txDateRaw = String(txData.dateBS || txData.date || '').trim();
+        const txDateCanonical = canonicalizeServerBSDateYMD(txDateRaw);
+        if (txDateCanonical !== canonicalDateBS && txDateRaw !== rawDateBS && txDateRaw !== canonicalDateBS) return;
+        const tendered = Math.max(0, Math.round(Number(txData.cashTendered ?? txData.cashReceived ?? txData.amountPaid ?? txData.amount ?? 0)));
+        const changeRet = Math.max(0, Math.round(Number(txData.changeReturned ?? txData.excessReturned ?? 0)));
+        const netRetained = Math.max(0, tendered - changeRet);
+        if (netRetained > 0) {
+          grossFeeCashCollections += netRetained;
+          collectionCount += 1;
+        }
+      });
+
+      let refundsOutflow = 0;
+      let refundCount = 0;
+      refundSnap.docs.forEach((d: any) => {
+        const rf = d.data() || {};
+        const st = String(rf.status || 'COMPLETED').toUpperCase();
+        // Counter excess returns (RETURNED_TO_GUARDIAN) are already deducted above via changeReturned
+        if (st === 'CANCELLED' || st === 'REJECTED' || rf.type === 'EXCESS_CASH_RETURN' || st === 'RETURNED_TO_GUARDIAN') return;
+        const rDateRaw = String(rf.refundDateBS || rf.dateBS || rf.date || '').trim();
+        const rDateCanonical = canonicalizeServerBSDateYMD(rDateRaw);
+        if (rDateCanonical !== canonicalDateBS && rDateRaw !== rawDateBS && rDateRaw !== canonicalDateBS) return;
+        const amt = Math.max(0, Math.round(Number(rf.refundAmount ?? rf.amount ?? 0)));
+        if (amt > 0) {
+          refundsOutflow += amt;
+          refundCount += 1;
+        }
+      });
+
+      let pettyCashOutflow = 0;
+      let pettyCashCount = 0;
+      ledgerSnap.docs.forEach((d: any) => {
+        const ex = d.data() || {};
+        const st = String(ex.status || 'ACTIVE').toUpperCase();
+        if (st === 'CANCELLED' || st === 'VOID' || st === 'DELETED') return;
+        if (String(ex.type || 'Expense') !== 'Expense') return;
+        const cat = String(ex.category || '');
+        if (cat === 'Fee Refund' || cat === 'Excess Return to Guardian' || ex.entryKind === 'REFUND_OUTFLOW') return;
+        const eDateRaw = String(ex.dateBS || ex.date || ex.canonicalDateYMD || '').trim();
+        const eDateCanonical = canonicalizeServerBSDateYMD(eDateRaw);
+        if (eDateCanonical !== canonicalDateBS && eDateRaw !== rawDateBS && eDateRaw !== canonicalDateBS) return;
+        const amt = Math.max(0, Math.round(Number(ex.amount ?? ex.expenseAmount ?? 0)));
+        if (amt > 0) {
+          pettyCashOutflow += amt;
+          pettyCashCount += 1;
+        }
+      });
+
+      const expectedClosingCash = rawOpening + grossFeeCashCollections - refundsOutflow - pettyCashOutflow;
+      const variance = countedActualCash - expectedClosingCash;
+
+      if (variance !== 0 && !varianceExplanation) {
+        return res.status(400).json({
+          code: 'VARIANCE_EXPLANATION_REQUIRED',
+          error: 'Variance explanation is required when counted cash differs from authoritative expected closing cash.',
+          expectedClosingCash,
+          countedActualCash,
+          variance
+        });
+      }
+
+      const closingRef = db.collection('daily_cash_closings').doc(canonicalDateBS);
+      const legacyClosingRef = rawDateBS && rawDateBS !== canonicalDateBS && !rawDateBS.includes('/')
+        ? db.collection('daily_cash_closings').doc(rawDateBS)
+        : null;
+      const reqRef = approvalRequestId ? db.collection('fee_approval_requests').doc(approvalRequestId) : null;
+      const actorName = String(adminUser.userData?.fullName || adminUser.email || 'Administrator');
+
+      const txRes = await db.runTransaction(async (tx: any) => {
+        const [existingSnap, legacyExistingSnap, reqSnap] = await Promise.all([
+          tx.get(closingRef),
+          legacyClosingRef ? tx.get(legacyClosingRef) : Promise.resolve(null),
+          reqRef ? tx.get(reqRef) : Promise.resolve(null)
+        ]);
+        if (
+          (existingSnap.exists && isServerDailyClosingLocked(existingSnap.data())) ||
+          (legacyExistingSnap?.exists && isServerDailyClosingLocked(legacyExistingSnap.data()))
+        ) {
+          return {
+            ok: false,
+            status: 409,
+            code: 'DAILY_CASH_ALREADY_CLOSED',
+            error: `Daily cash closing for ${canonicalDateBS} is already CLOSED and locked.`
+          };
+        }
+
+        let primaryApprovedByName = '';
+        if (variance !== 0) {
+          if (!reqRef || !approvalToken) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'PRIMARY_APPROVAL_REQUIRED',
+              error: `Server-computed daily cash variance is NPR ${variance} (Expected: NPR ${expectedClosingCash}, Counted: NPR ${countedActualCash}). A bound single-use Primary Admin DAILY_CLOSING_VARIANCE approval token is required.`,
+              expectedClosingCash,
+              countedActualCash,
+              variance
+            };
+          }
+          if (!reqSnap || !reqSnap.exists) {
+            return { ok: false, status: 404, code: 'APPROVAL_NOT_FOUND', error: 'Primary Admin approval request not found.' };
+          }
+          const rec = reqSnap.data() as any;
+          const opType = String(rec.operationType || '').trim().toUpperCase();
+          if (!['DAILY_CLOSING_VARIANCE', 'DAILY_CASH_REOPEN_OVERRIDE'].includes(opType)) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'OPERATION_MISMATCH',
+              error: `Approval token operationType "${rec.operationType}" cannot authorize a daily cash closing variance.`
+            };
+          }
+          const absVariance = Math.abs(variance);
+          const recAmount = Math.round(Number(rec.amount || 0));
+          if (recAmount !== absVariance) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'AMOUNT_MISMATCH',
+              error: `Approval token amount (NPR ${recAmount}) does not match authoritative server variance magnitude (NPR ${absVariance}).`
+            };
+          }
+          const boundTargetId = String(rec.targetId || canonicalDateBS).trim();
+          const canonicalBoundTarget = canonicalizeServerBSDateYMD(boundTargetId) || boundTargetId;
+          if (canonicalBoundTarget !== canonicalDateBS && boundTargetId !== canonicalDateBS && boundTargetId !== rawDateBS) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'TARGET_MISMATCH',
+              error: `Approval token targetId ("${boundTargetId}") does not match closing date "${canonicalDateBS}".`
+            };
+          }
+          const recExtra = rec.extra && typeof rec.extra === 'object' ? rec.extra : {};
+          if (recExtra.variance !== undefined && recExtra.variance !== null && Math.round(Number(recExtra.variance)) !== variance) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'VARIANCE_SIGN_MISMATCH',
+              error: `Approval token signed variance (NPR ${recExtra.variance}) does not match authoritative server variance (NPR ${variance}).`
+            };
+          }
+          if (recExtra.dateBS && canonicalizeServerBSDateYMD(String(recExtra.dateBS)) !== canonicalDateBS) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'TARGET_MISMATCH',
+              error: `Approval token extra.dateBS ("${recExtra.dateBS}") does not match closing date "${canonicalDateBS}".`
+            };
+          }
+          const studentId = String(rec.studentId ?? '').trim();
+          const expectedHash = computeServerApprovalPayloadHash({
+            operationType: opType,
+            studentId,
+            amount: absVariance,
+            targetId: boundTargetId,
+            extra: recExtra
+          });
+          const check = validateBoundApprovalConsumption({
+            record: rec,
+            rawToken: approvalToken,
+            operationType: opType,
+            studentId,
+            amount: absVariance,
+            targetId: boundTargetId,
+            payloadHash: expectedHash,
+            nowMs: Date.now()
+          });
+          if (!check.valid) {
+            if (check.code === 'EXPIRED' && rec.status === 'APPROVED') {
+              tx.set(reqRef, { status: 'EXPIRED', updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+            }
+            return { ok: false, status: 403, code: check.code, error: check.error || 'Primary Admin approval token rejected.' };
+          }
+          const nowMs = Date.now();
+          tx.set(
+            reqRef,
+            {
+              status: 'CONSUMED',
+              consumedAtMs: nowMs,
+              consumedAtIso: new Date(nowMs).toISOString(),
+              consumedByUid: adminUser.uid,
+              consumedByEmail: adminUser.email,
+              updatedAt: FieldValue.serverTimestamp()
+            },
+            { merge: true }
+          );
+          primaryApprovedByName = String(rec.approvedByName || actorName);
+        }
+
+        const nowIso = new Date().toISOString();
+        const closingRecord = {
+          id: canonicalDateBS,
+          dateBS: canonicalDateBS,
+          openingCashBalance: rawOpening,
+          grossFeeCashCollections,
+          refundsOutflow,
+          pettyCashOutflow,
+          expectedClosingCash,
+          countedActualCash,
+          variance,
+          requiresPrimaryVarianceApproval: variance !== 0,
+          collectionCount,
+          refundCount,
+          pettyCashCount,
+          status: 'CLOSED',
+          isLocked: true,
+          denominations: cleanDenominations,
+          varianceExplanation,
+          handoverNote,
+          handedOverTo,
+          closedByUid: adminUser.uid,
+          closedByName: actorName,
+          closedByEmail: adminUser.email || '',
+          closedAtIso: nowIso,
+          primaryApprovalRequestId: variance !== 0 ? approvalRequestId : '',
+          primaryApprovedByName
+        };
+
+        tx.set(closingRef, {
+          ...closingRecord,
+          createdAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp()
+        });
+
+        return { ok: true, status: 201, closing: closingRecord };
+      });
+
+      if (!txRes.ok) {
+        return res.status(txRes.status).json({
+          error: (txRes as any).error,
+          code: (txRes as any).code,
+          ...((txRes as any).expectedClosingCash !== undefined
+            ? {
+                expectedClosingCash: (txRes as any).expectedClosingCash,
+                countedActualCash: (txRes as any).countedActualCash,
+                variance: (txRes as any).variance
+              }
+            : {})
+        });
+      }
+
+      const closing = (txRes as any).closing;
+      await recordServerAuditLog({
+        actorUid: adminUser.uid,
+        actorEmail: adminUser.email,
+        actorName,
+        actorRole: adminUser.role,
+        adminTier: adminUser.adminTier,
+        targetType: 'daily_cash_closing',
+        targetId: canonicalDateBS,
+        action: 'DAILY_CASH_CLOSED',
+        category: 'daily_cash_closing',
+        newValue: `Date: ${canonicalDateBS} | Opening: NPR ${closing.openingCashBalance} | Expected: NPR ${closing.expectedClosingCash} | Counted: NPR ${closing.countedActualCash} | Variance: NPR ${closing.variance}`,
+        afterState: {
+          dateBS: canonicalDateBS,
+          openingCashBalance: closing.openingCashBalance,
+          grossFeeCashCollections: closing.grossFeeCashCollections,
+          refundsOutflow: closing.refundsOutflow,
+          pettyCashOutflow: closing.pettyCashOutflow,
+          expectedClosingCash: closing.expectedClosingCash,
+          countedActualCash: closing.countedActualCash,
+          variance: closing.variance,
+          status: closing.status,
+          isLocked: true,
+          primaryApprovalRequestId: closing.primaryApprovalRequestId || ''
+        },
+        result: 'SUCCESS',
+        reason: varianceExplanation || handoverNote || `Closed daily cash drawer for ${canonicalDateBS}`,
+        includeLedger: true
+      });
+
+      return res.status(201).json({ success: true, closing });
+    } catch (err: any) {
+      console.error('[DAILY_CASH_CLOSING] submit error:', err);
+      return res.status(500).json({ error: 'Failed to submit daily cash closing.' });
+    }
+  });
+
+  // 3h. Server-Authoritative Physical Cash Fee Payment Execution (P1-FIN-03 & P1-FIN-04)
+  app.post('/api/fees/payments/execute-cash', rateLimiter(60, 60000), async (req: Request, res: Response) => {
+    try {
+      const adminUser = await requireAdminAuth(req, res);
+      if (!adminUser) return;
+      const body = req.body || {};
+
+      // Enforce strict physical cash-only policy (no QR, eSewa, Khalti, Fonepay, bank, or cheque)
+      const rawMethod = body.method ?? body.paymentMethod;
+      if (rawMethod !== undefined && rawMethod !== null && String(rawMethod).trim() !== '') {
+        if (String(rawMethod).trim().toLowerCase() !== 'cash') {
+          return res.status(400).json({
+            code: 'CASH_ONLY_POLICY_VIOLATION',
+            error: `Payment method "${String(rawMethod)}" is not allowed. Shikshantar Academy accepts physical cash payments only.`
+          });
+        }
+      }
+
+      const isWholeNonNegInt = (val: unknown): boolean => {
+        if (val === undefined || val === null || typeof val === 'boolean') return false;
+        if (typeof val === 'number') return Number.isFinite(val) && Number.isInteger(val) && val >= 0;
+        if (typeof val === 'string') {
+          const t = val.trim();
+          return /^[0-9]+$/.test(t) && Number.isSafeInteger(Number(t));
+        }
+        return false;
+      };
+      const toInt = (val: unknown): number => (isWholeNonNegInt(val) ? Number(String(val).trim()) : 0);
+
+      const rawCash = body.cashTendered !== undefined ? body.cashTendered : body.cashCollection;
+      if (!isWholeNonNegInt(rawCash)) {
+        return res.status(400).json({
+          code: 'INVALID_CASH_TENDERED',
+          error: `Invalid Cash Tendered: "${String(rawCash)}". Cash amounts must be whole integer Nepalese Rupees.`
+        });
+      }
+      if (!isWholeNonNegInt(body.netPayable)) {
+        return res.status(400).json({
+          code: 'INVALID_NET_PAYABLE',
+          error: `Invalid Net Payable: "${String(body.netPayable)}". Net payable must be a valid whole integer NPR amount.`
+        });
+      }
+      if (body.amountApplied !== undefined && body.amountApplied !== null && body.amountApplied !== '' && !isWholeNonNegInt(body.amountApplied)) {
+        return res.status(400).json({
+          code: 'INVALID_AMOUNT_APPLIED',
+          error: `Invalid Amount Applied: "${String(body.amountApplied)}". Must be a whole integer NPR amount.`
+        });
+      }
+      if (body.existingAdvanceToConsume !== undefined && body.existingAdvanceToConsume !== null && body.existingAdvanceToConsume !== '' && !isWholeNonNegInt(body.existingAdvanceToConsume)) {
+        return res.status(400).json({
+          code: 'INVALID_ADVANCE_AMOUNT',
+          error: `Invalid Existing Advance Amount: "${String(body.existingAdvanceToConsume)}". Must be a whole integer NPR amount.`
+        });
+      }
+      if (body.baseAmount !== undefined && body.baseAmount !== null && body.baseAmount !== '' && !isWholeNonNegInt(body.baseAmount)) {
+        return res.status(400).json({
+          code: 'INVALID_WHOLE_NPR_INTEGER',
+          error: `Invalid Base Amount: "${String(body.baseAmount)}". Must be a whole integer NPR amount.`
+        });
+      }
+      if (Array.isArray(body.additionalCharges)) {
+        for (const ch of body.additionalCharges) {
+          if (!isWholeNonNegInt(ch?.amount ?? 0)) {
+            return res.status(400).json({
+              code: 'INVALID_WHOLE_NPR_INTEGER',
+              error: `Invalid Additional Charge amount: "${String(ch?.amount)}". Must be a whole integer NPR amount.`
+            });
+          }
+        }
+      }
+      if (Array.isArray(body.discounts)) {
+        for (const dc of body.discounts) {
+          if (!isWholeNonNegInt(dc?.amount ?? 0)) {
+            return res.status(400).json({
+              code: 'INVALID_WHOLE_NPR_INTEGER',
+              error: `Invalid Discount amount: "${String(dc?.amount)}". Must be a whole integer NPR amount.`
+            });
+          }
+        }
+      }
+
+      const studentObj = body.student && typeof body.student === 'object' ? body.student : {};
+      const studentId = String(studentObj.id || body.studentId || '').trim();
+      if (!studentId || studentId.includes('/')) {
+        return res.status(400).json({ code: 'INVALID_STUDENT_ID', error: 'Valid student.id is required for cash payment execution.' });
+      }
+
+      const rawReceiptNo = String(body.receiptNo || '').trim();
+      const cleanReceipt = rawReceiptNo.toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+      if (!cleanReceipt) {
+        return res.status(400).json({ code: 'INVALID_RECEIPT_NO', error: 'A valid Receipt Number is required for cash payment execution.' });
+      }
+
+      const cashTendered = toInt(rawCash);
+      const clientNetPayable = toInt(body.netPayable);
+      const requestedExistingAdvance = body.applyExistingAdvance
+        ? toInt(body.existingAdvanceToConsume ?? studentObj.advanceBalance ?? 0)
+        : toInt(body.existingAdvanceToConsume ?? 0);
+
+      if (cashTendered <= 0 && requestedExistingAdvance <= 0) {
+        return res.status(400).json({
+          code: 'NON_POSITIVE_PAYMENT',
+          error: 'Cash Tendered (or Existing Advance Applied) must be a positive whole integer greater than 0.'
+        });
+      }
+
+      const now = new Date();
+      const todayBsDate = formatBSDate(now);
+      const todayBsDateYMD = formatBSDateYMD(now);
+      const requestedDateRaw = String(body.businessDateBS || body.dateBS || '').trim();
+      let bsDate = todayBsDate;
+      let bsDateYMD = todayBsDateYMD;
+      if (requestedDateRaw) {
+        const canonicalRequested = canonicalizeServerBSDateYMD(requestedDateRaw);
+        if (!canonicalRequested || !/^\d{4}-\d{2}-\d{2}$/.test(canonicalRequested)) {
+          return res.status(400).json({
+            code: 'INVALID_BS_DATE',
+            error: `Invalid BS payment date "${requestedDateRaw}". Expected YYYY-MM-DD (e.g. 2083-01-15).`
+          });
+        }
+        if (canonicalRequested > todayBsDateYMD) {
+          return res.status(400).json({
+            code: 'FUTURE_DATE_NOT_ALLOWED',
+            error: `Cannot record cash payment for future BS date ${canonicalRequested} (today is ${todayBsDateYMD}).`
+          });
+        }
+        bsDate = requestedDateRaw;
+        bsDateYMD = canonicalRequested;
+      }
+
+      const bsYear = getBSYearMonthDate(now).year;
+      const cleanYear = String(body.academicYear || body.prefilledBillData?.academicYear || bsYear).replace(/\D/g, '') || String(bsYear);
+      const operatorName = String(adminUser.userData?.fullName || body.operatorName || adminUser.email || 'Admin Fee Desk');
+      const operatorUid = adminUser.uid;
+
+      const txId = `TXN_${cleanReceipt}`;
+      const paymentGroupId = String(body.paymentGroupId || `PAY_${cleanReceipt}`).trim();
+      const db = resolveServerDb();
+      const txDocRef = db.collection('transactions').doc(txId);
+      const receiptLockRef = db.collection('payment_receipt_locks').doc(cleanReceipt);
+      const cashLedgerDocRef = db.collection('cash_ledger').doc(`LEDGER_${cleanReceipt}`);
+      const closingCandidateIds = Array.from(
+        new Set(
+          [bsDateYMD, bsDate, requestedDateRaw]
+            .map((v) => String(v || '').trim())
+            .filter((v) => Boolean(v) && !v.includes('/'))
+        )
+      );
+      const approvalRequestId = String(body.primaryApprovalRequestId || body.approvalRequestId || '').trim();
+      const approvalToken = String(body.primaryApprovalToken || body.approvalToken || '').trim();
+      const approvalReqRef = approvalRequestId ? db.collection('fee_approval_requests').doc(approvalRequestId) : null;
+      const rawBillId = String(body.prefilledBillData?.id || '').trim();
+      if (rawBillId && rawBillId.includes('/')) {
+        return res.status(400).json({ code: 'INVALID_BILL_ID', error: 'Invalid prefilledBillData.id.' });
+      }
+      const billDocRef = rawBillId ? db.collection('remitBills').doc(rawBillId) : null;
+
+      // Phase 1 (Pre-transaction discovery): locate authoritative studentFees & active student_advances refs
+      const [preStudentFeesSnap, preAdvSnap] = await Promise.all([
+        db.collection('studentFees').where('studentId', '==', studentId).get(),
+        requestedExistingAdvance > 0
+          ? db.collection('student_advances').where('studentId', '==', studentId).where('status', '==', 'ACTIVE').get()
+          : Promise.resolve({ docs: [] as any[] })
+      ]);
+
+      const preStudentFeeRefs: Array<{ id: string; ref: any }> = [];
+      (preStudentFeesSnap.docs || []).forEach((d: any) => {
+        if (d?.id && d?.ref) preStudentFeeRefs.push({ id: d.id, ref: d.ref });
+      });
+
+      const activeAdvanceRefs: Array<{ id: string; ref: any; createdAtMs: number }> = [];
+      (preAdvSnap.docs || []).forEach((d: any) => {
+        const data = d.data() || {};
+        const rem = toInt(data.remainingCredit ?? data.remainingBalance ?? data.amount ?? 0);
+        if (rem > 0) {
+          const tsMs = data.createdAt?.seconds ? data.createdAt.seconds * 1000 : new Date(data.dateBS || 0).getTime() || 0;
+          activeAdvanceRefs.push({ id: d.id, ref: d.ref, createdAtMs: tsMs });
+        }
+      });
+      activeAdvanceRefs.sort((a, b) => a.createdAtMs - b.createdAtMs);
+
+      const normalizeFeeTypeSrv = (raw: string): string => {
+        const lower = String(raw || '').toLowerCase();
+        if (lower.includes('tuition') || lower.includes('monthly')) return 'Tuition Fee';
+        if (lower.includes('transport') || lower.includes('bus')) return 'Transportation Fee';
+        if (lower.includes('exam') || lower.includes('terminal')) return 'Examination Fee';
+        if (lower.includes('admission')) return 'Admission Fee';
+        if (lower.includes('annual')) return 'Annual Fee';
+        if (lower.includes('computer')) return 'Computer Fee';
+        return String(raw || 'Tuition Fee').trim();
+      };
+      const normalizeMonthSrv = (m: string): string => {
+        const clean = String(m || '').trim().toLowerCase();
+        if (clean.includes('asar') || clean.includes('ashad')) return 'Ashadh';
+        const found = NEPALI_MONTHS.find((nm) => nm.toLowerCase() === clean);
+        return found || String(m || 'Baisakh').trim();
+      };
+      const monthSortIndex = (m: string): number => {
+        const norm = normalizeMonthSrv(m);
+        const idx = NEPALI_MONTHS.indexOf(norm);
+        return idx === -1 ? -1 : idx;
+      };
+
+      const txOutcome = await db.runTransaction(async (tx: any) => {
+        // Phase 2: STRICT ALL-READS-FIRST inside transaction
+        const [
+          existingTxSnap,
+          existingLockSnap,
+          closingSnaps,
+          approvalReqSnap,
+          studentSnap,
+          billDocSnap,
+          advSnaps,
+          liveFeeSnaps
+        ] = await Promise.all([
+          tx.get(txDocRef),
+          tx.get(receiptLockRef),
+          Promise.all(closingCandidateIds.map((cid) => tx.get(db.collection('daily_cash_closings').doc(cid)))),
+          approvalReqRef ? tx.get(approvalReqRef) : Promise.resolve(null),
+          tx.get(db.collection('users').doc(studentId)),
+          billDocRef ? tx.get(billDocRef) : Promise.resolve(null),
+          Promise.all(activeAdvanceRefs.map((adv) => tx.get(adv.ref))),
+          Promise.all(preStudentFeeRefs.map((sf) => tx.get(sf.ref)))
+        ]);
+
+        if (existingTxSnap.exists || existingLockSnap.exists) {
+          return {
+            ok: false,
+            status: 409,
+            code: 'DUPLICATE_RECEIPT',
+            error: `Duplicate transaction detected for Receipt ${rawReceiptNo}. Operation cancelled.`
+          };
+        }
+
+        if (!studentSnap.exists) {
+          return {
+            ok: false,
+            status: 404,
+            code: 'STUDENT_NOT_FOUND',
+            error: `Student record "${studentId}" does not exist.`
+          };
+        }
+
+        const studentData = studentSnap.data() || {};
+        const studentRole = String(studentData.role || 'student').trim().toLowerCase();
+        if (studentRole !== 'student') {
+          return {
+            ok: false,
+            status: 400,
+            code: 'INVALID_STUDENT_TARGET',
+            error: `Target user "${studentId}" has role "${studentRole}", not "student".`
+          };
+        }
+
+        let liveBillData: Record<string, any> | null = null;
+        let authoritativeBillTotal = 0;
+        let authoritativeBillPrevPaid = 0;
+        let authoritativeBillDue = 0;
+        if (billDocRef) {
+          if (!billDocSnap || !billDocSnap.exists) {
+            return {
+              ok: false,
+              status: 404,
+              code: 'REMIT_BILL_NOT_FOUND',
+              error: `Remit bill "${rawBillId}" was not found.`
+            };
+          }
+          liveBillData = billDocSnap.data() || {};
+          if (String(liveBillData.studentId || '').trim() !== studentId) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'BILL_STUDENT_MISMATCH',
+              error: `Remit bill "${rawBillId}" does not belong to student "${studentId}".`
+            };
+          }
+          const billStatusLower = String(liveBillData.status || '').trim().toLowerCase();
+          if (['void', 'cancelled', 'deleted'].includes(billStatusLower)) {
+            return {
+              ok: false,
+              status: 409,
+              code: 'BILL_VOIDED',
+              error: `Remit bill "${rawBillId}" has status "${liveBillData.status}" and cannot be settled.`
+            };
+          }
+          authoritativeBillTotal = toInt(liveBillData.totalAmount ?? liveBillData.amount ?? 0);
+          authoritativeBillPrevPaid = toInt(liveBillData.paidAmount ?? 0);
+          authoritativeBillDue = Math.max(0, authoritativeBillTotal - authoritativeBillPrevPaid);
+          if (authoritativeBillDue <= 0 || billStatusLower === 'paid') {
+            return {
+              ok: false,
+              status: 409,
+              code: 'BILL_ALREADY_PAID',
+              error: `Remit bill "${rawBillId}" is already fully paid.`
+            };
+          }
+        }
+
+        // Build authoritative live studentFees map strictly from Firestore studentFees docs
+        const liveFeeMap = new Map<string, {
+          id: string;
+          ref: any;
+          exists: boolean;
+          academicYear: string;
+          month: string;
+          type: string;
+          totalFee: number;
+          paidAmount: number;
+          dueAmount: number;
+          status: string;
+          remitBillId: string | null;
+        }>();
+
+        for (let i = 0; i < preStudentFeeRefs.length; i++) {
+          const snap = liveFeeSnaps[i];
+          if (!snap || !snap.exists) continue;
+          const d = snap.data() || {};
+          const fStatus = String(d.status || 'due').trim().toLowerCase();
+          if (['void', 'cancelled', 'deleted'].includes(fStatus)) continue;
+          const rawTotal = toInt(d.totalFee ?? d.amount ?? 0);
+          const rawPaid = toInt(d.paidAmount ?? 0);
+          const effectiveTotal = rawTotal > 0 ? rawTotal : rawPaid + toInt(d.dueAmount ?? 0);
+          const effectiveDue = Math.max(0, effectiveTotal - rawPaid);
+          liveFeeMap.set(preStudentFeeRefs[i].id, {
+            id: preStudentFeeRefs[i].id,
+            ref: preStudentFeeRefs[i].ref,
+            exists: true,
+            academicYear: String(d.academicYear || cleanYear).replace(/\D/g, '') || cleanYear,
+            month: String(d.month || 'Current').trim(),
+            type: String(d.type || 'Tuition Fee').trim(),
+            totalFee: effectiveTotal,
+            paidAmount: rawPaid,
+            dueAmount: effectiveDue,
+            status: effectiveDue === 0 ? 'paid' : (rawPaid > 0 ? 'partial' : 'due'),
+            remitBillId: d.remitBillId ? String(d.remitBillId) : null
+          });
+        }
+
+        const liveFeesList = Array.from(liveFeeMap.values()).sort((a, b) => {
+          const aIsBack = a.month.toLowerCase().includes('previous') || a.type.toLowerCase().includes('arrear');
+          const bIsBack = b.month.toLowerCase().includes('previous') || b.type.toLowerCase().includes('arrear');
+          if (aIsBack && !bIsBack) return -1;
+          if (!aIsBack && bIsBack) return 1;
+          const yrCmp = String(a.academicYear).localeCompare(String(b.academicYear));
+          if (yrCmp !== 0) return yrCmp;
+          return monthSortIndex(a.month) - monthSortIndex(b.month);
+        });
+
+        // Resolve target studentFees to allocate (authoritative Firestore docs first; synthesize only missing docs & tx.get them before any write)
+        const selectedFeeIds = new Set<string>();
+        const dueFeesToAllocate: Array<{
+          id: string;
+          ref: any;
+          academicYear: string;
+          month: string;
+          type: string;
+          totalFee: number;
+          paidAmount: number;
+          dueAmount: number;
+          remitBillId: string | null;
+        }> = [];
+        const syntheticCandidates: Array<{
+          id: string;
+          ref: any;
+          academicYear: string;
+          month: string;
+          type: string;
+          totalFee: number;
+          remitBillId: string | null;
+        }> = [];
+
+        const pushUniqueLiveFee = (fee: typeof liveFeesList[number]) => {
+          if (fee.dueAmount <= 0 || selectedFeeIds.has(fee.id)) return;
+          selectedFeeIds.add(fee.id);
+          dueFeesToAllocate.push({
+            id: fee.id,
+            ref: fee.ref,
+            academicYear: fee.academicYear,
+            month: fee.month,
+            type: fee.type,
+            totalFee: fee.totalFee,
+            paidAmount: fee.paidAmount,
+            dueAmount: fee.dueAmount,
+            remitBillId: fee.remitBillId
+          });
+        };
+
+        if (liveBillData && billDocRef) {
+          // 1. Prefer live studentFees already linked via remitBillId
+          const linkedFees = liveFeesList.filter((f) => f.remitBillId === billDocRef.id && f.dueAmount > 0);
+          linkedFees.forEach(pushUniqueLiveFee);
+
+          // 2. If linked fees did not cover the bill, match authoritative liveBillData.itemizedCharges against live studentFees
+          const billYear = String(liveBillData.academicYear || cleanYear).replace(/\D/g, '') || cleanYear;
+          const itemizedCharges = Array.isArray(liveBillData.itemizedCharges) ? liveBillData.itemizedCharges : [];
+          if (dueFeesToAllocate.length === 0 && itemizedCharges.length > 0) {
+            let billMonths: string[] = Array.isArray(liveBillData.coveredMonths) ? liveBillData.coveredMonths : [];
+            if (!billMonths.length && liveBillData.billingPeriod) {
+              const bp = String(liveBillData.billingPeriod);
+              billMonths = NEPALI_MONTHS.filter((m) => bp.toLowerCase().includes(m.toLowerCase()));
+            }
+            if (!billMonths.length) billMonths = ['Baisakh', 'Jestha', 'Ashadh'];
+
+            itemizedCharges.forEach((item: any) => {
+              const itemName = String(item.name || item.title || item.itemName || 'Fee');
+              const isBackDues = itemName.includes('Arrears') || itemName.includes('Outstanding') || itemName.includes('Back Dues');
+              const fType = normalizeFeeTypeSrv(itemName);
+              const itemAmount = toInt(item.total ?? item.amount ?? item.rate ?? 0);
+              const monthlyRate = item.rate && isWholeNonNegInt(item.rate)
+                ? toInt(item.rate)
+                : (billMonths.length ? Math.round(itemAmount / billMonths.length) : itemAmount);
+
+              if (isBackDues) {
+                const olderFees = liveFeesList.filter((f) => f.dueAmount > 0 && !billMonths.some((bm) => normalizeMonthSrv(bm) === normalizeMonthSrv(f.month)));
+                if (olderFees.length > 0) {
+                  olderFees.forEach(pushUniqueLiveFee);
+                } else if (itemAmount > 0) {
+                  const synthId = `${studentId}_${billYear}_BackDues_${billDocRef.id}`;
+                  if (!selectedFeeIds.has(synthId)) {
+                    selectedFeeIds.add(synthId);
+                    syntheticCandidates.push({
+                      id: synthId,
+                      ref: db.collection('studentFees').doc(synthId),
+                      academicYear: billYear,
+                      month: 'Previous Dues',
+                      type: 'Previous Arrears / Back Dues',
+                      totalFee: itemAmount,
+                      remitBillId: billDocRef.id
+                    });
+                  }
+                }
+              } else {
+                billMonths.forEach((mName) => {
+                  const existing = liveFeesList.find(
+                    (f) => normalizeMonthSrv(f.month) === normalizeMonthSrv(mName) && normalizeFeeTypeSrv(f.type) === fType && f.dueAmount > 0
+                  );
+                  if (existing) {
+                    pushUniqueLiveFee(existing);
+                  } else if (monthlyRate > 0) {
+                    const synthId = `${studentId}_${billYear}_${mName.replace(/\s+/g, '')}_${fType.replace(/\s+/g, '')}`;
+                    if (!selectedFeeIds.has(synthId)) {
+                      selectedFeeIds.add(synthId);
+                      syntheticCandidates.push({
+                        id: synthId,
+                        ref: db.collection('studentFees').doc(synthId),
+                        academicYear: billYear,
+                        month: mName,
+                        type: fType,
+                        totalFee: monthlyRate,
+                        remitBillId: billDocRef.id
+                      });
+                    }
+                  }
+                });
+              }
+            });
+          }
+        } else {
+          // Direct counter ledger payment: allocate strictly against live unpaid studentFees docs
+          liveFeesList.filter((f) => f.dueAmount > 0).forEach(pushUniqueLiveFee);
+
+          // Only if the student has zero live unpaid studentFees docs in Firestore, synthesize deterministic doc(s) from authoritative user rates
+          if (dueFeesToAllocate.length === 0) {
+            const tuitionRate = toInt(studentData.monthlyFee ?? body.baseAmount ?? 0);
+            const transportRate = toInt(studentData.transportFee ?? 0);
+            const targetMonth = body.selectedMonth ? String(body.selectedMonth).trim() : 'Baisakh';
+            if (tuitionRate > 0) {
+              const synthId = `${studentId}_${cleanYear}_${targetMonth.replace(/\s+/g, '')}_TuitionFee`;
+              selectedFeeIds.add(synthId);
+              syntheticCandidates.push({
+                id: synthId,
+                ref: db.collection('studentFees').doc(synthId),
+                academicYear: cleanYear,
+                month: targetMonth,
+                type: 'Tuition Fee',
+                totalFee: tuitionRate,
+                remitBillId: null
+              });
+            }
+            if (transportRate > 0) {
+              const synthId = `${studentId}_${cleanYear}_${targetMonth.replace(/\s+/g, '')}_TransportationFee`;
+              selectedFeeIds.add(synthId);
+              syntheticCandidates.push({
+                id: synthId,
+                ref: db.collection('studentFees').doc(synthId),
+                academicYear: cleanYear,
+                month: targetMonth,
+                type: 'Transportation Fee',
+                totalFee: transportRate,
+                remitBillId: null
+              });
+            }
+          }
+        }
+
+        // Still inside READ phase: tx.get any synthesized studentFees docs not already read in Batch 1
+        if (syntheticCandidates.length > 0) {
+          const synthSnaps = await Promise.all(syntheticCandidates.map((sc) => tx.get(sc.ref)));
+          for (let i = 0; i < syntheticCandidates.length; i++) {
+            const sc = syntheticCandidates[i];
+            const snap = synthSnaps[i];
+            if (snap && snap.exists) {
+              const d = snap.data() || {};
+              const fStatus = String(d.status || 'due').trim().toLowerCase();
+              if (['void', 'cancelled', 'deleted'].includes(fStatus)) continue;
+              const rawTotal = toInt(d.totalFee ?? d.amount ?? sc.totalFee);
+              const rawPaid = toInt(d.paidAmount ?? 0);
+              const effTotal = rawTotal > 0 ? rawTotal : rawPaid + toInt(d.dueAmount ?? sc.totalFee);
+              const effDue = Math.max(0, effTotal - rawPaid);
+              if (effDue > 0) {
+                dueFeesToAllocate.push({
+                  id: sc.id,
+                  ref: sc.ref,
+                  academicYear: String(d.academicYear || sc.academicYear).replace(/\D/g, '') || sc.academicYear,
+                  month: String(d.month || sc.month),
+                  type: String(d.type || sc.type),
+                  totalFee: effTotal,
+                  paidAmount: rawPaid,
+                  dueAmount: effDue,
+                  remitBillId: d.remitBillId ? String(d.remitBillId) : sc.remitBillId
+                });
+              }
+            } else {
+              dueFeesToAllocate.push({
+                id: sc.id,
+                ref: sc.ref,
+                academicYear: sc.academicYear,
+                month: sc.month,
+                type: sc.type,
+                totalFee: sc.totalFee,
+                paidAmount: 0,
+                dueAmount: sc.totalFee,
+                remitBillId: sc.remitBillId
+              });
+            }
+          }
+        }
+
+        // Resolve live FIFO active advances strictly from Batch 1 reads
+        const liveAdvances: Array<{ id: string; ref: any; data: any; remainingCredit: number }> = [];
+        let totalLiveAdvanceAvailable = 0;
+        for (let i = 0; i < activeAdvanceRefs.length; i++) {
+          const adv = activeAdvanceRefs[i];
+          const aSnap = advSnaps[i];
+          if (aSnap && aSnap.exists) {
+            const aData = aSnap.data() || {};
+            const rem = toInt(aData.remainingCredit ?? aData.remainingBalance ?? aData.amount ?? 0);
+            if (aData.status === 'ACTIVE' && rem > 0) {
+              liveAdvances.push({ id: adv.id, ref: adv.ref, data: aData, remainingCredit: rem });
+              totalLiveAdvanceAvailable += rem;
+            }
+          }
+        }
+
+        // Authoritative netPayable: for Remit Bills, always bind to live bill dueAmount (never trust tampered client netPayable)
+        const authoritativeNetPayable = liveBillData ? authoritativeBillDue : clientNetPayable;
+        const effectiveAdvanceToConsume = Math.min(requestedExistingAdvance, totalLiveAdvanceAvailable, authoritativeNetPayable);
+        const remainingPayableAfterAdvance = Math.max(0, authoritativeNetPayable - effectiveAdvanceToConsume);
+        const excessDecision = body.excessDecision === 'ADVANCE' || body.excessDecision === 'RETURN' ? body.excessDecision : null;
+
+        let cashAppliedToCurrentDues = Math.min(cashTendered, remainingPayableAfterAdvance);
+        if (body.amountApplied !== undefined && body.amountApplied !== null && body.amountApplied !== '') {
+          const requestedTotalApplied = toInt(body.amountApplied);
+          const requestedCashPart = Math.max(0, requestedTotalApplied - effectiveAdvanceToConsume);
+          cashAppliedToCurrentDues = Math.min(requestedCashPart, cashTendered, remainingPayableAfterAdvance);
+        }
+        const amountApplied = effectiveAdvanceToConsume + cashAppliedToCurrentDues;
+        const excessCash = Math.max(0, cashTendered - cashAppliedToCurrentDues);
+        const isExcess = excessCash > 0;
+        const remainingOutstanding = Math.max(0, authoritativeNetPayable - amountApplied);
+
+        if (isExcess && !excessDecision) {
+          return {
+            ok: false,
+            status: 400,
+            code: 'EXCESS_DECISION_REQUIRED',
+            error: 'Cash tendered exceeds Net Payable. Please select an overpayment decision (Return as Change or Credit as Advance) before confirming payment.'
+          };
+        }
+
+        const changeReturned = isExcess && excessDecision === 'RETURN' ? excessCash : 0;
+        const advanceCreated = isExcess && excessDecision === 'ADVANCE' ? excessCash : 0;
+        const breakdown = {
+          netPayable: authoritativeNetPayable,
+          cashTendered,
+          existingAdvanceConsumed: effectiveAdvanceToConsume,
+          cashAppliedToCurrentDues,
+          amountApplied,
+          changeReturned,
+          remainingOutstanding,
+          excessAmount: excessCash,
+          advanceCreated,
+          isPartial: remainingOutstanding > 0 && amountApplied > 0,
+          isExact: remainingOutstanding === 0 && excessCash === 0 && amountApplied > 0,
+          isExcess
+        };
+
+        // Closed-day enforcement (ALL validation before writes)
+        let isDayClosed = false;
+        for (const cSnap of closingSnaps) {
+          if (cSnap.exists && isServerDailyClosingLocked(cSnap.data())) {
+            isDayClosed = true;
+            break;
+          }
+        }
+
+        let closedDayApprovedByName = '';
+        if (isDayClosed) {
+          if (!approvalReqRef || !approvalToken || !approvalReqSnap || !approvalReqSnap.exists) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'DAILY_CASH_CLOSED',
+              error: `DAILY_CASH_CLOSED: The cash register for ${bsDateYMD || bsDate} (${bsDate}) is already CLOSED/LOCKED. A verified single-use Primary Admin approval token and requestId are required before recording additional cash transactions for this date.`
+            };
+          }
+          const reqData = approvalReqSnap.data() as Record<string, any>;
+          const reqOperationType = String(reqData.operationType || '').trim().toUpperCase();
+          if (!['DAILY_CASH_REOPEN_OVERRIDE', 'POST_CLOSING_PAYMENT', 'BACKDATED_MUTATION'].includes(reqOperationType)) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'OPERATION_MISMATCH',
+              error: `OPERATION_MISMATCH: Primary Admin approval token is bound to operationType "${reqData.operationType}", which cannot authorize a closed-day cash payment.`
+            };
+          }
+          if (String(reqData.studentId || '').trim() !== studentId) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'STUDENT_MISMATCH',
+              error: 'STUDENT_MISMATCH: Primary Admin approval token is bound to a different student.'
+            };
+          }
+          const approvedAmount = Math.round(Number(reqData.amount || 0));
+          if (approvedAmount !== breakdown.amountApplied && approvedAmount !== cashTendered) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'AMOUNT_MISMATCH',
+              error: `AMOUNT_MISMATCH: Primary Admin approval token amount (NPR ${approvedAmount}) does not match payment amount (NPR ${breakdown.amountApplied} / tendered NPR ${cashTendered}).`
+            };
+          }
+          const reqTargetId = String(reqData.targetId || '').trim();
+          const validTargets = new Set(
+            [cleanReceipt, rawReceiptNo, rawBillId, bsDateYMD, bsDate].filter(Boolean)
+          );
+          if (!reqTargetId || !validTargets.has(reqTargetId)) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'TARGET_MISMATCH',
+              error: `TARGET_MISMATCH: Primary Admin approval token targetId ("${reqTargetId}") does not match receipt/bill/date.`
+            };
+          }
+          const reqExtra = reqData.extra && typeof reqData.extra === 'object' ? reqData.extra : {};
+          if (reqExtra.dateBS && canonicalizeServerBSDateYMD(String(reqExtra.dateBS)) !== bsDateYMD) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'TARGET_MISMATCH',
+              error: `TARGET_MISMATCH: Primary Admin approval token date ("${reqExtra.dateBS}") does not match payment date "${bsDateYMD}".`
+            };
+          }
+          const expectedHash = computeServerApprovalPayloadHash({
+            operationType: reqOperationType,
+            studentId,
+            amount: approvedAmount,
+            targetId: reqTargetId,
+            extra: body.primaryApprovalExtra ?? reqExtra
+          });
+          const check = validateBoundApprovalConsumption({
+            record: reqData as any,
+            rawToken: approvalToken,
+            operationType: reqOperationType,
+            studentId,
+            amount: approvedAmount,
+            targetId: reqTargetId,
+            payloadHash: expectedHash,
+            nowMs: Date.now()
+          });
+          if (!check.valid) {
+            if (check.code === 'EXPIRED' && reqData.status === 'APPROVED') {
+              tx.set(approvalReqRef, { status: 'EXPIRED', updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+            }
+            return { ok: false, status: 403, code: check.code, error: `${check.code}: ${check.error || 'Primary Admin approval token rejected.'}` };
+          }
+          closedDayApprovedByName = String(reqData.approvedByName || 'Primary Admin');
+        }
+
+        // Phase 3: ALL WRITES ATOMICALLY TOGETHER
+        if (isDayClosed && approvalReqRef) {
+          const consumedNowMs = Date.now();
+          tx.set(
+            approvalReqRef,
+            {
+              status: 'CONSUMED',
+              consumedAtMs: consumedNowMs,
+              consumedAtIso: new Date(consumedNowMs).toISOString(),
+              consumedByUid: operatorUid,
+              consumedByName: operatorName,
+              consumedByTransactionId: txId,
+              updatedAt: FieldValue.serverTimestamp()
+            },
+            { merge: true }
+          );
+        }
+
+        // Consume active advances in FIFO order
+        const consumedAdvances: Array<{
+          advanceId: string;
+          receiptNo: string;
+          amount: number;
+          previousRemaining: number;
+          newRemaining: number;
+        }> = [];
+        let advanceStillNeeded = breakdown.existingAdvanceConsumed;
+        for (const adv of liveAdvances) {
+          if (advanceStillNeeded <= 0) break;
+          const take = Math.min(adv.remainingCredit, advanceStillNeeded);
+          if (take <= 0) continue;
+          const newRem = adv.remainingCredit - take;
+          consumedAdvances.push({
+            advanceId: adv.id,
+            receiptNo: String(adv.data.receiptNo || ''),
+            amount: take,
+            previousRemaining: adv.remainingCredit,
+            newRemaining: newRem
+          });
+          advanceStillNeeded -= take;
+        }
+
+        const authoritativeStudentName = String(studentData.fullName || studentData.name || studentObj.fullName || studentObj.name || '');
+        const authoritativeStudentClass = String(studentData.class || studentData.studentClass || studentObj.class || '');
+        const authoritativeStudentRoll = String(studentData.rollNumber || studentData.roll || studentObj.rollNumber || studentObj.roll || '-');
+        const permanentStudentId =
+          studentData.permanentStudentId || studentData.studentId || studentObj.permanentStudentId || studentObj.studentId || null;
+
+        // Waterfall allocation strictly across authoritative live studentFees
+        let remainingToApply = Math.min(breakdown.amountApplied, authoritativeNetPayable);
+        const allocations: any[] = [];
+
+        for (const fee of dueFeesToAllocate) {
+          if (remainingToApply <= 0) break;
+          const feeDue = fee.dueAmount;
+          if (feeDue <= 0) continue;
+
+          const allocated = Math.min(feeDue, remainingToApply);
+          remainingToApply -= allocated;
+
+          const newPaid = fee.paidAmount + allocated;
+          const newDue = Math.max(0, fee.totalFee - newPaid);
+          const newStatus = newDue === 0 ? 'paid' : 'partial';
+
+          allocations.push({
+            feeId: fee.id,
+            month: fee.month || 'Current',
+            type: fee.type || 'Tuition Fee',
+            allocatedAmount: allocated,
+            amount: allocated,
+            previousDue: feeDue,
+            remainingDue: newDue,
+            status: newStatus
+          });
+
+          tx.set(
+            fee.ref,
+            {
+              studentId,
+              permanentStudentId,
+              academicYear: fee.academicYear,
+              studentName: authoritativeStudentName,
+              month: fee.month || 'Current',
+              type: fee.type || 'Tuition Fee',
+              totalFee: fee.totalFee,
+              paidAmount: newPaid,
+              dueAmount: newDue,
+              status: newStatus,
+              transactionId: txId,
+              receiptNo: rawReceiptNo,
+              remitBillId: rawBillId || fee.remitBillId || null,
+              ledgerPageNo: body.handwrittenLedgerNo || studentData.physicalFolioPageNo || 'MAIN-LEDGER',
+              isHandwrittenMode: Boolean(body.isHandwrittenMode),
+              handwrittenReceiptSerial: String(body.handwrittenReceiptSerial || ''),
+              handwrittenSignVerified: Boolean(body.handwrittenSignVerified),
+              paidAt: now.toISOString(),
+              updatedAt: FieldValue.serverTimestamp()
+            },
+            { merge: true }
+          );
+        }
+
+        if (billDocRef && liveBillData) {
+          const newBillPaid = Math.min(authoritativeBillTotal, authoritativeBillPrevPaid + breakdown.amountApplied);
+          const newBillDue = Math.max(0, authoritativeBillTotal - newBillPaid);
+          const isFullyPaid = newBillDue === 0;
+          tx.set(
+            billDocRef,
+            {
+              status: isFullyPaid ? 'paid' : (newBillPaid > 0 ? 'partial' : 'pending'),
+              paidAmount: newBillPaid,
+              dueAmount: newBillDue,
+              transactionId: txId,
+              paidAt: bsDate,
+              paidAtBS: bsDateYMD,
+              updatedAt: FieldValue.serverTimestamp()
+            },
+            { merge: true }
+          );
+        }
+
+        const currentAdv = toInt(studentData.advanceBalance || 0);
+        let advanceDelta = -breakdown.existingAdvanceConsumed;
+
+        for (const ca of consumedAdvances) {
+          const advItem = liveAdvances.find((a) => a.id === ca.advanceId);
+          if (advItem) {
+            tx.set(
+              advItem.ref,
+              {
+                remainingCredit: ca.newRemaining,
+                remainingBalance: ca.newRemaining,
+                status: ca.newRemaining === 0 ? 'CONSUMED' : 'ACTIVE',
+                lastConsumedAt: FieldValue.serverTimestamp(),
+                lastConsumedByTransactionId: txId,
+                updatedAt: FieldValue.serverTimestamp()
+              },
+              { merge: true }
+            );
+          }
+        }
+
+        let advanceDocId: string | null = null;
+        let refundDocId: string | null = null;
+        const approverRemarks = String(body.adminRemarks || '').trim();
+
+        if (breakdown.isExcess) {
+          if (excessDecision === 'ADVANCE') {
+            const advRef = db.collection('student_advances').doc(`ADV_${cleanReceipt}`);
+            advanceDocId = advRef.id;
+            advanceDelta += breakdown.excessAmount;
+            tx.set(advRef, {
+              studentId,
+              permanentStudentId,
+              studentName: authoritativeStudentName,
+              class: authoritativeStudentClass,
+              rollNumber: authoritativeStudentRoll,
+              academicYear: cleanYear,
+              amount: breakdown.excessAmount,
+              remainingCredit: breakdown.excessAmount,
+              remainingBalance: breakdown.excessAmount,
+              sourceTransactionId: txId,
+              paymentGroupId,
+              receiptNo: rawReceiptNo,
+              status: 'ACTIVE',
+              approvedByName: operatorName,
+              adminRemarks: approverRemarks || 'Excess cash payment credited to advance ledger',
+              dateBS: bsDateYMD,
+              displayDateBS: bsDate,
+              physicalPostingStatus: 'Pending',
+              createdAt: FieldValue.serverTimestamp()
+            });
+          } else if (excessDecision === 'RETURN') {
+            const refDoc = db.collection('refund_records').doc(`REF_${cleanReceipt}`);
+            refundDocId = refDoc.id;
+            tx.set(refDoc, {
+              studentId,
+              permanentStudentId,
+              studentName: authoritativeStudentName,
+              class: authoritativeStudentClass,
+              academicYear: cleanYear,
+              amount: breakdown.excessAmount,
+              refundAmount: breakdown.excessAmount,
+              sourceTransactionId: txId,
+              receiptNo: rawReceiptNo,
+              sourceReceiptNo: rawReceiptNo,
+              type: 'EXCESS_CASH_RETURN',
+              status: 'RETURNED_TO_GUARDIAN',
+              approvedBy: operatorName,
+              reason: approverRemarks || 'Excess cash returned to guardian at counter',
+              dateBS: bsDateYMD,
+              refundDateBS: bsDateYMD,
+              physicalPostingStatus: 'Pending',
+              timestamp: FieldValue.serverTimestamp()
+            });
+
+            const refundLedgerRef = db.collection('cash_ledger').doc(`LEDGER_REF_${cleanReceipt}`);
+            tx.set(refundLedgerRef, {
+              type: 'Expense',
+              entryKind: 'REFUND_OUTFLOW',
+              status: 'ACTIVE',
+              date: bsDate,
+              dateBS: bsDateYMD,
+              academicYear: cleanYear,
+              amount: breakdown.excessAmount,
+              category: 'Excess Return to Guardian',
+              remarks: `Excess Cash Returned for Receipt #${rawReceiptNo} (${authoritativeStudentName}) | Approved by: ${operatorName}`,
+              recordedBy: operatorName,
+              operatorUid,
+              transactionId: txId,
+              sourceTransactionId: txId,
+              paymentGroupId,
+              receiptNo: rawReceiptNo,
+              physicalPostingStatus: 'Pending',
+              timestamp: FieldValue.serverTimestamp()
+            });
+          }
+        }
+
+        if (advanceDelta !== 0) {
+          tx.set(
+            db.collection('users').doc(studentId),
+            {
+              advanceBalance: Math.max(0, currentAdv + advanceDelta),
+              updatedAt: FieldValue.serverTimestamp()
+            },
+            { merge: true }
+          );
+        }
+
+        tx.set(receiptLockRef, {
+          receiptNo: rawReceiptNo,
+          cleanReceipt,
+          transactionId: txId,
+          studentId,
+          studentName: authoritativeStudentName,
+          amount: breakdown.amountApplied,
+          cashTendered,
+          dateBS: bsDateYMD,
+          createdAt: FieldValue.serverTimestamp()
+        });
+
+        const baseRemarks = String(body.remarks || '').trim() || `Cash Fee Settlement for ${authoritativeStudentName || studentId}`;
+        const fullRemarks = baseRemarks.includes('Collected by:')
+          ? baseRemarks
+          : `${baseRemarks} | Collected by: ${operatorName}`;
+
+        const additionalCharges = Array.isArray(body.additionalCharges)
+          ? body.additionalCharges.map((ch: any) => ({ purpose: String(ch?.purpose || ''), amount: toInt(ch?.amount) }))
+          : [];
+        const discounts = Array.isArray(body.discounts)
+          ? body.discounts.map((dc: any) => ({ purpose: String(dc?.purpose || ''), amount: toInt(dc?.amount) }))
+          : [];
+
+        tx.set(txDocRef, {
+          id: txId,
+          paymentGroupId,
+          sourceTransactionId: txId,
+          transactionType: 'FEE_PAYMENT',
+          academicYear: cleanYear,
+          date: bsDate,
+          dateBS: bsDateYMD,
+          receipt: rawReceiptNo,
+          receiptNo: rawReceiptNo,
+          studentId,
+          permanentStudentId,
+          studentName: authoritativeStudentName,
+          class: authoritativeStudentClass,
+          rollNo: authoritativeStudentRoll,
+          amount: breakdown.amountApplied,
+          cashTendered,
+          cashReceived: cashTendered,
+          changeReturned: breakdown.changeReturned,
+          existingAdvanceConsumed: breakdown.existingAdvanceConsumed,
+          advanceConsumed: breakdown.existingAdvanceConsumed,
+          consumedAdvances,
+          netPayable: authoritativeNetPayable,
+          amountApplied: breakdown.amountApplied,
+          remainingOutstanding: breakdown.remainingOutstanding,
+          excessAmount: breakdown.excessAmount,
+          excessDecision,
+          advanceCreated: breakdown.advanceCreated,
+          excessReturned: excessDecision === 'RETURN' ? breakdown.excessAmount : 0,
+          advanceDocId,
+          refundDocId,
+          paymentCategory: body.paymentCategory || 'monthly',
+          customNumberOfMonths: body.paymentCategory === 'custom' ? toInt(body.customNumberOfMonths || 1) : null,
+          selectedMonth: body.selectedMonth || null,
+          baseTuition: toInt(body.baseAmount),
+          additionalCharges,
+          discounts,
+          method: 'Cash',
+          collectedBy: operatorName,
+          createdBy: operatorName,
+          creatorUid: operatorUid,
+          status: 'SUCCESS',
+          allocations,
+          remarks: fullRemarks,
+          ledgerPageNo: body.handwrittenLedgerNo || studentData.physicalFolioPageNo || '',
+          physicalRegisterNo: studentData.physicalRegisterNo || null,
+          physicalFolioPageNo: studentData.physicalFolioPageNo || null,
+          physicalPostingStatus: 'Pending',
+          isHandwrittenMode: Boolean(body.isHandwrittenMode),
+          handwrittenReceiptSerial: String(body.handwrittenReceiptSerial || ''),
+          handwrittenSignVerified: Boolean(body.handwrittenSignVerified),
+          remitBillId: rawBillId || null,
+          closedDayApprovalRequestId: isDayClosed ? approvalRequestId : '',
+          closedDayApprovedByName: isDayClosed ? closedDayApprovedByName : '',
+          createdAtIso: now.toISOString(),
+          timestamp: FieldValue.serverTimestamp()
+        });
+
+        if (cashTendered > 0) {
+          tx.set(cashLedgerDocRef, {
+            type: 'Income',
+            date: bsDate,
+            dateBS: bsDateYMD,
+            academicYear: cleanYear,
+            amount: cashTendered,
+            category: 'Fee Collection',
+            status: 'ACTIVE',
+            transactionId: txId,
+            sourceTransactionId: txId,
+            paymentGroupId,
+            relatedTransactionId: rawReceiptNo,
+            receiptNo: rawReceiptNo,
+            studentId,
+            permanentStudentId,
+            physicalPostingStatus: 'Pending',
+            remarks: `Receipt #${rawReceiptNo} for ${authoritativeStudentName} (Class ${authoritativeStudentClass}) • Tendered: NRs. ${cashTendered.toLocaleString()} • Applied: NRs. ${breakdown.amountApplied.toLocaleString()}`,
+            collectedBy: operatorName,
+            recordedBy: operatorName,
+            operatorUid,
+            timestamp: FieldValue.serverTimestamp()
+          });
+        }
+
+        const opId = paymentGroupId || `OP_PAY_${txId}`;
+        return {
+          ok: true,
+          status: 201,
+          currentAdv,
+          authoritativeNetPayable,
+          authoritativeStudentName,
+          authoritativeStudentClass,
+          closedDayApprovalRequestId: isDayClosed ? approvalRequestId : '',
+          fullRemarks,
+          result: {
+            transactionId: txId,
+            receiptNo: rawReceiptNo,
+            breakdown,
+            allocations,
+            consumedAdvances,
+            advanceDocId,
+            refundDocId,
+            auditLogId: opId
+          }
+        };
+      });
+
+      if (!txOutcome.ok) {
+        return res.status(txOutcome.status).json({ error: (txOutcome as any).error, code: (txOutcome as any).code });
+      }
+
+      const r = (txOutcome as any).result;
+      const authNetPayable = (txOutcome as any).authoritativeNetPayable;
+      await recordServerAuditLog({
+        actorUid: adminUser.uid,
+        actorEmail: adminUser.email,
+        actorName: operatorName,
+        actorRole: adminUser.role,
+        adminTier: adminUser.adminTier,
+        targetType: 'transaction',
+        targetId: r.transactionId,
+        studentId,
+        studentName: String((txOutcome as any).authoritativeStudentName || studentObj.fullName || studentObj.name || ''),
+        studentClass: String((txOutcome as any).authoritativeStudentClass || studentObj.class || ''),
+        academicYear: cleanYear,
+        action: 'FEE_PAYMENT',
+        category: 'financial',
+        previousValue: `Net Payable: NRs. ${authNetPayable.toLocaleString()} | Advance Balance: NRs. ${(txOutcome as any).currentAdv.toLocaleString()}`,
+        newValue: `Cash Tendered: NRs. ${cashTendered.toLocaleString()} | Advance Used: NRs. ${r.breakdown.existingAdvanceConsumed.toLocaleString()} | Applied: NRs. ${r.breakdown.amountApplied.toLocaleString()} | Change: NRs. ${r.breakdown.changeReturned.toLocaleString()}`,
+        afterState: {
+          transactionId: r.transactionId,
+          receiptNo: r.receiptNo,
+          dateBS: bsDateYMD,
+          academicYear: cleanYear,
+          netPayable: authNetPayable,
+          cashTendered,
+          existingAdvanceConsumed: r.breakdown.existingAdvanceConsumed,
+          amountApplied: r.breakdown.amountApplied,
+          changeReturned: r.breakdown.changeReturned,
+          advanceCreated: r.breakdown.advanceCreated,
+          allocationsCount: r.allocations.length,
+          closedDayApprovalRequestId: (txOutcome as any).closedDayApprovalRequestId || '',
+          status: 'SUCCESS'
+        },
+        result: 'SUCCESS',
+        reason: (txOutcome as any).fullRemarks,
+        includeLedger: true
+      });
+
+      return res.status(201).json({ success: true, result: r });
+    } catch (err: any) {
+      console.error('[CASH_PAYMENT] execute-cash error:', err);
+      return res.status(500).json({ error: err?.message || 'Failed to execute cash fee payment.' });
+    }
+  });
+
+  // 3i. Server-Authoritative Family Consolidated Cash Fee Payment Execution (Phase 10 Step 4 / NEW-01)
+  app.post('/api/fees/payments/execute-family-cash', rateLimiter(60, 60000), async (req: Request, res: Response) => {
+    try {
+      const adminUser = await requireAdminAuth(req, res);
+      if (!adminUser) return;
+      const body = req.body || {};
+
+      // Enforce strict physical cash-only policy (no QR, eSewa, Khalti, Fonepay, bank, or cheque)
+      const rawMethod = body.method ?? body.paymentMethod;
+      if (rawMethod !== undefined && rawMethod !== null && String(rawMethod).trim() !== '') {
+        if (String(rawMethod).trim().toLowerCase() !== 'cash') {
+          return res.status(400).json({
+            code: 'CASH_ONLY_POLICY_VIOLATION',
+            error: `Payment method "${String(rawMethod)}" is not allowed. Shikshantar Academy accepts physical cash payments only.`
+          });
+        }
+      }
+
+      const isWholeNonNegInt = (val: unknown): boolean => {
+        if (val === undefined || val === null || typeof val === 'boolean') return false;
+        if (typeof val === 'number') return Number.isFinite(val) && Number.isInteger(val) && val >= 0 && Number.isSafeInteger(val);
+        if (typeof val === 'string') {
+          const t = val.trim();
+          return /^[0-9]+$/.test(t) && Number.isSafeInteger(Number(t));
+        }
+        return false;
+      };
+      const toInt = (val: unknown): number => (isWholeNonNegInt(val) ? Number(String(val).trim()) : 0);
+
+      // Strict whole-integer NPR validation for cashTendered
+      if (!isWholeNonNegInt(body.cashTendered)) {
+        return res.status(400).json({
+          code: 'INVALID_WHOLE_NPR_INTEGER',
+          error: `Invalid Cash Tendered "${String(body.cashTendered)}". Cash amounts must be non-negative whole integer Nepalese Rupees (NPR).`
+        });
+      }
+      const cashTendered = toInt(body.cashTendered);
+      const applyExistingAdvance = Boolean(body.applyExistingAdvance);
+      if (!applyExistingAdvance && cashTendered <= 0) {
+        return res.status(400).json({
+          code: 'NON_POSITIVE_PAYMENT',
+          error: 'Cash tendered must be a strictly positive whole integer NPR amount greater than 0.'
+        });
+      }
+
+      // Extract ordered child document IDs ONLY (never trust client balances, totals, discounts, or bill dues)
+      const rawChildInput: unknown[] = Array.isArray(body.childIds)
+        ? body.childIds
+        : (Array.isArray(body.children) ? body.children.map((c: any) => (typeof c === 'string' ? c : c?.id)) : []);
+      if (rawChildInput.length === 0 || rawChildInput.length > 20) {
+        return res.status(400).json({
+          code: 'INVALID_CHILDREN_LIST',
+          error: 'At least 1 and at most 20 valid student IDs are required for family cash payment.'
+        });
+      }
+      const childIds: string[] = [];
+      const childIdSet = new Set<string>();
+      for (const rawCid of rawChildInput) {
+        const cid = String(rawCid || '').trim();
+        if (!cid || cid.includes('/') || cid.length > 128) {
+          return res.status(400).json({
+            code: 'INVALID_CHILD_ID',
+            error: `Invalid child student ID "${String(rawCid)}".`
+          });
+        }
+        if (childIdSet.has(cid)) {
+          return res.status(400).json({
+            code: 'DUPLICATE_CHILD_ID',
+            error: `Duplicate child student ID "${cid}" in family payment request.`
+          });
+        }
+        childIdSet.add(cid);
+        childIds.push(cid);
+      }
+
+      // Validate optional customAllocations (strictly whole non-negative integers for valid child IDs only)
+      let requestedCustomAllocations: Record<string, number> | null = null;
+      if (body.customAllocations !== undefined && body.customAllocations !== null) {
+        if (typeof body.customAllocations !== 'object' || Array.isArray(body.customAllocations)) {
+          return res.status(400).json({
+            code: 'INVALID_CUSTOM_ALLOCATION',
+            error: 'customAllocations must be a key-value map of childId to whole integer NPR amount.'
+          });
+        }
+        const entries = Object.entries(body.customAllocations as Record<string, unknown>);
+        if (entries.length > 0) {
+          requestedCustomAllocations = {};
+          for (const [k, v] of entries) {
+            const cleanKey = String(k || '').trim();
+            if (!childIdSet.has(cleanKey)) {
+              return res.status(400).json({
+                code: 'INVALID_CUSTOM_ALLOCATION',
+                error: `Custom allocation references unknown child ID "${cleanKey}".`
+              });
+            }
+            const rawVal = v === '' ? 0 : v;
+            if (!isWholeNonNegInt(rawVal)) {
+              return res.status(400).json({
+                code: 'INVALID_WHOLE_NPR_INTEGER',
+                error: `Custom allocation for child "${cleanKey}" must be a non-negative whole integer NPR amount.`
+              });
+            }
+            requestedCustomAllocations[cleanKey] = toInt(rawVal);
+          }
+        }
+      }
+
+      // Validate excessDecision & advanceDesignatedChildId
+      const rawExcessDecision = body.excessDecision === undefined || body.excessDecision === null || body.excessDecision === ''
+        ? null
+        : String(body.excessDecision).trim().toUpperCase();
+      if (rawExcessDecision !== null && rawExcessDecision !== 'ADVANCE' && rawExcessDecision !== 'RETURN') {
+        return res.status(400).json({
+          code: 'INVALID_EXCESS_DECISION',
+          error: `Invalid excessDecision "${String(body.excessDecision)}". Expected "ADVANCE" or "RETURN".`
+        });
+      }
+      const excessDecision = rawExcessDecision as 'ADVANCE' | 'RETURN' | null;
+
+      const advanceDesignatedChildId = body.advanceDesignatedChildId
+        ? String(body.advanceDesignatedChildId).trim()
+        : '';
+      if (advanceDesignatedChildId && !childIdSet.has(advanceDesignatedChildId)) {
+        return res.status(400).json({
+          code: 'INVALID_DESIGNATED_CHILD',
+          error: `Designated advance child "${advanceDesignatedChildId}" is not part of this family payment.`
+        });
+      }
+
+      // Validate businessDateBS / dateBS (canonical BS date, never future)
+      const now = new Date();
+      const todayBsDate = formatBSDate(now);
+      const todayBsDateYMD = formatBSDateYMD(now);
+      const requestedDateRaw = String(body.businessDateBS || body.dateBS || '').trim();
+      let bsDate = todayBsDate;
+      let bsDateYMD = todayBsDateYMD;
+      if (requestedDateRaw) {
+        const canonicalRequested = canonicalizeServerBSDateYMD(requestedDateRaw);
+        if (!isValidCanonicalBSDateYMD(canonicalRequested)) {
+          return res.status(400).json({
+            code: 'INVALID_BS_DATE',
+            error: `Invalid BS payment date "${requestedDateRaw}". Expected YYYY-MM-DD (e.g. 2083-01-15) or DD Month YYYY.`
+          });
+        }
+        if (todayBsDateYMD && /^\d{4}-\d{2}-\d{2}$/.test(todayBsDateYMD) && canonicalRequested > todayBsDateYMD) {
+          return res.status(400).json({
+            code: 'FUTURE_DATE_NOT_ALLOWED',
+            error: `Cannot record family cash payment for future BS date ${canonicalRequested} (today is ${todayBsDateYMD}).`
+          });
+        }
+        bsDate = requestedDateRaw;
+        bsDateYMD = canonicalRequested;
+      }
+
+      const bsYear = getBSYearMonthDate(now).year;
+      const yearMatch = String(body.academicYear || '').match(/\b(20[4-9][0-9])\b/);
+      const cleanYear = yearMatch ? yearMatch[1] : String(bsYear);
+      const academicYearLabel = String(body.academicYear || `${cleanYear}-${Number(cleanYear) + 1} B.S.`).trim().slice(0, 40);
+
+      const rawIdempotencyKey = String(body.idempotencyKey || body.clientRequestId || '').trim();
+      const cleanIdempotencyKey = rawIdempotencyKey ? rawIdempotencyKey.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 80) : '';
+      if (rawIdempotencyKey && !cleanIdempotencyKey) {
+        return res.status(400).json({ code: 'INVALID_IDEMPOTENCY_KEY', error: 'Invalid idempotencyKey format.' });
+      }
+
+      const explicitReceiptRaw = body.receiptNo !== undefined && body.receiptNo !== null ? String(body.receiptNo).trim() : '';
+      if (explicitReceiptRaw && explicitReceiptRaw.includes('/')) {
+        return res.status(400).json({ code: 'INVALID_RECEIPT_NO', error: 'Invalid receipt number format.' });
+      }
+
+      const approvalRequestId = String(body.approvalRequestId || body.requestId || '').trim();
+      const approvalToken = String(body.approvalToken || '').trim();
+      const operatorName = String(adminUser.userData?.fullName || adminUser.email || 'Cashier Desk');
+      const operatorUid = adminUser.uid;
+      const guardianNameInput = String(body.guardianName || '').trim().slice(0, 160);
+      const guardianPhoneInput = String(body.guardianPhone || '').trim().slice(0, 40);
+      const remarksInput = String(body.remarks || '').trim().slice(0, 500);
+
+      const db = resolveServerDb();
+      const closingCandidateIds = Array.from(new Set([bsDateYMD, bsDate].filter(Boolean)));
+      const idemLockRef = cleanIdempotencyKey ? db.collection('payment_receipt_locks').doc(`IDEM_${cleanIdempotencyKey}`) : null;
+      const seqDocRef = db.collection('document_sequences').doc(`RCP_${cleanYear}`);
+      const reqRef = approvalRequestId ? db.collection('fee_approval_requests').doc(approvalRequestId) : null;
+
+      if (explicitReceiptRaw) {
+        const cleanExplicit = explicitReceiptRaw.toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+        if (!cleanExplicit) {
+          return res.status(400).json({ code: 'INVALID_RECEIPT_NO', error: 'A valid Receipt Number is required for family cash payment.' });
+        }
+      }
+
+      // Pre-discover candidate Firestore document references for all siblings (read-only discovery;
+      // every document will be authoritatively re-read inside db.runTransaction before any writes!)
+      const preUserSnaps = await Promise.all(childIds.map((cid) => db.collection('users').doc(cid).get()));
+      const childIdentityAliases = new Map<string, string[]>();
+      for (let i = 0; i < childIds.length; i++) {
+        const cid = childIds[i];
+        const uData = preUserSnaps[i].exists ? (preUserSnaps[i].data() || {}) : {};
+        const aliases = Array.from(
+          new Set(
+            [cid, String(uData.permanentStudentId || '').trim(), String(uData.studentId || '').trim()].filter(Boolean)
+          )
+        );
+        childIdentityAliases.set(cid, aliases);
+      }
+
+      const discoveredBillRefsMap = new Map<string, any>();
+      const discoveredFeeRefsMap = new Map<string, any>();
+      const discoveredAdvanceRefsMap = new Map<string, any>();
+
+      await Promise.all(
+        childIds.map(async (cid) => {
+          const aliases = childIdentityAliases.get(cid) || [cid];
+          await Promise.all(
+            aliases.map(async (aliasId) => {
+              const [bSnap, fSnap, aSnap] = await Promise.all([
+                db.collection('remitBills').where('studentId', '==', aliasId).get().catch(() => ({ docs: [] })),
+                db.collection('studentFees').where('studentId', '==', aliasId).get().catch(() => ({ docs: [] })),
+                applyExistingAdvance
+                  ? db.collection('student_advances').where('studentId', '==', aliasId).get().catch(() => ({ docs: [] }))
+                  : Promise.resolve({ docs: [] })
+              ]);
+              bSnap.docs.forEach((d: any) => discoveredBillRefsMap.set(d.id, d.ref));
+              fSnap.docs.forEach((d: any) => discoveredFeeRefsMap.set(d.id, d.ref));
+              aSnap.docs.forEach((d: any) => discoveredAdvanceRefsMap.set(d.id, d.ref));
+            })
+          );
+        })
+      );
+
+      // Also discover any studentFees linked to discovered remitBills via remitBillId
+      const discoveredBillIds = Array.from(discoveredBillRefsMap.keys());
+      await Promise.all(
+        discoveredBillIds.map(async (bId) => {
+          const linkedSnap = await db.collection('studentFees').where('remitBillId', '==', bId).get().catch(() => ({ docs: [] }));
+          linkedSnap.docs.forEach((d: any) => discoveredFeeRefsMap.set(d.id, d.ref));
+        })
+      );
+
+      const allBillRefs = Array.from(discoveredBillRefsMap.entries()).map(([id, ref]) => ({ id, ref }));
+      const allFeeRefs = Array.from(discoveredFeeRefsMap.entries()).map(([id, ref]) => ({ id, ref }));
+      const allAdvanceRefs = Array.from(discoveredAdvanceRefsMap.entries()).map(([id, ref]) => ({ id, ref }));
+
+      const NEPALI_MONTHS_FAM = [
+        'Baisakh', 'Jestha', 'Ashadh', 'Shrawan', 'Bhadra', 'Ashwin',
+        'Kartik', 'Mangsir', 'Poush', 'Magh', 'Falgun', 'Chaitra'
+      ];
+      const monthOrderFam = (m: string): number => {
+        const lower = String(m || '').toLowerCase();
+        const idx = NEPALI_MONTHS_FAM.findIndex((nm) => lower.includes(nm.toLowerCase()));
+        return idx >= 0 ? idx : 99;
+      };
+
+      const txOutcome = await db.runTransaction(async (tx: any) => {
+        // Strict Firestore transaction ordering: ALL reads before ANY writes
+        const [
+          seqSnap,
+          existingIdemSnap,
+          closingSnaps,
+          reqSnap,
+          liveUserSnaps,
+          liveBillSnaps,
+          liveFeeSnaps,
+          liveAdvanceSnaps
+        ] = await Promise.all([
+          !explicitReceiptRaw ? tx.get(seqDocRef) : Promise.resolve(null),
+          idemLockRef ? tx.get(idemLockRef) : Promise.resolve(null),
+          Promise.all(closingCandidateIds.map((cid) => tx.get(db.collection('daily_cash_closings').doc(cid)))),
+          reqRef ? tx.get(reqRef) : Promise.resolve(null),
+          Promise.all(childIds.map((cid) => tx.get(db.collection('users').doc(cid)))),
+          Promise.all(allBillRefs.map((b) => tx.get(b.ref))),
+          Promise.all(allFeeRefs.map((f) => tx.get(f.ref))),
+          Promise.all(allAdvanceRefs.map((a) => tx.get(a.ref)))
+        ]);
+
+        // Derive authoritative receipt number atomically (only committed if ALL validations pass!)
+        let allocatedNextSeq: number | null = null;
+        let rawReceiptNo = explicitReceiptRaw;
+        if (!rawReceiptNo) {
+          const curLast = seqSnap && seqSnap.exists
+            ? Math.max(Number(seqSnap.data()?.lastIssuedSequence || 0), Number(seqSnap.data()?.lastNumber || 0))
+            : 0;
+          allocatedNextSeq = curLast + 1;
+          rawReceiptNo = `RCP-${cleanYear}-${String(allocatedNextSeq).padStart(6, '0')}`;
+        }
+        const cleanReceipt = rawReceiptNo.toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+        const txId = `TXN_${cleanReceipt}`;
+        const paymentGroupId = String(body.paymentGroupId || `PAY_${cleanReceipt}`).trim();
+        const txDocRef = db.collection('transactions').doc(txId);
+        const receiptLockRef = db.collection('payment_receipt_locks').doc(cleanReceipt);
+        const cashLedgerDocRef = db.collection('cash_ledger').doc(`LEDGER_${cleanReceipt}`);
+
+        // Still before ANY writes: read receipt uniqueness & transaction lock docs
+        const [existingTxSnap, existingLockSnap] = await Promise.all([
+          tx.get(txDocRef),
+          tx.get(receiptLockRef)
+        ]);
+
+        // 1. Concurrency & Duplicate Prevention
+        if (existingIdemSnap && existingIdemSnap.exists) {
+          return {
+            ok: false,
+            status: 409,
+            code: 'DUPLICATE_FAMILY_PAYMENT',
+            error: `Duplicate family cash payment blocked for idempotency key "${cleanIdempotencyKey}".`
+          };
+        }
+        if (existingTxSnap.exists || existingLockSnap.exists) {
+          return {
+            ok: false,
+            status: 409,
+            code: 'DUPLICATE_RECEIPT',
+            error: `Duplicate transaction detected for Receipt ${rawReceiptNo}. Operation cancelled.`
+          };
+        }
+
+        // 2. Validate every sibling exists and has role === 'student'
+        const liveUsersByChild = new Map<string, { ref: any; data: Record<string, any>; aliases: Set<string> }>();
+        for (let i = 0; i < childIds.length; i++) {
+          const cid = childIds[i];
+          const uSnap = liveUserSnaps[i];
+          if (!uSnap || !uSnap.exists) {
+            return {
+              ok: false,
+              status: 404,
+              code: 'STUDENT_NOT_FOUND',
+              error: `Student record "${cid}" was not found.`
+            };
+          }
+          const uData = uSnap.data() || {};
+          const roleLower = String(uData.role || 'student').trim().toLowerCase();
+          if (roleLower !== 'student') {
+            return {
+              ok: false,
+              status: 400,
+              code: 'INVALID_STUDENT_TARGET',
+              error: `Target user "${cid}" has role "${roleLower}", not "student".`
+            };
+          }
+          const aliases = new Set<string>(
+            [cid, String(uData.permanentStudentId || '').trim(), String(uData.studentId || '').trim()].filter(Boolean)
+          );
+          liveUsersByChild.set(cid, { ref: db.collection('users').doc(cid), data: uData, aliases });
+        }
+
+        // 3. Reconstruct authoritative live bills, studentFees, and advances per child from Firestore
+        interface LiveBillRec {
+          id: string;
+          ref: any;
+          billNo: string;
+          academicYear: string;
+          totalAmount: number;
+          paidAmount: number;
+          dueAmount: number;
+          createdAtSec: number;
+        }
+        interface LiveFeeRec {
+          id: string;
+          ref: any;
+          academicYear: string;
+          month: string;
+          type: string;
+          totalFee: number;
+          paidAmount: number;
+          dueAmount: number;
+          remitBillId: string | null;
+        }
+        interface LiveAdvRec {
+          id: string;
+          ref: any;
+          receiptNo: string;
+          remainingCredit: number;
+          sortKey: string;
+        }
+        interface AuthoritativeChildState {
+          childId: string;
+          permanentStudentId: string;
+          name: string;
+          className: string;
+          currentAdvanceBalance: number;
+          liveBills: LiveBillRec[];
+          liveFeesByBill: Map<string, LiveFeeRec[]>;
+          liveUnbilledFees: LiveFeeRec[];
+          liveAdvances: LiveAdvRec[];
+          previousYearDue: number;
+          currentYearDue: number;
+          totalDue: number;
+          settlementMode: 'BILLS' | 'FEES';
+          advanceConsumed: number;
+          consumedAdvances: Array<{ advanceId: string; receiptNo: string; amount: number; previousRemaining: number; newRemaining: number }>;
+          remainingCashDue: number;
+          previousYearCashDue: number;
+          currentYearCashDue: number;
+          cashAllocated: number;
+        }
+
+        const parsedLiveBills: Array<{ id: string; ref: any; data: Record<string, any> }> = [];
+        for (let i = 0; i < allBillRefs.length; i++) {
+          const snap = liveBillSnaps[i];
+          if (!snap || !snap.exists) continue;
+          const d = snap.data() || {};
+          const st = String(d.status || 'pending').trim().toLowerCase();
+          if (['void', 'cancelled', 'deleted'].includes(st)) continue;
+          parsedLiveBills.push({ id: allBillRefs[i].id, ref: allBillRefs[i].ref, data: d });
+        }
+
+        const parsedLiveFees: Array<{ id: string; ref: any; data: Record<string, any> }> = [];
+        for (let i = 0; i < allFeeRefs.length; i++) {
+          const snap = liveFeeSnaps[i];
+          if (!snap || !snap.exists) continue;
+          const d = snap.data() || {};
+          const st = String(d.status || 'due').trim().toLowerCase();
+          if (['void', 'cancelled', 'deleted'].includes(st)) continue;
+          parsedLiveFees.push({ id: allFeeRefs[i].id, ref: allFeeRefs[i].ref, data: d });
+        }
+
+        const parsedLiveAdvances: Array<{ id: string; ref: any; data: Record<string, any> }> = [];
+        for (let i = 0; i < allAdvanceRefs.length; i++) {
+          const snap = liveAdvanceSnaps[i];
+          if (!snap || !snap.exists) continue;
+          const d = snap.data() || {};
+          const st = String(d.status || 'ACTIVE').trim().toUpperCase();
+          if (['CANCELLED', 'VOID', 'REFUNDED', 'CONSUMED'].includes(st)) continue;
+          const rem = toInt(d.remainingCredit ?? d.remainingBalance ?? d.amount ?? 0);
+          if (rem <= 0) continue;
+          parsedLiveAdvances.push({ id: allAdvanceRefs[i].id, ref: allAdvanceRefs[i].ref, data: d });
+        }
+
+        const childStates: AuthoritativeChildState[] = [];
+        for (const cid of childIds) {
+          const userInfo = liveUsersByChild.get(cid)!;
+          const uData = userInfo.data;
+          const aliases = userInfo.aliases;
+
+          // Authoritative live bills for this child
+          const childBills: LiveBillRec[] = [];
+          const childBillIdSet = new Set<string>();
+          for (const b of parsedLiveBills) {
+            const bStuId = String(b.data.studentId || '').trim();
+            if (!aliases.has(bStuId)) continue;
+            const totalAmt = toInt(b.data.totalAmount ?? b.data.amount ?? 0);
+            const paidAmt = toInt(b.data.paidAmount ?? 0);
+            const dueAmt = Math.max(0, totalAmt - paidAmt);
+            if (dueAmt <= 0) continue;
+            const bYrMatch = String(b.data.academicYear || '').match(/\b(20[4-9][0-9])\b/);
+            const bYear = bYrMatch ? bYrMatch[1] : cleanYear;
+            const createdSec = Number(b.data.createdAt?.seconds || 0);
+            childBills.push({
+              id: b.id,
+              ref: b.ref,
+              billNo: String(b.data.billNo || b.id),
+              academicYear: bYear,
+              totalAmount: totalAmt,
+              paidAmount: paidAmt,
+              dueAmount: dueAmt,
+              createdAtSec: createdSec
+            });
+            childBillIdSet.add(b.id);
+          }
+          childBills.sort((a, b) => {
+            if (a.academicYear !== b.academicYear) return a.academicYear.localeCompare(b.academicYear);
+            if (a.createdAtSec !== b.createdAtSec) return a.createdAtSec - b.createdAtSec;
+            return a.id.localeCompare(b.id);
+          });
+
+          // Authoritative live studentFees for this child
+          const liveFeesByBill = new Map<string, LiveFeeRec[]>();
+          const liveUnbilledFees: LiveFeeRec[] = [];
+          for (const f of parsedLiveFees) {
+            const fStuId = String(f.data.studentId || '').trim();
+            const fBillId = f.data.remitBillId ? String(f.data.remitBillId).trim() : null;
+            const belongsByStudent = aliases.has(fStuId);
+            const belongsByBill = Boolean(fBillId && childBillIdSet.has(fBillId));
+            if (!belongsByStudent && !belongsByBill) continue;
+            const rawTotal = toInt(f.data.totalFee ?? f.data.amount ?? 0);
+            const rawPaid = toInt(f.data.paidAmount ?? 0);
+            const effTotal = rawTotal > 0 ? rawTotal : rawPaid + toInt(f.data.dueAmount ?? 0);
+            const effDue = Math.max(0, effTotal - rawPaid);
+            if (effDue <= 0) continue;
+            const fYrMatch = String(f.data.academicYear || '').match(/\b(20[4-9][0-9])\b/);
+            const fYear = fYrMatch ? fYrMatch[1] : cleanYear;
+            const feeRec: LiveFeeRec = {
+              id: f.id,
+              ref: f.ref,
+              academicYear: fYear,
+              month: String(f.data.month || 'Current').trim(),
+              type: String(f.data.type || 'Tuition Fee').trim(),
+              totalFee: effTotal,
+              paidAmount: rawPaid,
+              dueAmount: effDue,
+              remitBillId: fBillId
+            };
+            if (fBillId && childBillIdSet.has(fBillId)) {
+              if (!liveFeesByBill.has(fBillId)) liveFeesByBill.set(fBillId, []);
+              liveFeesByBill.get(fBillId)!.push(feeRec);
+            } else {
+              liveUnbilledFees.push(feeRec);
+            }
+          }
+          const sortFees = (list: LiveFeeRec[]) =>
+            list.sort((a, b) => {
+              const aBack = a.month.toLowerCase().includes('previous') || a.type.toLowerCase().includes('arrear');
+              const bBack = b.month.toLowerCase().includes('previous') || b.type.toLowerCase().includes('arrear');
+              if (aBack && !bBack) return -1;
+              if (!aBack && bBack) return 1;
+              if (a.academicYear !== b.academicYear) return a.academicYear.localeCompare(b.academicYear);
+              const mCmp = monthOrderFam(a.month) - monthOrderFam(b.month);
+              if (mCmp !== 0) return mCmp;
+              return a.id.localeCompare(b.id);
+            });
+          liveFeesByBill.forEach((arr) => sortFees(arr));
+          sortFees(liveUnbilledFees);
+
+          // Authoritative live advances strictly for THIS child (zero cross-sibling leakage)
+          const childAdvances: LiveAdvRec[] = [];
+          if (applyExistingAdvance) {
+            for (const a of parsedLiveAdvances) {
+              const aStuId = String(a.data.studentId || '').trim();
+              if (!aliases.has(aStuId)) continue;
+              const rem = toInt(a.data.remainingCredit ?? a.data.remainingBalance ?? a.data.amount ?? 0);
+              if (rem <= 0) continue;
+              childAdvances.push({
+                id: a.id,
+                ref: a.ref,
+                receiptNo: String(a.data.receiptNo || a.data.sourceReceiptNo || ''),
+                remainingCredit: rem,
+                sortKey: `${String(a.data.dateBS || '9999-99-99')}_${a.id}`
+              });
+            }
+            childAdvances.sort((a, b) => a.sortKey.localeCompare(b.sortKey));
+          }
+
+          let previousYearDue = 0;
+          let currentYearDue = 0;
+          let settlementMode: 'BILLS' | 'FEES' = 'BILLS';
+
+          if (childBills.length > 0) {
+            settlementMode = 'BILLS';
+            for (const b of childBills) {
+              if (b.academicYear < cleanYear) previousYearDue += b.dueAmount;
+              else currentYearDue += b.dueAmount;
+            }
+          } else {
+            settlementMode = 'FEES';
+            for (const f of liveUnbilledFees) {
+              const isPrev =
+                f.academicYear < cleanYear ||
+                f.month.toLowerCase().includes('previous') ||
+                f.type.toLowerCase().includes('arrear');
+              if (isPrev) previousYearDue += f.dueAmount;
+              else currentYearDue += f.dueAmount;
+            }
+          }
+
+          const totalDue = previousYearDue + currentYearDue;
+
+          // Consume this child's own existing advances FIFO up to this child's totalDue
+          let advBudgetNeeded = totalDue;
+          let advanceConsumed = 0;
+          const consumedAdvances: AuthoritativeChildState['consumedAdvances'] = [];
+          for (const adv of childAdvances) {
+            if (advBudgetNeeded <= 0) break;
+            const take = Math.min(adv.remainingCredit, advBudgetNeeded);
+            if (take <= 0) continue;
+            consumedAdvances.push({
+              advanceId: adv.id,
+              receiptNo: adv.receiptNo,
+              amount: take,
+              previousRemaining: adv.remainingCredit,
+              newRemaining: adv.remainingCredit - take
+            });
+            advanceConsumed += take;
+            advBudgetNeeded -= take;
+          }
+
+          // Deduct this child's advance consumption from previousYearDue first, then currentYearDue
+          const prevCoveredByAdv = Math.min(previousYearDue, advanceConsumed);
+          const currCoveredByAdv = Math.max(0, advanceConsumed - prevCoveredByAdv);
+          const previousYearCashDue = Math.max(0, previousYearDue - prevCoveredByAdv);
+          const currentYearCashDue = Math.max(0, currentYearDue - currCoveredByAdv);
+          const remainingCashDue = previousYearCashDue + currentYearCashDue;
+
+          childStates.push({
+            childId: cid,
+            permanentStudentId: String(uData.permanentStudentId || uData.studentId || cid),
+            name: String(uData.fullName || uData.name || 'Student'),
+            className: String(uData.class || uData.studentClass || ''),
+            currentAdvanceBalance: toInt(uData.advanceBalance || 0),
+            liveBills: childBills,
+            liveFeesByBill,
+            liveUnbilledFees,
+            liveAdvances: childAdvances,
+            previousYearDue,
+            currentYearDue,
+            totalDue,
+            settlementMode,
+            advanceConsumed,
+            consumedAdvances,
+            remainingCashDue,
+            previousYearCashDue,
+            currentYearCashDue,
+            cashAllocated: 0
+          });
+        }
+
+        const totalFamilyPayable = childStates.reduce((s, c) => s + c.totalDue, 0);
+        const totalExistingAdvanceConsumed = childStates.reduce((s, c) => s + c.advanceConsumed, 0);
+        const netCashPayableAfterAdvance = Math.max(0, totalFamilyPayable - totalExistingAdvanceConsumed);
+
+        if (cashTendered <= 0 && totalExistingAdvanceConsumed <= 0) {
+          return {
+            ok: false,
+            status: 400,
+            code: 'NON_POSITIVE_PAYMENT',
+            error: 'No cash tendered and no eligible existing advance credit available to settle family dues.'
+          };
+        }
+
+        // 4. Authoritative Overpayment & Sibling Allocation Computation
+        const excessAmount = Math.max(0, cashTendered - netCashPayableAfterAdvance);
+        const isExcess = cashTendered > netCashPayableAfterAdvance;
+        if (isExcess && !excessDecision) {
+          return {
+            ok: false,
+            status: 400,
+            code: 'EXCESS_DECISION_REQUIRED',
+            error: `Cash tendered (NPR ${cashTendered}) exceeds authoritative family payable (NPR ${netCashPayableAfterAdvance}) by NPR ${excessAmount}. Please choose RETURN or ADVANCE.`
+          };
+        }
+        if (isExcess && excessDecision === 'ADVANCE' && !advanceDesignatedChildId) {
+          return {
+            ok: false,
+            status: 400,
+            code: 'DESIGNATED_CHILD_REQUIRED',
+            error: 'Please select which child should receive the advance credit before confirming.'
+          };
+        }
+
+        const cashBudgetToApply = Math.min(cashTendered, netCashPayableAfterAdvance);
+
+        if (requestedCustomAllocations) {
+          let customSum = 0;
+          for (const child of childStates) {
+            const reqAmt = requestedCustomAllocations[child.childId] ?? 0;
+            if (reqAmt > child.remainingCashDue) {
+              return {
+                ok: false,
+                status: 400,
+                code: 'CUSTOM_ALLOCATION_EXCEEDS_DUE',
+                error: `Custom allocation (NPR ${reqAmt}) for ${child.name} exceeds their authoritative remaining payable due (NPR ${child.remainingCashDue}).`
+              };
+            }
+            child.cashAllocated = reqAmt;
+            customSum += reqAmt;
+          }
+          if (customSum > cashBudgetToApply) {
+            return {
+              ok: false,
+              status: 400,
+              code: 'CUSTOM_ALLOCATION_EXCEEDS_CASH',
+              error: `Total custom allocations (NPR ${customSum}) exceed cash available to apply (NPR ${cashBudgetToApply}).`
+            };
+          }
+          if (customSum !== cashBudgetToApply) {
+            return {
+              ok: false,
+              status: 400,
+              code: 'CUSTOM_ALLOCATION_MISMATCH',
+              error: `Total custom allocations (NPR ${customSum}) must equal cash applied to family dues (NPR ${cashBudgetToApply}) with zero unaccounted cash.`
+            };
+          }
+        } else {
+          // Canonical Waterfall: Phase 1 previous-year dues across siblings, Phase 2 current-year dues across siblings
+          let remainingBudget = cashBudgetToApply;
+          for (const child of childStates) {
+            if (remainingBudget <= 0) break;
+            if (child.previousYearCashDue > 0) {
+              const pay = Math.min(remainingBudget, child.previousYearCashDue);
+              child.cashAllocated += pay;
+              remainingBudget -= pay;
+            }
+          }
+          for (const child of childStates) {
+            if (remainingBudget <= 0) break;
+            const remForChild = child.remainingCashDue - child.cashAllocated;
+            if (remForChild > 0) {
+              const pay = Math.min(remainingBudget, remForChild);
+              child.cashAllocated += pay;
+              remainingBudget -= pay;
+            }
+          }
+        }
+
+        const totalCashApplied = childStates.reduce((s, c) => s + c.cashAllocated, 0);
+        const totalAmountApplied = totalCashApplied + totalExistingAdvanceConsumed;
+        const changeReturned = isExcess && excessDecision === 'RETURN' ? excessAmount : 0;
+        const advanceCreated = isExcess && excessDecision === 'ADVANCE' ? excessAmount : 0;
+
+        // Conservation invariant check: cashTendered === totalCashApplied + changeReturned + advanceCreated
+        if (cashTendered !== totalCashApplied + changeReturned + advanceCreated) {
+          return {
+            ok: false,
+            status: 400,
+            code: 'CASH_CONSERVATION_VIOLATION',
+            error: 'Payment accounting mismatch detected; transaction aborted for financial integrity.'
+          };
+        }
+
+        // 5. Authoritative Closed-Day & Bound Approval Token Enforcement
+        let isDayClosed = false;
+        let closedStatusLabel = 'CLOSED';
+        for (const cSnap of closingSnaps) {
+          if (cSnap.exists && isServerDailyClosingLocked(cSnap.data())) {
+            isDayClosed = true;
+            closedStatusLabel = String(cSnap.data()?.status || 'LOCKED').toUpperCase();
+            break;
+          }
+        }
+
+        let closedDayApprovedByName = '';
+        if (isDayClosed) {
+          if (!reqRef || !approvalToken) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'DAILY_CASH_CLOSED',
+              dateBS: bsDateYMD,
+              suggestedTargetId: cleanIdempotencyKey || rawReceiptNo || bsDateYMD,
+              error: `Daily cash register for ${bsDate} (${bsDateYMD}) is ${closedStatusLabel} and locked. A bound single-use Primary Admin approval token is required to collect a post-closing family payment.`
+            };
+          }
+          if (!reqSnap || !reqSnap.exists) {
+            return { ok: false, status: 404, code: 'APPROVAL_NOT_FOUND', error: 'Primary Admin approval request not found.' };
+          }
+          const rec = reqSnap.data() as any;
+          const opType = String(rec.operationType || '').trim().toUpperCase();
+          if (!['POST_CLOSING_PAYMENT', 'DAILY_CASH_REOPEN_OVERRIDE', 'BACKDATED_MUTATION'].includes(opType)) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'OPERATION_MISMATCH',
+              error: `Approval token operationType "${rec.operationType}" cannot authorize a closed-day family cash payment.`
+            };
+          }
+
+          const recTargetId = String(rec.targetId || '').trim();
+          const validTargets = new Set(
+            [rawReceiptNo, cleanReceipt, cleanIdempotencyKey, bsDateYMD, bsDate].filter(Boolean)
+          );
+          if (!recTargetId || !validTargets.has(recTargetId)) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'TARGET_MISMATCH',
+              error: `Approval token targetId ("${recTargetId || 'empty'}") does not match this family payment.`
+            };
+          }
+          if (rec.extra && typeof rec.extra === 'object' && rec.extra.dateBS) {
+            const extraDateCanonical = canonicalizeServerBSDateYMD(String(rec.extra.dateBS));
+            if (extraDateCanonical !== bsDateYMD) {
+              return {
+                ok: false,
+                status: 403,
+                code: 'TARGET_MISMATCH',
+                error: `Approval token dateBS ("${String(rec.extra.dateBS)}") does not match family payment date "${bsDateYMD}".`
+              };
+            }
+          }
+
+          const recStudentId = String(rec.studentId || '').trim();
+          if (recStudentId && !childIdSet.has(recStudentId)) {
+            const matchesAnyAlias = childStates.some((c) => liveUsersByChild.get(c.childId)!.aliases.has(recStudentId));
+            if (!matchesAnyAlias) {
+              return {
+                ok: false,
+                status: 403,
+                code: 'STUDENT_MISMATCH',
+                error: `Approval token studentId ("${recStudentId}") does not belong to any sibling in this family payment.`
+              };
+            }
+          }
+
+          const boundAmount = cashTendered > 0 ? cashTendered : totalAmountApplied;
+          const expectedHash = computeServerApprovalPayloadHash({
+            operationType: opType,
+            studentId: recStudentId,
+            amount: boundAmount,
+            targetId: recTargetId,
+            extra: rec.extra && typeof rec.extra === 'object' ? rec.extra : {}
+          });
+          const check = validateBoundApprovalConsumption({
+            record: rec,
+            rawToken: approvalToken,
+            operationType: opType,
+            studentId: recStudentId,
+            amount: boundAmount,
+            targetId: recTargetId,
+            payloadHash: expectedHash,
+            nowMs: Date.now()
+          });
+          if (!check.valid) {
+            if (check.code === 'EXPIRED' && rec.status === 'APPROVED') {
+              tx.set(reqRef, { status: 'EXPIRED', updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+            }
+            return { ok: false, status: 403, code: check.code, error: check.error || 'Primary Admin approval token rejected.' };
+          }
+          const nowMs = Date.now();
+          tx.set(
+            reqRef,
+            {
+              status: 'CONSUMED',
+              consumedAtMs: nowMs,
+              consumedAtIso: new Date(nowMs).toISOString(),
+              consumedByUid: adminUser.uid,
+              consumedByEmail: adminUser.email,
+              updatedAt: FieldValue.serverTimestamp()
+            },
+            { merge: true }
+          );
+          closedDayApprovedByName = String(rec.approvedByName || 'Primary Admin');
+        }
+
+        // =====================================================================
+        // ALL READS & VALIDATIONS COMPLETE — BEGIN ATOMIC WRITES
+        // =====================================================================
+        if (allocatedNextSeq !== null) {
+          tx.set(
+            seqDocRef,
+            {
+              docType: 'RCP',
+              academicYear: `${cleanYear}-${Number(cleanYear) + 1} BS`,
+              bsYear: Number(cleanYear),
+              lastIssuedSequence: allocatedNextSeq,
+              lastNumber: allocatedNextSeq,
+              updatedAt: FieldValue.serverTimestamp()
+            },
+            { merge: true }
+          );
+        }
+
+        const firstUserData = liveUsersByChild.get(childIds[0])!.data;
+        const authoritativeGuardianName =
+          guardianNameInput ||
+          String(firstUserData.guardianName || firstUserData.fatherName || 'Guardian').trim();
+        const authoritativeGuardianPhone =
+          guardianPhoneInput ||
+          String(firstUserData.parentPhone || firstUserData.guardianPhone || firstUserData.phone || '').trim();
+
+        const childPaymentDetails: any[] = [];
+        const allConsumedAdvances: Array<{
+          childId: string;
+          advanceId: string;
+          receiptNo: string;
+          amount: number;
+          previousRemaining: number;
+          newRemaining: number;
+        }> = [];
+        const userAdvanceDeltaMap = new Map<string, number>();
+
+        for (const child of childStates) {
+          const totalChildApplied = child.cashAllocated + child.advanceConsumed;
+          const remainingDue = Math.max(0, child.totalDue - totalChildApplied);
+          let childStatus: 'paid' | 'partial' | 'due' | 'zero' = 'due';
+          if (child.totalDue === 0) childStatus = 'zero';
+          else if (remainingDue === 0) childStatus = 'paid';
+          else if (totalChildApplied > 0) childStatus = 'partial';
+
+          const childBillsModified: any[] = [];
+          const childFeesModified: any[] = [];
+          let childBudget = totalChildApplied;
+
+          if (child.settlementMode === 'BILLS') {
+            for (const bill of child.liveBills) {
+              if (childBudget <= 0) break;
+              const payTowardsBill = Math.min(childBudget, bill.dueAmount);
+              if (payTowardsBill <= 0) continue;
+              const newPaid = bill.paidAmount + payTowardsBill;
+              const newDue = Math.max(0, bill.totalAmount - newPaid);
+              const newStatus = newDue === 0 ? 'paid' : (newPaid > 0 ? 'partial' : 'pending');
+
+              tx.set(
+                bill.ref,
+                {
+                  paidAmount: newPaid,
+                  dueAmount: newDue,
+                  status: newStatus,
+                  transactionId: txId,
+                  lastPaymentReceiptNo: rawReceiptNo,
+                  lastPaymentDateBS: bsDate,
+                  paidAt: bsDate,
+                  paidAtBS: bsDateYMD,
+                  updatedAt: FieldValue.serverTimestamp()
+                },
+                { merge: true }
+              );
+
+              // Synchronize linked studentFees for this bill (waterfall across live due/partial fee docs)
+              let feeBudget = payTowardsBill;
+              const linkedFees = child.liveFeesByBill.get(bill.id) || [];
+              for (const lf of linkedFees) {
+                if (feeBudget <= 0) break;
+                const applyToFee = Math.min(feeBudget, lf.dueAmount);
+                if (applyToFee <= 0) continue;
+                const nextLfPaid = lf.paidAmount + applyToFee;
+                const nextLfDue = Math.max(0, lf.totalFee - nextLfPaid);
+                const nextLfStatus = nextLfDue === 0 ? 'paid' : 'partial';
+                tx.set(
+                  lf.ref,
+                  {
+                    paidAmount: nextLfPaid,
+                    dueAmount: nextLfDue,
+                    status: nextLfStatus,
+                    receiptNo: rawReceiptNo,
+                    transactionId: txId,
+                    paidAt: now.toISOString(),
+                    updatedAt: FieldValue.serverTimestamp()
+                  },
+                  { merge: true }
+                );
+                childFeesModified.push({
+                  feeId: lf.id,
+                  month: lf.month,
+                  type: lf.type,
+                  allocated: applyToFee,
+                  previousDue: lf.dueAmount,
+                  remainingDue: nextLfDue,
+                  status: nextLfStatus
+                });
+                feeBudget -= applyToFee;
+              }
+
+              childBillsModified.push({
+                billId: bill.id,
+                billNo: bill.billNo,
+                allocated: payTowardsBill,
+                previousDue: bill.dueAmount,
+                remainingDue: newDue,
+                status: newStatus
+              });
+              childBudget -= payTowardsBill;
+            }
+          } else {
+            // Direct studentFees settlement when child has no active remitBills
+            for (const lf of child.liveUnbilledFees) {
+              if (childBudget <= 0) break;
+              const applyToFee = Math.min(childBudget, lf.dueAmount);
+              if (applyToFee <= 0) continue;
+              const nextLfPaid = lf.paidAmount + applyToFee;
+              const nextLfDue = Math.max(0, lf.totalFee - nextLfPaid);
+              const nextLfStatus = nextLfDue === 0 ? 'paid' : 'partial';
+              tx.set(
+                lf.ref,
+                {
+                  paidAmount: nextLfPaid,
+                  dueAmount: nextLfDue,
+                  status: nextLfStatus,
+                  receiptNo: rawReceiptNo,
+                  transactionId: txId,
+                  paidAt: now.toISOString(),
+                  updatedAt: FieldValue.serverTimestamp()
+                },
+                { merge: true }
+              );
+              childFeesModified.push({
+                feeId: lf.id,
+                month: lf.month,
+                type: lf.type,
+                allocated: applyToFee,
+                previousDue: lf.dueAmount,
+                remainingDue: nextLfDue,
+                status: nextLfStatus
+              });
+              childBudget -= applyToFee;
+            }
+          }
+
+          // Update any consumed student_advances for this child
+          for (const ca of child.consumedAdvances) {
+            const advObj = child.liveAdvances.find((a) => a.id === ca.advanceId);
+            if (advObj) {
+              tx.set(
+                advObj.ref,
+                {
+                  remainingCredit: ca.newRemaining,
+                  remainingBalance: ca.newRemaining,
+                  status: ca.newRemaining === 0 ? 'CONSUMED' : 'ACTIVE',
+                  lastConsumedAt: FieldValue.serverTimestamp(),
+                  lastConsumedByTransactionId: txId,
+                  updatedAt: FieldValue.serverTimestamp()
+                },
+                { merge: true }
+              );
+            }
+            allConsumedAdvances.push({ childId: child.childId, ...ca });
+          }
+          if (child.advanceConsumed > 0) {
+            userAdvanceDeltaMap.set(child.childId, (userAdvanceDeltaMap.get(child.childId) || 0) - child.advanceConsumed);
+          }
+
+          childPaymentDetails.push({
+            studentId: child.permanentStudentId,
+            studentDocId: child.childId,
+            studentName: child.name,
+            class: child.className,
+            totalDue: child.totalDue,
+            cashAllocated: child.cashAllocated,
+            advanceConsumed: child.advanceConsumed,
+            allocatedAmount: totalChildApplied,
+            remainingDue,
+            status: childStatus,
+            billsModified: childBillsModified,
+            feesModified: childFeesModified
+          });
+        }
+
+        // Handle Overpayment: ADVANCE credit to designated child OR RETURN to guardian
+        let advanceDocId: string | null = null;
+        let refundDocId: string | null = null;
+
+        if (advanceCreated > 0 && advanceDesignatedChildId) {
+          const designatedChild = childStates.find((c) => c.childId === advanceDesignatedChildId)!;
+          const advRef = db.collection('student_advances').doc(`ADV_${cleanReceipt}`);
+          advanceDocId = advRef.id;
+          tx.set(advRef, {
+            id: advanceDocId,
+            studentId: designatedChild.childId,
+            permanentStudentId: designatedChild.permanentStudentId,
+            studentName: designatedChild.name,
+            class: designatedChild.className,
+            guardianName: authoritativeGuardianName,
+            amount: advanceCreated,
+            remainingCredit: advanceCreated,
+            remainingBalance: advanceCreated,
+            receiptNo: rawReceiptNo,
+            sourceReceiptNo: rawReceiptNo,
+            sourceTransactionId: txId,
+            sourceTxId: txId,
+            paymentGroupId,
+            academicYear: cleanYear,
+            dateBS: bsDateYMD,
+            displayDateBS: bsDate,
+            physicalPostingStatus: 'Pending',
+            approvedByName: operatorName,
+            createdAt: FieldValue.serverTimestamp(),
+            status: 'ACTIVE',
+            note: `Advance credit from Family Consolidated Payment (${authoritativeGuardianName})`
+          });
+          userAdvanceDeltaMap.set(
+            designatedChild.childId,
+            (userAdvanceDeltaMap.get(designatedChild.childId) || 0) + advanceCreated
+          );
+        } else if (changeReturned > 0 && excessDecision === 'RETURN') {
+          const refDoc = db.collection('refund_records').doc(`REF_${cleanReceipt}`);
+          refundDocId = refDoc.id;
+          const primaryChild = childStates[0];
+          tx.set(refDoc, {
+            id: refundDocId,
+            studentId: primaryChild.childId,
+            permanentStudentId: primaryChild.permanentStudentId,
+            studentName: authoritativeGuardianName,
+            guardianName: authoritativeGuardianName,
+            isFamilyPayment: true,
+            academicYear: cleanYear,
+            amount: changeReturned,
+            refundAmount: changeReturned,
+            sourceTransactionId: txId,
+            receiptNo: rawReceiptNo,
+            sourceReceiptNo: rawReceiptNo,
+            type: 'EXCESS_CASH_RETURN',
+            status: 'RETURNED_TO_GUARDIAN',
+            approvedBy: operatorName,
+            reason: `Excess cash returned to guardian at counter for Family Consolidated Payment (${authoritativeGuardianName})`,
+            dateBS: bsDateYMD,
+            refundDateBS: bsDateYMD,
+            physicalPostingStatus: 'Pending',
+            timestamp: FieldValue.serverTimestamp()
+          });
+
+          const refundLedgerRef = db.collection('cash_ledger').doc(`LEDGER_REF_${cleanReceipt}`);
+          tx.set(refundLedgerRef, {
+            type: 'Expense',
+            entryKind: 'REFUND_OUTFLOW',
+            status: 'ACTIVE',
+            date: bsDate,
+            dateBS: bsDateYMD,
+            canonicalDateYMD: bsDateYMD,
+            academicYear: cleanYear,
+            amount: changeReturned,
+            category: 'Excess Return to Guardian',
+            remarks: `Excess Cash Returned for Family Receipt #${rawReceiptNo} (${authoritativeGuardianName}) | Approved by: ${operatorName}`,
+            recordedBy: operatorName,
+            operatorUid,
+            transactionId: txId,
+            sourceTransactionId: txId,
+            paymentGroupId,
+            receiptNo: rawReceiptNo,
+            isFamilyCollection: true,
+            physicalPostingStatus: 'Pending',
+            timestamp: FieldValue.serverTimestamp()
+          });
+        }
+
+        // Apply net advanceBalance delta once per affected sibling user doc
+        for (const [cid, delta] of userAdvanceDeltaMap.entries()) {
+          if (delta === 0) continue;
+          const child = childStates.find((c) => c.childId === cid)!;
+          tx.set(
+            db.collection('users').doc(cid),
+            {
+              advanceBalance: Math.max(0, child.currentAdvanceBalance + delta),
+              updatedAt: FieldValue.serverTimestamp()
+            },
+            { merge: true }
+          );
+        }
+
+        // Create Deterministic Receipt Mutex Lock + Optional Idempotency Lock
+        tx.set(receiptLockRef, {
+          receiptNo: rawReceiptNo,
+          cleanReceipt,
+          transactionId: txId,
+          guardianName: authoritativeGuardianName,
+          guardianPhone: authoritativeGuardianPhone,
+          childIds,
+          amount: totalAmountApplied,
+          cashTendered,
+          dateBS: bsDateYMD,
+          isFamilyPayment: true,
+          createdAt: FieldValue.serverTimestamp()
+        });
+        if (idemLockRef) {
+          tx.set(idemLockRef, {
+            idempotencyKey: cleanIdempotencyKey,
+            receiptNo: rawReceiptNo,
+            transactionId: txId,
+            dateBS: bsDateYMD,
+            isFamilyPayment: true,
+            createdAt: FieldValue.serverTimestamp()
+          });
+        }
+
+        const finalRemarks =
+          remarksInput ||
+          `Family Consolidated Fee Payment for ${authoritativeGuardianName} (${childStates.length} ${childStates.length === 1 ? 'child' : 'children'})`;
+
+        // Create Authoritative Family Transaction Document
+        tx.set(txDocRef, {
+          id: txId,
+          paymentGroupId,
+          sourceTransactionId: txId,
+          transactionType: 'FAMILY_FEE_PAYMENT',
+          receipt: rawReceiptNo,
+          receiptNo: rawReceiptNo,
+          type: 'INCOME',
+          paymentMethod: 'CASH',
+          method: 'Cash',
+          category: 'Fee Collection',
+          isFamilyPayment: true,
+          guardianName: authoritativeGuardianName,
+          guardianPhone: authoritativeGuardianPhone,
+          childIds,
+          totalFamilyPayable,
+          netCashPayableAfterAdvance,
+          cashTendered,
+          cashReceived: cashTendered,
+          amount: totalAmountApplied,
+          amountApplied: totalAmountApplied,
+          cashApplied: totalCashApplied,
+          existingAdvanceConsumed: totalExistingAdvanceConsumed,
+          advanceConsumed: totalExistingAdvanceConsumed,
+          consumedAdvances: allConsumedAdvances,
+          changeReturned,
+          excessReturned: changeReturned,
+          excessAmount,
+          advanceCreated,
+          advanceDesignatedChildId: advanceCreated > 0 ? advanceDesignatedChildId : null,
+          advanceDocId,
+          refundDocId,
+          excessDecision,
+          status: 'SUCCESS',
+          academicYear: academicYearLabel,
+          academicYearCode: cleanYear,
+          date: bsDateYMD,
+          dateBS: bsDateYMD,
+          displayDateBS: bsDate,
+          time: now.toLocaleTimeString(),
+          operatorName,
+          operatorUid,
+          collectedBy: operatorName,
+          createdBy: operatorName,
+          creatorUid: operatorUid,
+          physicalPostingStatus: 'Pending',
+          remarks: finalRemarks,
+          childrenAllocations: childPaymentDetails,
+          closedDayApprovalRequestId: isDayClosed ? approvalRequestId : '',
+          closedDayApprovedByName: isDayClosed ? closedDayApprovedByName : '',
+          ...(cleanIdempotencyKey ? { idempotencyKey: cleanIdempotencyKey } : {}),
+          createdAtIso: now.toISOString(),
+          createdAt: FieldValue.serverTimestamp(),
+          timestamp: FieldValue.serverTimestamp()
+        });
+
+        // Record Physical Cash Collection in cash_ledger (paired with LEDGER_REF when changeReturned > 0)
+        if (cashTendered > 0) {
+          tx.set(cashLedgerDocRef, {
+            receiptNo: rawReceiptNo,
+            type: 'Income',
+            category: 'Fee Collection',
+            status: 'ACTIVE',
+            amount: cashTendered,
+            date: bsDateYMD,
+            dateBS: bsDateYMD,
+            canonicalDateYMD: bsDateYMD,
+            displayDateBS: bsDate,
+            academicYear: cleanYear,
+            description: `Cash Fee Collection - Family: ${authoritativeGuardianName} (Rcpt #${rawReceiptNo})`,
+            remarks: `Cash Fee Collection - Family: ${authoritativeGuardianName} (Rcpt #${rawReceiptNo}) | Tendered: NRs. ${cashTendered.toLocaleString()} | Change: NRs. ${changeReturned.toLocaleString()}`,
+            studentName: `${authoritativeGuardianName} (Family of ${childStates.length})`,
+            isFamilyCollection: true,
+            operator: operatorName,
+            collectedBy: operatorName,
+            recordedBy: operatorName,
+            operatorUid,
+            transactionId: txId,
+            sourceTransactionId: txId,
+            paymentGroupId,
+            txId,
+            physicalPostingStatus: 'Pending',
+            timestamp: FieldValue.serverTimestamp()
+          });
+        }
+
+        const remainingFamilyOutstanding = Math.max(0, totalFamilyPayable - totalAmountApplied);
+        const breakdown = {
+          totalFamilyPayable,
+          netCashPayableAfterAdvance,
+          cashTendered,
+          cashApplied: totalCashApplied,
+          existingAdvanceConsumed: totalExistingAdvanceConsumed,
+          amountApplied: totalAmountApplied,
+          remainingFamilyOutstanding,
+          excessAmount,
+          changeReturned,
+          advanceCreated,
+          advanceDesignatedChildId: advanceCreated > 0 ? advanceDesignatedChildId : undefined,
+          excessDecision,
+          isExcess,
+          isExact: cashTendered === netCashPayableAfterAdvance && totalFamilyPayable > 0,
+          isPartial: totalAmountApplied > 0 && totalAmountApplied < totalFamilyPayable,
+          isZero: cashTendered === 0 && totalExistingAdvanceConsumed === 0,
+          allocations: childPaymentDetails.map((c) => ({
+            studentId: c.studentId,
+            studentDocId: c.studentDocId,
+            studentName: c.studentName,
+            class: c.class,
+            totalDue: c.totalDue,
+            allocatedAmount: c.allocatedAmount,
+            cashAllocated: c.cashAllocated,
+            advanceConsumed: c.advanceConsumed,
+            remainingDue: c.remainingDue,
+            status: c.status
+          }))
+        };
+
+        return {
+          ok: true,
+          status: 201,
+          authoritativeGuardianName,
+          finalRemarks,
+          closedDayApprovalRequestId: isDayClosed ? approvalRequestId : '',
+          result: {
+            success: true,
+            txId,
+            transactionId: txId,
+            receiptNo: rawReceiptNo,
+            breakdown,
+            childPaymentDetails,
+            consumedAdvances: allConsumedAdvances,
+            advanceDocId,
+            refundDocId,
+            dateBS: bsDate,
+            dateBSYMD: bsDateYMD
+          }
+        };
+      });
+
+      if (!txOutcome.ok) {
+        return res.status(txOutcome.status).json({
+          error: (txOutcome as any).error,
+          code: (txOutcome as any).code,
+          ...((txOutcome as any).dateBS ? { dateBS: (txOutcome as any).dateBS } : {}),
+          ...((txOutcome as any).suggestedTargetId ? { suggestedTargetId: (txOutcome as any).suggestedTargetId } : {})
+        });
+      }
+
+      const r = (txOutcome as any).result;
+      await recordServerAuditLog({
+        actorUid: adminUser.uid,
+        actorEmail: adminUser.email,
+        actorName: operatorName,
+        actorRole: adminUser.role,
+        adminTier: adminUser.adminTier,
+        targetType: 'transaction',
+        targetId: r.txId,
+        studentId: childIds.length === 1 ? childIds[0] : '',
+        studentName: `${(txOutcome as any).authoritativeGuardianName} (${childIds.length} ${childIds.length === 1 ? 'child' : 'siblings'})`,
+        academicYear: cleanYear,
+        action: 'FAMILY_PAYMENT_COLLECTED',
+        category: 'financial',
+        previousValue: `Family Payable: NRs. ${r.breakdown.totalFamilyPayable.toLocaleString()}`,
+        newValue: `Cash Tendered: NRs. ${r.breakdown.cashTendered.toLocaleString()} | Advance Used: NRs. ${r.breakdown.existingAdvanceConsumed.toLocaleString()} | Applied: NRs. ${r.breakdown.amountApplied.toLocaleString()} | Change: NRs. ${r.breakdown.changeReturned.toLocaleString()} | Advance Created: NRs. ${r.breakdown.advanceCreated.toLocaleString()}`,
+        afterState: {
+          txId: r.txId,
+          receiptNo: r.receiptNo,
+          dateBS: bsDateYMD,
+          childIds,
+          cashTendered: r.breakdown.cashTendered,
+          existingAdvanceConsumed: r.breakdown.existingAdvanceConsumed,
+          amountApplied: r.breakdown.amountApplied,
+          changeReturned: r.breakdown.changeReturned,
+          advanceCreated: r.breakdown.advanceCreated,
+          advanceDesignatedChildId: r.breakdown.advanceDesignatedChildId || null,
+          childrenAllocations: r.childPaymentDetails,
+          closedDayApprovalRequestId: (txOutcome as any).closedDayApprovalRequestId || '',
+          status: 'SUCCESS'
+        },
+        result: 'SUCCESS',
+        reason: (txOutcome as any).finalRemarks,
+        includeLedger: true
+      });
+
+      return res.status(201).json({ success: true, result: r });
+    } catch (err: any) {
+      console.error('[FAMILY_CASH_PAYMENT] execute-family-cash error:', err);
+      return res.status(500).json({ error: err?.message || 'Failed to execute family cash fee payment.' });
+    }
+  });
+
+  // 3j. Server-Authoritative Unpaid Remit Bill Void/Cancel (Phase 10 Step 5 / NEW-02)
+  app.post('/api/fees/remit-bills/void', rateLimiter(60, 60000), async (req: Request, res: Response) => {
+    try {
+      const adminUser = await requireAdminAuth(req, res);
+      if (!adminUser) return;
+      const body = req.body || {};
+
+      // Normalize billIds (accept single billId or billIds array, 1..50 unique IDs)
+      const rawBillIds: unknown[] = Array.isArray(body.billIds)
+        ? body.billIds
+        : (body.billId !== undefined && body.billId !== null ? [body.billId] : []);
+
+      if (rawBillIds.length === 0 || rawBillIds.length > 50) {
+        return res.status(400).json({
+          code: 'INVALID_BILL_IDS',
+          error: 'At least 1 and at most 50 valid remit bill IDs are required.'
+        });
+      }
+
+      const billIds: string[] = [];
+      const billIdSet = new Set<string>();
+      for (const rawId of rawBillIds) {
+        const bid = String(rawId || '').trim();
+        if (!bid || bid.includes('/') || bid.length > 128) {
+          return res.status(400).json({
+            code: 'INVALID_BILL_ID',
+            error: `Invalid remit bill ID "${String(rawId)}".`
+          });
+        }
+        if (billIdSet.has(bid)) {
+          return res.status(400).json({
+            code: 'DUPLICATE_BILL_ID',
+            error: `Duplicate remit bill ID "${bid}" in void request.`
+          });
+        }
+        billIdSet.add(bid);
+        billIds.push(bid);
+      }
+
+      const reason = String(body.reason || '').trim().slice(0, 500);
+      if (reason.length < 5) {
+        return res.status(400).json({
+          code: 'VOID_REASON_REQUIRED',
+          error: 'A clear audit justification (at least 5 characters) is required to void a remit bill.'
+        });
+      }
+
+      const shouldReissue = Boolean(body.shouldReissue);
+
+      // Validate canonical BS business date (defaults to today; rejects invalid or future BS dates)
+      const now = new Date();
+      const nowIso = now.toISOString();
+      const todayBsDate = formatBSDate(now);
+      const todayBsDateYMD = formatBSDateYMD(now);
+      const requestedDateRaw = String(body.businessDateBS || body.dateBS || '').trim();
+      let bsDate = todayBsDate;
+      let bsDateYMD = todayBsDateYMD;
+      if (requestedDateRaw) {
+        const canonicalRequested = canonicalizeServerBSDateYMD(requestedDateRaw);
+        if (!isValidCanonicalBSDateYMD(canonicalRequested)) {
+          return res.status(400).json({
+            code: 'INVALID_BS_DATE',
+            error: `Invalid BS date "${requestedDateRaw}". Expected YYYY-MM-DD (e.g. 2083-01-15) or DD Month YYYY.`
+          });
+        }
+        if (todayBsDateYMD && /^\d{4}-\d{2}-\d{2}$/.test(todayBsDateYMD) && canonicalRequested > todayBsDateYMD) {
+          return res.status(400).json({
+            code: 'FUTURE_DATE_NOT_ALLOWED',
+            error: `Cannot stamp bill void on future BS date ${canonicalRequested} (today is ${todayBsDateYMD}).`
+          });
+        }
+        bsDate = requestedDateRaw;
+        bsDateYMD = canonicalRequested;
+      }
+
+      const rawIdempotencyKey = String(body.idempotencyKey || body.clientRequestId || '').trim();
+      const cleanIdempotencyKey = rawIdempotencyKey ? rawIdempotencyKey.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 80) : '';
+      if (rawIdempotencyKey && !cleanIdempotencyKey) {
+        return res.status(400).json({ code: 'INVALID_IDEMPOTENCY_KEY', error: 'Invalid idempotencyKey format.' });
+      }
+
+      const approvalRequestId = String(body.approvalRequestId || body.requestId || '').trim();
+      const approvalToken = String(body.approvalToken || '').trim();
+      const operatorName = String(adminUser.userData?.fullName || adminUser.email || 'School Administrator');
+      const operatorUid = adminUser.uid;
+      const isPrimaryAdmin = adminUser.adminTier === 'primary';
+
+      // Canonical deterministic target ID for single or bulk void
+      const suggestedTargetId =
+        billIds.length === 1
+          ? billIds[0]
+          : `BULK_${billIds.length}_${crypto
+              .createHash('sha256')
+              .update([...billIds].sort().join(','))
+              .digest('hex')
+              .slice(0, 12)}`;
+
+      const db = resolveServerDb();
+      const closingCandidateIds = Array.from(new Set([bsDateYMD, bsDate].filter(Boolean)));
+      const idemLockRef = cleanIdempotencyKey
+        ? db.collection('payment_receipt_locks').doc(`VOID_IDEM_${cleanIdempotencyKey}`)
+        : null;
+      const reqRef = approvalRequestId ? db.collection('fee_approval_requests').doc(approvalRequestId) : null;
+
+      // Read-only candidate discovery before atomic transaction (every doc is authoritatively re-read via tx.get)
+      const NEPALI_MONTHS_VOID = [
+        'Baisakh', 'Jestha', 'Ashadh', 'Shrawan', 'Bhadra', 'Ashwin',
+        'Kartik', 'Mangsir', 'Poush', 'Magh', 'Falgun', 'Chaitra'
+      ];
+      const getMonthIdxVoid = (m: string): number => {
+        const lower = String(m || '').trim().toLowerCase();
+        return NEPALI_MONTHS_VOID.findIndex((nm) => lower === nm.toLowerCase() || lower.includes(nm.toLowerCase()));
+      };
+      const extractBillMonthsForLockDiscovery = (billData: Record<string, any>): string[] => {
+        const out = new Set<string>();
+        if (Array.isArray(billData.coveredMonths)) {
+          for (const m of billData.coveredMonths) {
+            const trimmed = String(m || '').trim();
+            if (trimmed) out.add(trimmed);
+          }
+        }
+        const periodStr = String(billData.billingPeriod || '');
+        if (periodStr) {
+          for (const nm of NEPALI_MONTHS_VOID) {
+            if (periodStr.toLowerCase().includes(nm.toLowerCase())) out.add(nm);
+          }
+        }
+        return Array.from(out);
+      };
+
+      const preBillSnaps = await Promise.all(billIds.map((bid) => db.collection('remitBills').doc(bid).get()));
+
+      const discoveredFeeRefsMap = new Map<string, { billId: string; ref: any }>();
+      const discoveredItemRefsMap = new Map<string, { billId: string; ref: any }>();
+      const discoveredTxRefsMap = new Map<string, { billId: string; ref: any }>();
+      const discoveredLockRefsMap = new Map<string, { collection: string; id: string; ref: any }>();
+
+      await Promise.all(
+        billIds.map(async (bid, idx) => {
+          const preSnap = preBillSnaps[idx];
+          const bData = preSnap.exists ? (preSnap.data() || {}) : {};
+          const [fSnap, iSnap, txByBillSnap, mLockByBillSnap, annLockByBillSnap, admLockByBillSnap] = await Promise.all([
+            db.collection('studentFees').where('remitBillId', '==', bid).get().catch(() => ({ docs: [] })),
+            db.collection('billItems').where('remitBillId', '==', bid).get().catch(() => ({ docs: [] })),
+            db.collection('transactions').where('remitBillId', '==', bid).get().catch(() => ({ docs: [] })),
+            db.collection('billing_month_locks').where('billId', '==', bid).get().catch(() => ({ docs: [] })),
+            db.collection('annual_fee_locks').where('billId', '==', bid).get().catch(() => ({ docs: [] })),
+            db.collection('admission_fee_locks').where('billId', '==', bid).get().catch(() => ({ docs: [] }))
+          ]);
+
+          fSnap.docs.forEach((d: any) => discoveredFeeRefsMap.set(d.id, { billId: bid, ref: d.ref }));
+          iSnap.docs.forEach((d: any) => discoveredItemRefsMap.set(d.id, { billId: bid, ref: d.ref }));
+          txByBillSnap.docs.forEach((d: any) => discoveredTxRefsMap.set(d.id, { billId: bid, ref: d.ref }));
+          mLockByBillSnap.docs.forEach((d: any) =>
+            discoveredLockRefsMap.set(`billing_month_locks/${d.id}`, { collection: 'billing_month_locks', id: d.id, ref: d.ref })
+          );
+          annLockByBillSnap.docs.forEach((d: any) =>
+            discoveredLockRefsMap.set(`annual_fee_locks/${d.id}`, { collection: 'annual_fee_locks', id: d.id, ref: d.ref })
+          );
+          admLockByBillSnap.docs.forEach((d: any) =>
+            discoveredLockRefsMap.set(`admission_fee_locks/${d.id}`, { collection: 'admission_fee_locks', id: d.id, ref: d.ref })
+          );
+
+          // Direct tx reference if stored on remitBill
+          const directTxId = String(bData.transactionId || '').trim();
+          if (directTxId && !directTxId.includes('/')) {
+            discoveredTxRefsMap.set(directTxId, { billId: bid, ref: db.collection('transactions').doc(directTxId) });
+          }
+
+          // Deterministic uniqueness lock keys (matching atomicBillingTransactionEngine.ts)
+          const stuId = String(bData.studentId || '').trim();
+          const yearDigits = String(bData.academicYear || '').replace(/\D/g, '').slice(0, 4) || String(getBSYearMonthDate(now).year);
+          if (stuId) {
+            const annId = `${yearDigits}_${stuId}`;
+            discoveredLockRefsMap.set(`annual_fee_locks/${annId}`, {
+              collection: 'annual_fee_locks',
+              id: annId,
+              ref: db.collection('annual_fee_locks').doc(annId)
+            });
+
+            const admId = String(bData.admissionEventId || stuId).trim();
+            if (admId && !admId.includes('/')) {
+              discoveredLockRefsMap.set(`admission_fee_locks/${admId}`, {
+                collection: 'admission_fee_locks',
+                id: admId,
+                ref: db.collection('admission_fee_locks').doc(admId)
+              });
+            }
+
+            const months = extractBillMonthsForLockDiscovery(bData);
+            for (const mName of months) {
+              const mIdx = getMonthIdxVoid(mName);
+              const lockKeys = new Set<string>([mName]);
+              if (mIdx >= 0) {
+                const canonicalM = NEPALI_MONTHS_VOID[mIdx];
+                const padded = String(mIdx + 1).padStart(2, '0');
+                lockKeys.add(canonicalM);
+                lockKeys.add(`${padded}_${canonicalM}`);
+                lockKeys.add(`${padded}_${mName}`);
+              }
+              for (const k of lockKeys) {
+                const lockDocId = `${yearDigits}_${stuId}_${k}`;
+                discoveredLockRefsMap.set(`billing_month_locks/${lockDocId}`, {
+                  collection: 'billing_month_locks',
+                  id: lockDocId,
+                  ref: db.collection('billing_month_locks').doc(lockDocId)
+                });
+              }
+            }
+          }
+        })
+      );
+
+      const allFeeRefs = Array.from(discoveredFeeRefsMap.entries()).map(([id, v]) => ({ id, ...v }));
+      const allItemRefs = Array.from(discoveredItemRefsMap.entries()).map(([id, v]) => ({ id, ...v }));
+      const allTxRefs = Array.from(discoveredTxRefsMap.entries()).map(([id, v]) => ({ id, ...v }));
+      const allLockRefs = Array.from(discoveredLockRefsMap.values());
+
+      const REVERSED_TX_STATUSES = new Set(['CANCELLED', 'VOID', 'REVERSED', 'REFUNDED', 'FULL_REFUND']);
+
+      const txOutcome = await db.runTransaction(async (tx: any) => {
+        // Strict Firestore transaction ordering: ALL reads before ANY writes
+        const [
+          existingIdemSnap,
+          closingSnaps,
+          reqSnap,
+          liveBillSnaps,
+          liveFeeSnaps,
+          liveItemSnaps,
+          liveTxSnaps,
+          liveLockSnaps
+        ] = await Promise.all([
+          idemLockRef ? tx.get(idemLockRef) : Promise.resolve(null),
+          Promise.all(closingCandidateIds.map((cid) => tx.get(db.collection('daily_cash_closings').doc(cid)))),
+          reqRef ? tx.get(reqRef) : Promise.resolve(null),
+          Promise.all(billIds.map((bid) => tx.get(db.collection('remitBills').doc(bid)))),
+          Promise.all(allFeeRefs.map((f) => tx.get(f.ref))),
+          Promise.all(allItemRefs.map((it) => tx.get(it.ref))),
+          Promise.all(allTxRefs.map((t) => tx.get(t.ref))),
+          Promise.all(allLockRefs.map((l) => tx.get(l.ref)))
+        ]);
+
+        // 1. Idempotency / Replay Lock Check
+        if (existingIdemSnap && existingIdemSnap.exists) {
+          return {
+            ok: false,
+            status: 409,
+            code: 'DUPLICATE_BILL_VOID',
+            error: `Duplicate bill void request blocked for idempotency key "${cleanIdempotencyKey}".`
+          };
+        }
+
+        // Index live linked studentFees, billItems, and transactions by billId
+        const liveFeesByBill = new Map<string, Array<{ id: string; ref: any; data: Record<string, any> }>>();
+        for (let i = 0; i < allFeeRefs.length; i++) {
+          const snap = liveFeeSnaps[i];
+          if (!snap.exists) continue;
+          const data = snap.data() || {};
+          const bId = String(data.remitBillId || allFeeRefs[i].billId);
+          if (!billIdSet.has(bId)) continue;
+          if (!liveFeesByBill.has(bId)) liveFeesByBill.set(bId, []);
+          liveFeesByBill.get(bId)!.push({ id: allFeeRefs[i].id, ref: allFeeRefs[i].ref, data });
+        }
+
+        const liveItemsByBill = new Map<string, Array<{ id: string; ref: any; data: Record<string, any> }>>();
+        for (let i = 0; i < allItemRefs.length; i++) {
+          const snap = liveItemSnaps[i];
+          if (!snap.exists) continue;
+          const data = snap.data() || {};
+          const bId = String(data.remitBillId || allItemRefs[i].billId);
+          if (!billIdSet.has(bId)) continue;
+          if (!liveItemsByBill.has(bId)) liveItemsByBill.set(bId, []);
+          liveItemsByBill.get(bId)!.push({ id: allItemRefs[i].id, ref: allItemRefs[i].ref, data });
+        }
+
+        const liveTxById = new Map<string, Record<string, any>>();
+        const liveTxByBill = new Map<string, Array<{ id: string; data: Record<string, any> }>>();
+        for (let i = 0; i < allTxRefs.length; i++) {
+          const snap = liveTxSnaps[i];
+          if (!snap.exists) continue;
+          const data = snap.data() || {};
+          liveTxById.set(allTxRefs[i].id, data);
+          const bId = String(data.remitBillId || allTxRefs[i].billId);
+          if (billIdSet.has(bId)) {
+            if (!liveTxByBill.has(bId)) liveTxByBill.set(bId, []);
+            liveTxByBill.get(bId)!.push({ id: allTxRefs[i].id, data });
+          }
+        }
+
+        // 2. Validate EVERY target bill authoritatively from live Firestore
+        interface ValidatedBillTarget {
+          id: string;
+          ref: any;
+          data: Record<string, any>;
+          billNo: string;
+          studentId: string;
+          studentName: string;
+          className: string;
+          academicYear: string;
+          totalAmount: number;
+          previousStatus: string;
+        }
+
+        const validatedBills: ValidatedBillTarget[] = [];
+        let totalAuthoritativeAmount = 0;
+        const involvedStudentIds = new Set<string>();
+
+        for (let i = 0; i < billIds.length; i++) {
+          const bid = billIds[i];
+          const bSnap = liveBillSnaps[i];
+          if (!bSnap || !bSnap.exists) {
+            return {
+              ok: false,
+              status: 404,
+              code: 'BILL_NOT_FOUND',
+              error: `Remit Bill "${bid}" was not found.`
+            };
+          }
+          const bData = bSnap.data() || {};
+          const statusLower = String(bData.status || 'pending').trim().toLowerCase();
+          const paidAmt = Math.round(Number(bData.paidAmount || 0));
+          const totalAmt = Math.round(Number(bData.totalAmount || 0));
+          const billNo = String(bData.billNo || bid);
+
+          // Duplicate / already voided guard
+          if (statusLower === 'void' || statusLower === 'cancelled') {
+            return {
+              ok: false,
+              status: 409,
+              code: 'BILL_ALREADY_VOIDED',
+              error: `Remit Bill ${billNo} is already marked "${statusLower.toUpperCase()}" and cannot be voided again.`
+            };
+          }
+
+          // Strict paid-bill protection: reject if bill has any recorded payment or active transaction
+          if (paidAmt > 0 || statusLower === 'paid' || statusLower === 'partial') {
+            return {
+              ok: false,
+              status: 409,
+              code: 'BILL_HAS_PAYMENTS',
+              error: `Remit Bill ${billNo} has recorded payments (Status: ${statusLower.toUpperCase()}, Paid: NPR ${paidAmt}). Paid or partially paid bills cannot be voided directly; run the audited Payment Cancellation or Refund workflow first.`
+            };
+          }
+
+          // Check direct transactionId on bill
+          const directTxId = String(bData.transactionId || '').trim();
+          if (directTxId) {
+            const directTx = liveTxById.get(directTxId);
+            const directTxStatus = String(directTx?.status || 'SUCCESS').trim().toUpperCase();
+            if (!directTx || !REVERSED_TX_STATUSES.has(directTxStatus)) {
+              return {
+                ok: false,
+                status: 409,
+                code: 'BILL_HAS_PAYMENTS',
+                error: `Remit Bill ${billNo} is linked to active payment transaction "${directTxId}". Process an audited Payment Cancellation or Refund before voiding this bill.`
+              };
+            }
+          }
+
+          // Check any active transaction querying remitBillId == bid
+          const linkedTxs = liveTxByBill.get(bid) || [];
+          const activeLinkedTx = linkedTxs.find(
+            (t) => !REVERSED_TX_STATUSES.has(String(t.data.status || 'SUCCESS').trim().toUpperCase())
+          );
+          if (activeLinkedTx) {
+            return {
+              ok: false,
+              status: 409,
+              code: 'BILL_HAS_PAYMENTS',
+              error: `Remit Bill ${billNo} has an active linked payment transaction "${activeLinkedTx.id}". Cancel or refund the payment first.`
+            };
+          }
+
+          // Check linked studentFees for any paid/partial amounts
+          const linkedFees = liveFeesByBill.get(bid) || [];
+          const paidFeeRow = linkedFees.find((f) => {
+            const fSt = String(f.data.status || '').trim().toLowerCase();
+            const fPaid = Math.round(Number(f.data.paidAmount || 0));
+            return fPaid > 0 || fSt === 'paid' || fSt === 'partial';
+          });
+          if (paidFeeRow) {
+            return {
+              ok: false,
+              status: 409,
+              code: 'BILL_HAS_PAYMENTS',
+              error: `Remit Bill ${billNo} has linked student fee record "${paidFeeRow.id}" with recorded payments. Cancel or refund the payment first.`
+            };
+          }
+
+          const stuId = String(bData.studentId || '').trim();
+          if (stuId) involvedStudentIds.add(stuId);
+          totalAuthoritativeAmount += Math.max(0, totalAmt);
+
+          validatedBills.push({
+            id: bid,
+            ref: db.collection('remitBills').doc(bid),
+            data: bData,
+            billNo,
+            studentId: stuId,
+            studentName: String(bData.studentName || 'Student'),
+            className: String(bData.class || '-'),
+            academicYear: String(bData.academicYear || ''),
+            totalAmount: Math.max(0, totalAmt),
+            previousStatus: statusLower
+          });
+        }
+
+        // 3. Closed-Day & Primary Admin Governance Enforcement
+        let isDayClosed = false;
+        let closedStatusLabel = 'CLOSED';
+        for (const cSnap of closingSnaps) {
+          if (cSnap.exists && isServerDailyClosingLocked(cSnap.data())) {
+            isDayClosed = true;
+            closedStatusLabel = String(cSnap.data()?.status || 'LOCKED').toUpperCase();
+            break;
+          }
+        }
+
+        const hasTokenCredentials = Boolean(reqRef && approvalToken);
+        const requiresToken = isDayClosed || !isPrimaryAdmin || hasTokenCredentials;
+
+        if (isDayClosed && !hasTokenCredentials) {
+          return {
+            ok: false,
+            status: 403,
+            code: 'DAILY_CASH_CLOSED',
+            dateBS: bsDateYMD,
+            suggestedTargetId,
+            totalAmount: totalAuthoritativeAmount,
+            studentId: validatedBills.length === 1 ? validatedBills[0].studentId : '',
+            billCount: validatedBills.length,
+            error: `Daily cash register for ${bsDate} (${bsDateYMD}) is ${closedStatusLabel} and locked. A bound single-use Primary Admin approval token is required to void remit bills on a closed day.`
+          };
+        }
+
+        if (!isPrimaryAdmin && !hasTokenCredentials) {
+          return {
+            ok: false,
+            status: 403,
+            code: 'PRIMARY_APPROVAL_REQUIRED',
+            dateBS: bsDateYMD,
+            suggestedTargetId,
+            totalAmount: totalAuthoritativeAmount,
+            studentId: validatedBills.length === 1 ? validatedBills[0].studentId : '',
+            billCount: validatedBills.length,
+            error: 'Primary Admin authorization (bound BILL_VOID approval token) is required to void remit bills.'
+          };
+        }
+
+        let approvedByName = operatorName;
+        let consumedApprovalRequestId = '';
+
+        if (requiresToken) {
+          if (!reqRef || !approvalToken) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'PRIMARY_APPROVAL_REQUIRED',
+              suggestedTargetId,
+              totalAmount: totalAuthoritativeAmount,
+              error: 'Bound Primary Admin approval token and request ID are required.'
+            };
+          }
+          if (!reqSnap || !reqSnap.exists) {
+            return { ok: false, status: 404, code: 'APPROVAL_NOT_FOUND', error: 'Primary Admin approval request not found.' };
+          }
+          const rec = reqSnap.data() as any;
+          const opType = String(rec.operationType || '').trim().toUpperCase();
+          const allowedOps = isDayClosed
+            ? ['BILL_VOID', 'POST_CLOSING_PAYMENT', 'DAILY_CASH_REOPEN_OVERRIDE', 'BACKDATED_MUTATION']
+            : ['BILL_VOID'];
+          if (!allowedOps.includes(opType)) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'OPERATION_MISMATCH',
+              error: `Approval token operationType "${rec.operationType}" cannot authorize a remit bill void operation.`
+            };
+          }
+
+          const recTargetId = String(rec.targetId || '').trim();
+          const validTargets = new Set<string>(
+            [
+              suggestedTargetId,
+              cleanIdempotencyKey,
+              ...(validatedBills.length === 1 ? [validatedBills[0].id, validatedBills[0].billNo] : []),
+              ...(isDayClosed ? [bsDateYMD, bsDate] : [])
+            ].filter(Boolean)
+          );
+          if (!recTargetId || !validTargets.has(recTargetId)) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'TARGET_MISMATCH',
+              error: `Approval token targetId ("${recTargetId || 'empty'}") does not match the target remit bill(s).`
+            };
+          }
+
+          if (rec.extra && typeof rec.extra === 'object' && rec.extra.dateBS) {
+            const extraDateCanonical = canonicalizeServerBSDateYMD(String(rec.extra.dateBS));
+            if (extraDateCanonical !== bsDateYMD) {
+              return {
+                ok: false,
+                status: 403,
+                code: 'TARGET_MISMATCH',
+                error: `Approval token dateBS ("${String(rec.extra.dateBS)}") does not match void date "${bsDateYMD}".`
+              };
+            }
+          }
+
+          const recStudentId = String(rec.studentId || '').trim();
+          if (recStudentId && !involvedStudentIds.has(recStudentId)) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'STUDENT_MISMATCH',
+              error: `Approval token studentId ("${recStudentId}") does not match any target remit bill student.`
+            };
+          }
+
+          const expectedHash = computeServerApprovalPayloadHash({
+            operationType: opType,
+            studentId: recStudentId,
+            amount: totalAuthoritativeAmount,
+            targetId: recTargetId,
+            extra: rec.extra && typeof rec.extra === 'object' ? rec.extra : {}
+          });
+          const check = validateBoundApprovalConsumption({
+            record: rec,
+            rawToken: approvalToken,
+            operationType: opType,
+            studentId: recStudentId,
+            amount: totalAuthoritativeAmount,
+            targetId: recTargetId,
+            payloadHash: expectedHash,
+            nowMs: Date.now()
+          });
+          if (!check.valid) {
+            if (check.code === 'EXPIRED' && rec.status === 'APPROVED') {
+              tx.set(reqRef, { status: 'EXPIRED', updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+            }
+            return { ok: false, status: 403, code: check.code, error: check.error || 'Primary Admin approval token rejected.' };
+          }
+
+          const nowMs = Date.now();
+          tx.set(
+            reqRef,
+            {
+              status: 'CONSUMED',
+              consumedAtMs: nowMs,
+              consumedAtIso: new Date(nowMs).toISOString(),
+              consumedByUid: adminUser.uid,
+              consumedByEmail: adminUser.email,
+              updatedAt: FieldValue.serverTimestamp()
+            },
+            { merge: true }
+          );
+          approvedByName = String(rec.approvedByName || 'Primary Admin');
+          consumedApprovalRequestId = approvalRequestId;
+        }
+
+        // =====================================================================
+        // ALL READS & VALIDATIONS COMPLETE — BEGIN ATOMIC SOFT-VOID WRITES
+        // =====================================================================
+        if (idemLockRef) {
+          tx.set(idemLockRef, {
+            id: `VOID_IDEM_${cleanIdempotencyKey}`,
+            type: 'BILL_VOID_IDEMPOTENCY',
+            idempotencyKey: cleanIdempotencyKey,
+            billIds,
+            dateBS: bsDateYMD,
+            actorUid: operatorUid,
+            createdAt: FieldValue.serverTimestamp()
+          });
+        }
+
+        let totalStudentFeesVoided = 0;
+        let totalBillItemsVoided = 0;
+        let totalLocksReleased = 0;
+        const voidedSummary: Array<{
+          billId: string;
+          billNo: string;
+          studentId: string;
+          studentName: string;
+          className: string;
+          academicYear: string;
+          totalAmount: number;
+          previousStatus: string;
+          feesVoided: number;
+          itemsVoided: number;
+        }> = [];
+
+        for (const bill of validatedBills) {
+          // 1. Immutable soft-void on remitBills (never hard-delete)
+          tx.set(
+            bill.ref,
+            {
+              status: 'void',
+              voidReason: reason,
+              voidedAt: bsDate,
+              voidedAtBS: bsDateYMD,
+              voidedBy: operatorName,
+              voidedByUid: operatorUid,
+              physicalPostingStatus: 'Correction Required',
+              ...(consumedApprovalRequestId ? { approvalRequestId: consumedApprovalRequestId } : {}),
+              approvedByName,
+              updatedAt: FieldValue.serverTimestamp()
+            },
+            { merge: true }
+          );
+
+          // 2. Synchronize linked studentFees -> status: 'void'
+          const linkedFees = liveFeesByBill.get(bill.id) || [];
+          let billFeesCount = 0;
+          for (const f of linkedFees) {
+            if (String(f.data.status || '').toLowerCase() !== 'void') {
+              tx.set(
+                f.ref,
+                {
+                  status: 'void',
+                  voidReason: reason,
+                  voidedAt: bsDate,
+                  voidedAtBS: bsDateYMD,
+                  voidedBy: operatorName,
+                  updatedAt: FieldValue.serverTimestamp()
+                },
+                { merge: true }
+              );
+              billFeesCount++;
+              totalStudentFeesVoided++;
+            }
+          }
+
+          // 3. Synchronize linked billItems -> status: 'void'
+          const linkedItems = liveItemsByBill.get(bill.id) || [];
+          let billItemsCount = 0;
+          for (const it of linkedItems) {
+            if (String(it.data.status || '').toLowerCase() !== 'void') {
+              tx.set(
+                it.ref,
+                {
+                  status: 'void',
+                  voidReason: reason,
+                  voidedAt: bsDate,
+                  voidedAtBS: bsDateYMD,
+                  voidedBy: operatorName,
+                  updatedAt: FieldValue.serverTimestamp()
+                },
+                { merge: true }
+              );
+              billItemsCount++;
+              totalBillItemsVoided++;
+            }
+          }
+
+          voidedSummary.push({
+            billId: bill.id,
+            billNo: bill.billNo,
+            studentId: bill.studentId,
+            studentName: bill.studentName,
+            className: bill.className,
+            academicYear: bill.academicYear,
+            totalAmount: bill.totalAmount,
+            previousStatus: bill.previousStatus,
+            feesVoided: billFeesCount,
+            itemsVoided: billItemsCount
+          });
+        }
+
+        // 4. Release uniqueness locks strictly where lock.billId matches one of the voided billIds (soft-void, never delete)
+        for (let i = 0; i < allLockRefs.length; i++) {
+          const lSnap = liveLockSnaps[i];
+          if (!lSnap || !lSnap.exists) continue;
+          const lData = lSnap.data() || {};
+          const ownerBillId = String(lData.billId || '').trim();
+          if (ownerBillId && billIdSet.has(ownerBillId) && String(lData.status || '').toLowerCase() !== 'void') {
+            tx.set(
+              allLockRefs[i].ref,
+              {
+                status: 'void',
+                voidedAt: nowIso,
+                voidedAtBS: bsDateYMD,
+                voidedBy: operatorName,
+                voidReason: reason,
+                updatedAt: FieldValue.serverTimestamp()
+              },
+              { merge: true }
+            );
+            totalLocksReleased++;
+          }
+        }
+
+        return {
+          ok: true,
+          status: 200,
+          voidedSummary,
+          totalAuthoritativeAmount,
+          totalStudentFeesVoided,
+          totalBillItemsVoided,
+          totalLocksReleased,
+          consumedApprovalRequestId,
+          approvedByName
+        };
+      });
+
+      if (!txOutcome.ok) {
+        return res.status(txOutcome.status).json({
+          error: (txOutcome as any).error,
+          code: (txOutcome as any).code,
+          ...((txOutcome as any).dateBS ? { dateBS: (txOutcome as any).dateBS } : {}),
+          ...((txOutcome as any).suggestedTargetId ? { suggestedTargetId: (txOutcome as any).suggestedTargetId } : {}),
+          ...((txOutcome as any).totalAmount !== undefined ? { totalAmount: (txOutcome as any).totalAmount } : {}),
+          ...((txOutcome as any).studentId !== undefined ? { studentId: (txOutcome as any).studentId } : {}),
+          ...((txOutcome as any).billCount !== undefined ? { billCount: (txOutcome as any).billCount } : {})
+        });
+      }
+
+      const summary = (txOutcome as any).voidedSummary as Array<{
+        billId: string;
+        billNo: string;
+        studentId: string;
+        studentName: string;
+        className: string;
+        academicYear: string;
+        totalAmount: number;
+        previousStatus: string;
+        feesVoided: number;
+        itemsVoided: number;
+      }>;
+
+      // Write immutable audit_logs + ledger_audit_logs per voided bill (plus bulk header if > 1)
+      for (const item of summary) {
+        await recordServerAuditLog({
+          actorUid: adminUser.uid,
+          actorEmail: adminUser.email,
+          actorName: operatorName,
+          actorRole: adminUser.role,
+          adminTier: adminUser.adminTier,
+          targetType: 'remitBill',
+          targetId: item.billId,
+          studentId: item.studentId,
+          studentName: item.studentName,
+          academicYear: item.academicYear,
+          action: shouldReissue ? 'BILL_VOIDED_FOR_REISSUE' : 'BILL_VOIDED',
+          category: 'billing',
+          previousValue: `Active Bill ${item.billNo} (${item.previousStatus.toUpperCase()}) NPR ${item.totalAmount.toLocaleString()}`,
+          newValue: 'VOID (Immutable soft-void; locks released)',
+          beforeState: {
+            billId: item.billId,
+            billNo: item.billNo,
+            status: item.previousStatus,
+            totalAmount: item.totalAmount
+          },
+          afterState: {
+            billId: item.billId,
+            billNo: item.billNo,
+            status: 'void',
+            voidedAtBS: bsDateYMD,
+            feesVoided: item.feesVoided,
+            itemsVoided: item.itemsVoided,
+            shouldReissue,
+            approvalRequestId: (txOutcome as any).consumedApprovalRequestId || '',
+            approvedByName: (txOutcome as any).approvedByName
+          },
+          result: 'SUCCESS',
+          reason,
+          includeLedger: true
+        });
+      }
+
+      if (summary.length > 1) {
+        await recordServerAuditLog({
+          actorUid: adminUser.uid,
+          actorEmail: adminUser.email,
+          actorName: operatorName,
+          actorRole: adminUser.role,
+          adminTier: adminUser.adminTier,
+          targetType: 'remitBill',
+          targetId: suggestedTargetId,
+          academicYear: summary[0]?.academicYear || '',
+          action: 'BULK_BILLS_VOIDED',
+          category: 'billing',
+          previousValue: `${summary.length} Unpaid Bills (Total NPR ${(txOutcome as any).totalAuthoritativeAmount.toLocaleString()})`,
+          newValue: `VOID (${summary.length} bills, ${(txOutcome as any).totalLocksReleased} locks released)`,
+          afterState: {
+            billIds: summary.map((s) => s.billId),
+            billNos: summary.map((s) => s.billNo),
+            totalAmount: (txOutcome as any).totalAuthoritativeAmount,
+            totalStudentFeesVoided: (txOutcome as any).totalStudentFeesVoided,
+            totalBillItemsVoided: (txOutcome as any).totalBillItemsVoided,
+            totalLocksReleased: (txOutcome as any).totalLocksReleased,
+            approvalRequestId: (txOutcome as any).consumedApprovalRequestId || ''
+          },
+          result: 'SUCCESS',
+          reason,
+          includeLedger: true
+        });
+      }
+
+      return res.status(200).json({
+        success: true,
+        voidedBillIds: summary.map((s) => s.billId),
+        voidedCount: summary.length,
+        totalAmountVoided: (txOutcome as any).totalAuthoritativeAmount,
+        studentFeesVoided: (txOutcome as any).totalStudentFeesVoided,
+        billItemsVoided: (txOutcome as any).totalBillItemsVoided,
+        locksReleased: (txOutcome as any).totalLocksReleased,
+        shouldReissue,
+        dateBS: bsDate,
+        dateBSYMD: bsDateYMD,
+        approvalRequestId: (txOutcome as any).consumedApprovalRequestId || ''
+      });
+    } catch (err: any) {
+      console.error('[REMIT_BILL_VOID] /api/fees/remit-bills/void error:', err);
+      return res.status(500).json({ error: err?.message || 'Failed to void remit bill(s).' });
+    }
+  });
+
+  // =========================================================================
+  // PHASE 10 STEP 7 (NEW-05): SERVER-AUTHORITATIVE REMAINING FINANCIAL WRITERS
+  // =========================================================================
+  // Step 7 shared helpers (computeCanonicalStep7Hash, resolveCanonicalNepaliMonth,
+  // parseNumericFeeFromCatalog, computeInitialStudentFeeRows) are defined above near line 12632.
+
+  const safeHashEquals = (a: string, b: string): boolean => {
+    try {
+      const bufA = Buffer.from(String(a || ''), 'utf8');
+      const bufB = Buffer.from(String(b || ''), 'utf8');
+      return bufA.length > 0 && bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB);
+    } catch {
+      return false;
+    }
+  };
+
+  // 7A. Server-Authoritative Manual Student Fee Override (Primary Admin ONLY)
+  app.post('/api/fees/student-fees/override', rateLimiter(40, 60000), async (req: Request, res: Response) => {
+    try {
+      const adminUser = await requireAdminAuth(req, res);
+      if (!adminUser) return;
+
+      if (adminUser.adminTier !== 'primary') {
+        return res.status(403).json({
+          code: 'PRIMARY_ADMIN_REQUIRED',
+          error: 'Primary Admin authorization required: Direct manual ledger overrides of studentFees rows are restricted to Primary Admin accounts.'
+        });
+      }
+
+      const body = req.body || {};
+      const rawMethod = body.method ?? body.paymentMethod;
+      if (
+        rawMethod !== undefined &&
+        rawMethod !== null &&
+        String(rawMethod).trim() !== '' &&
+        String(rawMethod).trim().toLowerCase() !== 'manual override' &&
+        !isCashOnlyMethodAllowed(rawMethod)
+      ) {
+        return res.status(400).json({
+          code: 'CASH_ONLY_POLICY_VIOLATION',
+          error: `Method "${String(rawMethod)}" is not allowed. Digital/bank/cheque overrides are strictly prohibited.`
+        });
+      }
+
+      const studentId = String(body.studentId || '').trim();
+      const month = String(body.month || '').trim().slice(0, 80);
+      const feeType = String(body.type || 'Tuition Fee').trim().slice(0, 80) || 'Tuition Fee';
+      const reason = String(body.reason || body.overrideReason || '').trim().slice(0, 400);
+      const ledgerPageNo = String(body.ledgerPageNo || '').trim().slice(0, 60);
+      const rawStatus = String(body.status || '').trim().toLowerCase();
+
+      if (!studentId || studentId.includes('/')) {
+        return res.status(400).json({ code: 'INVALID_STUDENT_ID', error: 'Valid studentId is required.' });
+      }
+      if (!month) {
+        return res.status(400).json({ code: 'INVALID_MONTH', error: 'Month label is required.' });
+      }
+      if (reason.length < 3) {
+        return res.status(400).json({ code: 'REASON_REQUIRED', error: 'A clear override reason (at least 3 characters) is required.' });
+      }
+      if (!['due', 'partial', 'paid', 'waived'].includes(rawStatus)) {
+        return res.status(400).json({ code: 'INVALID_STATUS', error: `Invalid fee status "${rawStatus}". Expected due, partial, paid, or waived.` });
+      }
+
+      if (!isStrictNonNegativeWholeNPR(body.totalFee) || !isStrictNonNegativeWholeNPR(body.paidAmount) || !isStrictNonNegativeWholeNPR(body.dueAmount)) {
+        return res.status(400).json({
+          code: 'INVALID_WHOLE_NPR_INTEGER',
+          error: 'totalFee, paidAmount, and dueAmount must all be non-negative whole integer NPR values.'
+        });
+      }
+      const totalFee = Number(String(body.totalFee).trim());
+      const paidAmount = Number(String(body.paidAmount).trim());
+      const dueAmount = Number(String(body.dueAmount).trim());
+
+      if (rawStatus === 'waived') {
+        if (dueAmount !== 0 || paidAmount > totalFee) {
+          return res.status(400).json({
+            code: 'BALANCE_MISMATCH',
+            error: `Waived fee row must have dueAmount 0 and paidAmount (${paidAmount}) <= totalFee (${totalFee}).`
+          });
+        }
+      } else if (paidAmount + dueAmount !== totalFee) {
+        return res.status(400).json({
+          code: 'BALANCE_MISMATCH',
+          error: `Inconsistent override amounts: paidAmount (${paidAmount}) + dueAmount (${dueAmount}) must equal totalFee (${totalFee}).`
+        });
+      }
+      if (rawStatus === 'paid' && dueAmount !== 0) {
+        return res.status(400).json({ code: 'STATUS_BALANCE_MISMATCH', error: 'Status "paid" requires dueAmount to be 0.' });
+      }
+      if (rawStatus === 'partial' && (paidAmount <= 0 || dueAmount <= 0)) {
+        return res.status(400).json({ code: 'STATUS_BALANCE_MISMATCH', error: 'Status "partial" requires both paidAmount > 0 and dueAmount > 0.' });
+      }
+      if (rawStatus === 'due' && dueAmount <= 0) {
+        return res.status(400).json({ code: 'STATUS_BALANCE_MISMATCH', error: 'Status "due" requires dueAmount > 0.' });
+      }
+
+      const nowDate = new Date();
+      const todayBsYMD = formatBSDateYMD(nowDate);
+      const rawDateBS = String(body.dateBS || '').trim();
+      const canonicalDateBS = rawDateBS ? canonicalizeServerBSDateYMD(rawDateBS) : todayBsYMD;
+      if (!isValidCanonicalBSDateYMD(canonicalDateBS)) {
+        return res.status(400).json({ code: 'INVALID_BS_DATE', error: `Invalid BS date "${rawDateBS}".` });
+      }
+      if (todayBsYMD && /^\d{4}-\d{2}-\d{2}$/.test(todayBsYMD) && canonicalDateBS > todayBsYMD) {
+        return res.status(400).json({
+          code: 'FUTURE_DATE_NOT_ALLOWED',
+          error: `Cannot save manual fee override for future BS date ${canonicalDateBS} (today is ${todayBsYMD}).`
+        });
+      }
+
+      const cleanYear = String(body.academicYear || canonicalDateBS.slice(0, 4)).replace(/[^0-9]/g, '');
+      const yearNum = Number(cleanYear);
+      if (!/^\d{4}$/.test(cleanYear) || yearNum < 2050 || yearNum > 2110) {
+        return res.status(400).json({ code: 'INVALID_ACADEMIC_YEAR', error: `Invalid academicYear "${String(body.academicYear || '')}".` });
+      }
+
+      const rawFeeId = String(body.feeId || '').trim();
+      const feeIdStr = rawFeeId || `${studentId}_${cleanYear}_${month.replace(/\s+/g, '')}_${feeType.replace(/\s+/g, '')}`;
+      if (!feeIdStr || feeIdStr.includes('/')) {
+        return res.status(400).json({ code: 'INVALID_FEE_ID', error: 'Invalid feeId format.' });
+      }
+
+      const rawIdempotencyKey = String(body.idempotencyKey || body.clientRequestId || '').trim();
+      const cleanIdempotencyKey = rawIdempotencyKey ? rawIdempotencyKey.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 80) : '';
+      if (rawIdempotencyKey && !cleanIdempotencyKey) {
+        return res.status(400).json({ code: 'INVALID_IDEMPOTENCY_KEY', error: 'Invalid idempotencyKey format.' });
+      }
+
+      const db = resolveServerDb();
+      const studentRef = db.collection('users').doc(studentId);
+      const feeRef = db.collection('studentFees').doc(feeIdStr);
+      const closingRef = db.collection('daily_cash_closings').doc(canonicalDateBS);
+      const rawClosingRef = rawDateBS && rawDateBS !== canonicalDateBS ? db.collection('daily_cash_closings').doc(rawDateBS) : null;
+      const seqRef = db.collection('document_sequences').doc(`REV_${cleanYear}`);
+      const idemLockRef = cleanIdempotencyKey ? db.collection('fee_override_locks').doc(cleanIdempotencyKey) : null;
+      const txDocRef = db.collection('transactions').doc();
+
+      const txOutcome = await db.runTransaction(async (tx: any) => {
+        const [studentSnap, feeSnap, closingSnap, rawClosingSnap, seqSnap, idemSnap] = await Promise.all([
+          tx.get(studentRef),
+          tx.get(feeRef),
+          tx.get(closingRef),
+          rawClosingRef ? tx.get(rawClosingRef) : Promise.resolve(null),
+          tx.get(seqRef),
+          idemLockRef ? tx.get(idemLockRef) : Promise.resolve(null)
+        ]);
+
+        if (idemSnap && idemSnap.exists) {
+          return {
+            ok: false,
+            status: 409,
+            code: 'DUPLICATE_OVERRIDE',
+            error: `Duplicate override request (idempotencyKey "${cleanIdempotencyKey}" already committed).`
+          };
+        }
+        if (!studentSnap.exists) {
+          return { ok: false, status: 404, code: 'STUDENT_NOT_FOUND', error: `Student ${studentId} not found.` };
+        }
+        const stuData = studentSnap.data() || {};
+        if (String(stuData.role || '').toLowerCase() !== 'student') {
+          return { ok: false, status: 400, code: 'INVALID_STUDENT_ROLE', error: 'Manual overrides are only allowed for student accounts.' };
+        }
+        if (feeSnap.exists) {
+          const existingOwner = String(feeSnap.data()?.studentId || '').trim();
+          if (existingOwner && existingOwner !== studentId) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'STUDENT_MISMATCH',
+              error: `Fee row ${feeIdStr} belongs to another student and cannot be overridden under ${studentId}.`
+            };
+          }
+        }
+        if (
+          (closingSnap.exists && isServerDailyClosingLocked(closingSnap.data())) ||
+          (rawClosingSnap && rawClosingSnap.exists && isServerDailyClosingLocked(rawClosingSnap.data()))
+        ) {
+          return {
+            ok: false,
+            status: 403,
+            code: 'DAILY_CASH_CLOSED',
+            dateBS: canonicalDateBS,
+            error: `Daily cash register for ${canonicalDateBS} is CLOSED/LOCKED. Manual fee overrides cannot be posted on a closed day.`
+          };
+        }
+
+        const seqData = seqSnap.exists ? seqSnap.data() || {} : {};
+        const nextNum = Math.max(Number(seqData.lastNumber || 0), Number(seqData.lastIssuedSequence || 0)) + 1;
+        const overrideReceiptNo = `REV-${cleanYear}-${String(nextNum).padStart(6, '0')}`;
+        const prevData = feeSnap.exists ? feeSnap.data() || {} : null;
+        const prevPaid = prevData ? Math.round(Number(prevData.paidAmount || 0)) : 0;
+        const prevDue = prevData ? Math.round(Number(prevData.dueAmount || 0)) : 0;
+        const prevStatus = prevData ? String(prevData.status || 'due') : 'uninitialized';
+        const overpaidDiff = paidAmount - prevPaid;
+        const nowIso = new Date().toISOString();
+        const operatorName = String(adminUser.userData?.fullName || adminUser.email || 'Primary Admin');
+        const studentName = String(stuData.fullName || stuData.name || 'Student').trim();
+        const studentClass = String(stuData.class || '').trim();
+
+        tx.set(
+          seqRef,
+          {
+            lastNumber: nextNum,
+            lastIssuedSequence: nextNum,
+            docType: 'REV',
+            bsYear: yearNum,
+            academicYear: cleanYear,
+            updatedAtIso: nowIso,
+            updatedAt: FieldValue.serverTimestamp()
+          },
+          { merge: true }
+        );
+
+        const existingReceipt = String(prevData?.receiptNo || '').trim();
+        tx.set(
+          feeRef,
+          {
+            studentId,
+            academicYear: cleanYear,
+            month,
+            type: feeType,
+            totalFee,
+            paidAmount,
+            dueAmount,
+            status: rawStatus,
+            ledgerPageNo,
+            isManualOverride: true,
+            overrideReason: reason,
+            overrideUpdatedAt: nowIso,
+            overrideByUid: adminUser.uid,
+            overrideByEmail: adminUser.email,
+            receiptNo: existingReceipt && existingReceipt !== '*Auto-Calculated*' ? existingReceipt : overrideReceiptNo,
+            updatedAt: FieldValue.serverTimestamp()
+          },
+          { merge: true }
+        );
+
+        tx.set(txDocRef, {
+          id: txDocRef.id,
+          date: canonicalDateBS,
+          dateBS: canonicalDateBS,
+          receipt: overrideReceiptNo,
+          receiptNo: overrideReceiptNo,
+          studentId,
+          studentName,
+          class: studentClass,
+          academicYear: cleanYear,
+          amount: overpaidDiff,
+          method: 'Manual Override',
+          collectedBy: operatorName,
+          createdBy: operatorName,
+          creatorUid: adminUser.uid,
+          status: 'OVERRIDE_SUCCESS',
+          months: [month],
+          remarks: `Status manually forced to '${rawStatus}' for ${month} (${feeType}). Reason: ${reason} | Handled by: ${operatorName}`,
+          ledgerPageNo,
+          feeDocId: feeIdStr,
+          createdAtIso: nowIso,
+          timestamp: FieldValue.serverTimestamp()
+        });
+
+        if (idemLockRef) {
+          tx.set(idemLockRef, {
+            idempotencyKey: cleanIdempotencyKey,
+            feeId: feeIdStr,
+            transactionId: txDocRef.id,
+            receiptNo: overrideReceiptNo,
+            studentId,
+            actorUid: adminUser.uid,
+            createdAtIso: nowIso,
+            createdAt: FieldValue.serverTimestamp()
+          });
+        }
+
+        return {
+          ok: true,
+          status: 200,
+          feeId: feeIdStr,
+          transactionId: txDocRef.id,
+          receiptNo: overrideReceiptNo,
+          studentName,
+          studentClass,
+          prevPaid,
+          prevDue,
+          prevStatus
+        };
+      });
+
+      if (!txOutcome.ok) {
+        const fail = txOutcome as any;
+        return res.status(fail.status).json({
+          code: fail.code,
+          error: fail.error,
+          ...(fail.dateBS ? { dateBS: fail.dateBS } : {})
+        });
+      }
+
+      const ok = txOutcome as any;
+      await recordServerAuditLog({
+        actorUid: adminUser.uid,
+        actorEmail: adminUser.email,
+        actorName: adminUser.userData?.fullName || adminUser.email,
+        actorRole: adminUser.role,
+        adminTier: adminUser.adminTier,
+        targetType: 'studentFees',
+        targetId: ok.feeId,
+        studentId,
+        studentName: ok.studentName,
+        studentClass: ok.studentClass,
+        transactionId: ok.transactionId,
+        receipt: ok.receiptNo,
+        academicYear: cleanYear,
+        action: 'MANUAL_OVERRIDE',
+        category: 'financial',
+        beforeState: { status: ok.prevStatus, paidAmount: ok.prevPaid, dueAmount: ok.prevDue, month, type: feeType },
+        afterState: { status: rawStatus, totalFee, paidAmount, dueAmount, ledgerPageNo, receiptNo: ok.receiptNo },
+        previousValue: `Status: ${ok.prevStatus} | Paid: NPR ${ok.prevPaid} | Due: NPR ${ok.prevDue}`,
+        newValue: `Status: ${rawStatus} | Paid: NPR ${paidAmount} | Due: NPR ${dueAmount} | Ref: ${ok.receiptNo}`,
+        result: 'SUCCESS',
+        reason,
+        includeLedger: true
+      });
+
+      return res.status(200).json({
+        success: true,
+        feeId: ok.feeId,
+        transactionId: ok.transactionId,
+        receiptNo: ok.receiptNo,
+        totalFee,
+        paidAmount,
+        dueAmount,
+        status: rawStatus,
+        dateBS: canonicalDateBS
+      });
+    } catch (err: any) {
+      console.error('[STUDENT_FEE_OVERRIDE] error:', err);
+      return res.status(500).json({ error: 'Failed to execute manual student fee override.' });
+    }
+  });
+
+  // 7B. Server-Authoritative Atomic Remit Bill Generation
+  app.post('/api/fees/remit-bills/generate', rateLimiter(120, 60000), async (req: Request, res: Response) => {
+    try {
+      const adminUser = await requireAdminAuth(req, res);
+      if (!adminUser) return;
+
+      const body = req.body || {};
+      const studentId = String(body.studentId || body.student?.id || '').trim();
+      if (!studentId || studentId.includes('/')) {
+        return res.status(400).json({ code: 'INVALID_STUDENT_ID', error: 'Valid studentId is required.' });
+      }
+
+      const rawYear = String(body.academicYear || '2083').replace(/[^0-9]/g, '');
+      const yearNum = Number(rawYear);
+      if (!/^\d{4}$/.test(rawYear) || yearNum < 2050 || yearNum > 2110) {
+        return res.status(400).json({ code: 'INVALID_ACADEMIC_YEAR', error: `Invalid academicYear "${String(body.academicYear || '')}".` });
+      }
+
+      const nowDate = new Date();
+      const todayBsYMD = formatBSDateYMD(nowDate);
+      const rawDateBS = String(body.dateBS || '').trim();
+      const canonicalDateBS = rawDateBS ? canonicalizeServerBSDateYMD(rawDateBS) : todayBsYMD;
+      if (!isValidCanonicalBSDateYMD(canonicalDateBS)) {
+        return res.status(400).json({ code: 'INVALID_BS_DATE', error: `Invalid BS date "${rawDateBS}".` });
+      }
+      if (todayBsYMD && /^\d{4}-\d{2}-\d{2}$/.test(todayBsYMD) && canonicalDateBS > todayBsYMD) {
+        return res.status(400).json({
+          code: 'FUTURE_DATE_NOT_ALLOWED',
+          error: `Cannot generate remit bill for future BS date ${canonicalDateBS} (today is ${todayBsYMD}).`
+        });
+      }
+
+      const rawMonthsInput: unknown[] = Array.isArray(body.unbilledForStudent)
+        ? body.unbilledForStudent
+        : Array.isArray(body.months)
+          ? body.months
+          : [];
+      if (rawMonthsInput.length === 0) {
+        return res.status(400).json({ code: 'INVALID_MONTHS', error: 'At least one valid Nepali billing month is required.' });
+      }
+
+      const resolvedMonths: Array<{ monthName: string; monthId: string }> = [];
+      const seenMonthNames = new Set<string>();
+      for (const mRaw of rawMonthsInput) {
+        const resolved = resolveCanonicalNepaliMonth(mRaw);
+        if (!resolved) {
+          return res.status(400).json({ code: 'INVALID_MONTH', error: `Invalid Nepali month "${String(mRaw)}".` });
+        }
+        if (!seenMonthNames.has(resolved.monthName)) {
+          seenMonthNames.add(resolved.monthName);
+          resolvedMonths.push({ monthName: resolved.monthName, monthId: resolved.monthId });
+        }
+      }
+
+      const rawCharges: unknown[] = Array.isArray(body.itemizedCharges) ? body.itemizedCharges : [];
+      if (rawCharges.length === 0) {
+        return res.status(400).json({ code: 'INVALID_CHARGES', error: 'At least one itemized charge is required.' });
+      }
+
+      if (body.totalAmount !== undefined && body.totalAmount !== null && !isStrictPositiveWholeNPR(body.totalAmount)) {
+        return res.status(400).json({
+          code: 'INVALID_WHOLE_NPR_INTEGER',
+          error: `Invalid client totalAmount "${String(body.totalAmount)}". All bill totals must be strictly positive whole integer NPR.`
+        });
+      }
+
+      const sanitizedCharges: Array<{
+        name: string;
+        rate: number;
+        multiplier: number;
+        discount: number;
+        total: number;
+        month?: string;
+        frequency?: string;
+      }> = [];
+
+      for (const rawItem of rawCharges) {
+        if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
+          return res.status(400).json({ code: 'INVALID_CHARGES', error: 'Malformed itemized charge entry.' });
+        }
+        const it = rawItem as Record<string, any>;
+        const name = String(it.name || '').trim().slice(0, 140);
+        if (!name) {
+          return res.status(400).json({ code: 'INVALID_CHARGES', error: 'Each itemized charge must have a non-empty name.' });
+        }
+        const rateNum = Number(it.rate);
+        const totalNum = Number(it.total);
+        const discountNum = it.discount === undefined || it.discount === null ? 0 : Number(it.discount);
+        const multNum = it.multiplier === undefined || it.multiplier === null ? (it.months === undefined ? 1 : Number(it.months)) : Number(it.multiplier);
+
+        if (!Number.isSafeInteger(rateNum) || !Number.isSafeInteger(totalNum) || !Number.isSafeInteger(discountNum) || discountNum < 0) {
+          return res.status(400).json({
+            code: 'INVALID_WHOLE_NPR_INTEGER',
+            error: `Charge "${name}" contains non-integer NPR amounts. All fee rates, discounts, and totals must be whole integer NPR.`
+          });
+        }
+        if (!Number.isSafeInteger(multNum) || multNum <= 0 || multNum > 12) {
+          return res.status(400).json({ code: 'INVALID_CHARGES', error: `Invalid month multiplier for charge "${name}".` });
+        }
+        const isDeductionLine = /scholarship|concession|discount/i.test(name);
+        if (!isDeductionLine && (rateNum < 0 || totalNum < 0)) {
+          return res.status(400).json({ code: 'INVALID_CHARGES', error: `Non-deduction charge "${name}" cannot have negative NPR amounts.` });
+        }
+
+        sanitizedCharges.push({
+          name,
+          rate: rateNum,
+          multiplier: multNum,
+          discount: discountNum,
+          total: totalNum,
+          ...(it.month ? { month: String(it.month).trim().slice(0, 60) } : {}),
+          ...(it.frequency ? { frequency: String(it.frequency).trim().slice(0, 40) } : {})
+        });
+      }
+
+      const rawIdempotencyKey = String(body.idempotencyKey || body.clientRequestId || '').trim();
+      const cleanIdempotencyKey = rawIdempotencyKey ? rawIdempotencyKey.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 80) : '';
+      if (rawIdempotencyKey && !cleanIdempotencyKey) {
+        return res.status(400).json({ code: 'INVALID_IDEMPOTENCY_KEY', error: 'Invalid idempotencyKey format.' });
+      }
+
+      const feeStructureVersion = String(body.feeStructureVersion || `v1_${rawYear}`).trim().slice(0, 60);
+      const feeStructureSnapshotId = body.feeStructureSnapshotId ? String(body.feeStructureSnapshotId).trim().slice(0, 120) : null;
+      const reissueFromBillNo =
+        body.reissueContext && typeof body.reissueContext.fromBillNo === 'string'
+          ? body.reissueContext.fromBillNo.trim().slice(0, 60)
+          : '';
+
+      const db = resolveServerDb();
+      const studentRef = db.collection('users').doc(studentId);
+      const closingRef = db.collection('daily_cash_closings').doc(canonicalDateBS);
+      const rawClosingRef = rawDateBS && rawDateBS !== canonicalDateBS ? db.collection('daily_cash_closings').doc(rawDateBS) : null;
+      const seqRef = db.collection('document_sequences').doc(`RMT_${rawYear}`);
+      const idemLockRef = cleanIdempotencyKey ? db.collection('remit_bill_generate_locks').doc(cleanIdempotencyKey) : null;
+
+      let scannedSeqBaseline = 0;
+      const preSeqSnap = await seqRef.get();
+      if (!preSeqSnap.exists) {
+        const existingBillsSnap = await db.collection('remitBills').where('academicYear', '==', rawYear).get();
+        existingBillsSnap.forEach((docSnap: any) => {
+          const bNo = String(docSnap.data()?.billNo || '');
+          const m = bNo.match(/^RMT-\d{4}-(\d+)$/);
+          if (m) {
+            const parsed = Number(m[1]);
+            if (Number.isFinite(parsed) && parsed > scannedSeqBaseline) scannedSeqBaseline = parsed;
+          }
+        });
+      }
+
+      const preStuSnap = await studentRef.get();
+      if (!preStuSnap.exists) {
+        return res.status(404).json({ code: 'STUDENT_NOT_FOUND', error: `Student ${studentId} not found.` });
+      }
+      const preStuData = preStuSnap.data() || {};
+      const admissionEventId = String(
+        preStuData.admissionEventId || preStuData.admissionNumber || preStuData.admissionNo || studentId
+      ).trim();
+
+      const hasAnnualCharge = sanitizedCharges.some((it) => it.name.includes('Annual'));
+      const hasAdmissionCharge = sanitizedCharges.some((it) => it.name.includes('Admission'));
+      const annualLockRef = db.collection('annual_fee_locks').doc(`${rawYear}_${studentId}`);
+      const admissionLockRef = db.collection('admission_fee_locks').doc(admissionEventId);
+      const monthLockEntries = resolvedMonths.map((m) => ({
+        ...m,
+        ref: db.collection('billing_month_locks').doc(`${rawYear}_${studentId}_${m.monthId}`),
+        plainRef: db.collection('billing_month_locks').doc(`${rawYear}_${studentId}_${m.monthName}`)
+      }));
+      const billRef = db.collection('remitBills').doc();
+
+      const txOutcome = await db.runTransaction(async (tx: any) => {
+        const [
+          stuSnap,
+          closingSnap,
+          rawClosingSnap,
+          seqSnap,
+          idemSnap,
+          annualSnap,
+          admissionSnap,
+          monthSnaps,
+          plainMonthSnaps
+        ] = await Promise.all([
+          tx.get(studentRef),
+          tx.get(closingRef),
+          rawClosingRef ? tx.get(rawClosingRef) : Promise.resolve(null),
+          tx.get(seqRef),
+          idemLockRef ? tx.get(idemLockRef) : Promise.resolve(null),
+          hasAnnualCharge ? tx.get(annualLockRef) : Promise.resolve(null),
+          hasAdmissionCharge ? tx.get(admissionLockRef) : Promise.resolve(null),
+          Promise.all(monthLockEntries.map((m) => tx.get(m.ref))),
+          Promise.all(monthLockEntries.map((m) => tx.get(m.plainRef)))
+        ]);
+
+        if (idemSnap && idemSnap.exists) {
+          return {
+            ok: false,
+            status: 409,
+            code: 'DUPLICATE_BILL_REQUEST',
+            error: `Duplicate bill generation request (idempotencyKey "${cleanIdempotencyKey}" already committed).`
+          };
+        }
+        if (!stuSnap.exists) {
+          return { ok: false, status: 404, code: 'STUDENT_NOT_FOUND', error: `Student ${studentId} not found.` };
+        }
+        const stuData = stuSnap.data() || {};
+        if (String(stuData.role || '').toLowerCase() !== 'student') {
+          return { ok: false, status: 400, code: 'INVALID_STUDENT_ROLE', error: 'Remit bills may only be generated for student accounts.' };
+        }
+        if (
+          (closingSnap.exists && isServerDailyClosingLocked(closingSnap.data())) ||
+          (rawClosingSnap && rawClosingSnap.exists && isServerDailyClosingLocked(rawClosingSnap.data()))
+        ) {
+          return {
+            ok: false,
+            status: 403,
+            code: 'DAILY_CASH_CLOSED',
+            dateBS: canonicalDateBS,
+            error: `Daily cash register for ${canonicalDateBS} is CLOSED/LOCKED. Remit bills cannot be generated on a closed day.`
+          };
+        }
+
+        const effectiveMonths: Array<{ monthName: string; monthId: string; ref: any }> = [];
+        monthLockEntries.forEach((entry, idx) => {
+          const snapA = monthSnaps[idx];
+          const snapB = plainMonthSnaps[idx];
+          const claimedA = snapA?.exists && snapA.data()?.status === 'active';
+          const claimedB = snapB?.exists && snapB.data()?.status === 'active';
+          if (!claimedA && !claimedB) {
+            effectiveMonths.push({ monthName: entry.monthName, monthId: entry.monthId, ref: entry.ref });
+          }
+        });
+
+        const annualClaimed = Boolean(annualSnap?.exists && annualSnap.data()?.status === 'active');
+        const admissionClaimed = Boolean(admissionSnap?.exists && admissionSnap.data()?.status === 'active');
+        const requestedMonthCount = Math.max(1, resolvedMonths.length);
+
+        const effectiveCharges: typeof sanitizedCharges = [];
+        for (const item of sanitizedCharges) {
+          const iName = item.name;
+          if (iName.includes('Annual') && annualClaimed) continue;
+          if (iName.includes('Admission') && admissionClaimed) continue;
+
+          const isScholarshipLine = /scholarship|concession|discount/i.test(iName) && item.rate < 0;
+          const isRecurringMonthly =
+            !isScholarshipLine &&
+            (iName.includes('Tuition') ||
+              iName.includes('Transport') ||
+              iName.includes('Computer') ||
+              iName.includes('Academy') ||
+              iName.includes('Sports'));
+
+          if (isRecurringMonthly) {
+            if (effectiveMonths.length === 0) continue;
+            const newTotal = item.rate * effectiveMonths.length;
+            const scaledDiscount = Math.round((item.discount * effectiveMonths.length) / requestedMonthCount);
+            effectiveCharges.push({
+              ...item,
+              multiplier: effectiveMonths.length,
+              discount: scaledDiscount,
+              total: Math.max(0, newTotal - scaledDiscount)
+            });
+            continue;
+          }
+
+          if (isScholarshipLine) {
+            if (effectiveMonths.length === 0) continue;
+            const stuSchActive = String(stuData.scholarshipStatus || '').trim() === 'Provided';
+            const stuSchCap = stuSchActive ? Math.max(0, Math.round(Number(stuData.scholarshipAmount || 0) || 0)) : 0;
+            const requestedPerMonthDeduction = Math.abs(item.rate);
+            const authoritativePerMonthDeduction = stuSchCap > 0 ? Math.min(requestedPerMonthDeduction, stuSchCap) : 0;
+            if (authoritativePerMonthDeduction > 0) {
+              effectiveCharges.push({
+                ...item,
+                rate: -authoritativePerMonthDeduction,
+                multiplier: effectiveMonths.length,
+                discount: 0,
+                total: -authoritativePerMonthDeduction * effectiveMonths.length
+              });
+            }
+            continue;
+          }
+
+          effectiveCharges.push(item);
+        }
+
+        const effectiveTotalAmount = effectiveCharges.reduce((sum, it) => sum + Math.round(Number(it.total || 0)), 0);
+        if (effectiveCharges.length === 0 || effectiveTotalAmount <= 0 || effectiveMonths.length === 0) {
+          return {
+            ok: false,
+            status: 409,
+            code: 'DUPLICATE_BILLING_LOCK',
+            skipped: true,
+            error: `All requested months/charges for student ${studentId} in ${rawYear} are already claimed by active billing locks (or net total is zero).`
+          };
+        }
+
+        const seqData = seqSnap.exists ? seqSnap.data() || {} : {};
+        const currentLast = Math.max(
+          scannedSeqBaseline,
+          Number(seqData.lastNumber || 0),
+          Number(seqData.lastIssuedSequence || 0)
+        );
+        const nextNum = currentLast + 1;
+        const docSerial = `RMT-${rawYear}-${String(nextNum).padStart(6, '0')}`;
+
+        const nowIso = new Date().toISOString();
+        const studentName = String(stuData.fullName || stuData.name || 'Student').trim();
+        const studentClass = String(stuData.class || '').trim();
+        const permanentStudentId = String(stuData.permanentStudentId || stuData.studentId || '').trim();
+        const rollVal = String(stuData.rollNumber || stuData.rollNo || '').trim();
+        const guardianName = String(stuData.guardianName || '').trim();
+        const regNo = String(body.student?.physicalRegisterNo || stuData.physicalRegisterNo || '').trim();
+        const folioNo = String(body.student?.physicalFolioPageNo || stuData.physicalFolioPageNo || '').trim();
+        const physicalRegisterRef = regNo || folioNo ? `${regNo || 'REG'} / Page ${folioNo || '-'}` : null;
+        const creatorName = String(adminUser.userData?.fullName || adminUser.email || 'Admin');
+
+        const coveredMonthNames = effectiveMonths.map((m) => m.monthName);
+        const periodLabel =
+          coveredMonthNames.length === 1
+            ? `${coveredMonthNames[0]} (1 Month)`
+            : `${coveredMonthNames[0]} to ${coveredMonthNames[coveredMonthNames.length - 1]} (${coveredMonthNames.length} Months)`;
+
+        const billPayload: Record<string, any> = {
+          id: billRef.id,
+          billNo: docSerial,
+          studentId,
+          studentUid: studentId,
+          permanentStudentId: permanentStudentId || null,
+          studentName,
+          class: studentClass,
+          billingPeriod: periodLabel,
+          periodMonths: coveredMonthNames.length,
+          coveredMonths: coveredMonthNames,
+          academicYear: rawYear,
+          itemizedCharges: effectiveCharges,
+          feeStructureVersion,
+          feeStructureSnapshotId,
+          chargeSnapshotImmutable: true,
+          physicalRegisterNo: regNo || null,
+          physicalFolioPageNo: folioNo || null,
+          physicalRegisterRef,
+          physicalPostingStatus: 'Pending',
+          totalAmount: Math.round(effectiveTotalAmount),
+          paidAmount: 0,
+          dueAmount: Math.round(effectiveTotalAmount),
+          status: 'pending',
+          createdAt: canonicalDateBS,
+          createdAtIso: nowIso,
+          createdBy: creatorName,
+          creatorUid: adminUser.uid,
+          ...(rollVal ? { studentRoll: rollVal } : {}),
+          ...(guardianName ? { guardianName } : {}),
+          ...(reissueFromBillNo ? { reissuedFromBillNo: reissueFromBillNo } : {})
+        };
+
+        tx.set(
+          seqRef,
+          {
+            lastNumber: nextNum,
+            lastIssuedSequence: nextNum,
+            docType: 'RMT',
+            bsYear: yearNum,
+            academicYear: rawYear,
+            updatedAtIso: nowIso,
+            updatedAt: FieldValue.serverTimestamp()
+          },
+          { merge: true }
+        );
+
+        tx.set(billRef, billPayload);
+
+        if (effectiveCharges.some((it) => it.name.includes('Annual'))) {
+          tx.set(annualLockRef, {
+            claimed: true,
+            status: 'active',
+            studentId,
+            academicYear: rawYear,
+            billId: billRef.id,
+            billNo: docSerial,
+            amount: effectiveCharges.find((it) => it.name.includes('Annual'))?.total || 0,
+            claimedAt: nowIso
+          });
+        }
+
+        if (effectiveCharges.some((it) => it.name.includes('Admission'))) {
+          tx.set(admissionLockRef, {
+            claimed: true,
+            status: 'active',
+            studentId,
+            admissionEventId,
+            billId: billRef.id,
+            billNo: docSerial,
+            amount: effectiveCharges.find((it) => it.name.includes('Admission'))?.total || 0,
+            claimedAt: nowIso
+          });
+        }
+
+        effectiveMonths.forEach((m) => {
+          tx.set(m.ref, {
+            claimed: true,
+            status: 'active',
+            studentId,
+            academicYear: rawYear,
+            monthName: m.monthName,
+            monthId: m.monthId,
+            billId: billRef.id,
+            billNo: docSerial,
+            claimedAt: nowIso
+          });
+        });
+
+        effectiveCharges.forEach((item) => {
+          const chargeSlug = (item.name || 'charge').toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+          effectiveMonths.forEach((m) => {
+            const billItemDocId = `${studentId}_${rawYear}_${m.monthId}_${chargeSlug}`;
+            tx.set(
+              db.collection('billItems').doc(billItemDocId),
+              {
+                id: billItemDocId,
+                billId: billRef.id,
+                billNo: docSerial,
+                studentId,
+                academicYear: rawYear,
+                month: m.monthName,
+                monthId: m.monthId,
+                chargeName: item.name,
+                chargeSlug,
+                unitRate: item.rate,
+                amount: item.rate,
+                total: item.total,
+                status: 'active',
+                createdAt: nowIso
+              },
+              { merge: true }
+            );
+          });
+        });
+
+        effectiveCharges.forEach((item) => {
+          if (item.name.includes('Arrears') || item.name.includes('Outstanding') || item.rate < 0) return;
+
+          let fType = 'Other Fee';
+          if (item.name.includes('Tuition')) fType = 'Tuition Fee';
+          else if (item.name.includes('Computer')) fType = 'Computer Fee';
+          else if (item.name.includes('Transport')) fType = 'Transportation Fee';
+          else if (item.name.includes('Academy') || item.name.includes('Sports')) fType = 'Academy Fee';
+          else if (item.name.includes('Annual')) fType = 'Annual Fee';
+          else if (item.name.includes('Admission')) fType = 'Admission Fee';
+          else if (item.name.includes('Exam')) fType = 'Terminal Exam Fee';
+          else fType = item.name;
+
+          if (fType === 'Annual Fee' || fType === 'Admission Fee') {
+            const feeId = `${studentId}_${rawYear}_${fType.replace(/\s+/g, '')}`;
+            const amt = Math.round(item.rate || item.total);
+            tx.set(
+              db.collection('studentFees').doc(feeId),
+              {
+                studentId,
+                permanentStudentId: permanentStudentId || null,
+                month: coveredMonthNames[0] || 'Baisakh',
+                academicYear: rawYear,
+                type: fType,
+                totalFee: amt,
+                paidAmount: 0,
+                dueAmount: amt,
+                status: 'due',
+                remitBillId: billRef.id,
+                billNo: docSerial,
+                feeStructureVersion,
+                createdAt: nowIso
+              },
+              { merge: true }
+            );
+          } else {
+            coveredMonthNames.forEach((monthName) => {
+              const feeId = `${studentId}_${rawYear}_${monthName.replace(/\s+/g, '')}_${fType.replace(/\s+/g, '')}`;
+              const monthlyRate = Math.round(item.rate || item.total / coveredMonthNames.length);
+              tx.set(
+                db.collection('studentFees').doc(feeId),
+                {
+                  studentId,
+                  permanentStudentId: permanentStudentId || null,
+                  month: monthName,
+                  academicYear: rawYear,
+                  type: fType,
+                  totalFee: monthlyRate,
+                  paidAmount: 0,
+                  dueAmount: monthlyRate,
+                  status: 'due',
+                  remitBillId: billRef.id,
+                  billNo: docSerial,
+                  feeStructureVersion,
+                  createdAt: nowIso
+                },
+                { merge: true }
+              );
+            });
+          }
+        });
+
+        if (idemLockRef) {
+          tx.set(idemLockRef, {
+            idempotencyKey: cleanIdempotencyKey,
+            billId: billRef.id,
+            billNo: docSerial,
+            studentId,
+            academicYear: rawYear,
+            actorUid: adminUser.uid,
+            createdAtIso: nowIso,
+            createdAt: FieldValue.serverTimestamp()
+          });
+        }
+
+        return {
+          ok: true,
+          status: 201,
+          billId: billRef.id,
+          billNo: docSerial,
+          studentId,
+          studentName,
+          studentClass,
+          totalAmount: Math.round(effectiveTotalAmount),
+          itemizedCharges: effectiveCharges,
+          coveredMonths: coveredMonthNames,
+          reissuedFromBillNo: reissueFromBillNo || undefined
+        };
+      });
+
+      if (!txOutcome.ok) {
+        const fail = txOutcome as any;
+        return res.status(fail.status).json({
+          code: fail.code,
+          error: fail.error,
+          ...(fail.skipped ? { skipped: true } : {}),
+          ...(fail.dateBS ? { dateBS: fail.dateBS } : {})
+        });
+      }
+
+      const ok = txOutcome as any;
+      await recordServerAuditLog({
+        actorUid: adminUser.uid,
+        actorEmail: adminUser.email,
+        actorName: adminUser.userData?.fullName || adminUser.email,
+        actorRole: adminUser.role,
+        adminTier: adminUser.adminTier,
+        targetType: 'remit_bill',
+        targetId: ok.billId,
+        studentId: ok.studentId,
+        studentName: ok.studentName,
+        studentClass: ok.studentClass,
+        receipt: ok.billNo,
+        academicYear: rawYear,
+        action: 'BILL_GENERATED',
+        category: 'financial',
+        beforeState: { status: 'unbilled', requestedMonths: resolvedMonths.map((m) => m.monthName) },
+        afterState: {
+          billId: ok.billId,
+          billNo: ok.billNo,
+          academicYear: rawYear,
+          totalAmount: ok.totalAmount,
+          coveredMonths: ok.coveredMonths,
+          itemCount: ok.itemizedCharges.length,
+          feeStructureVersion,
+          status: 'pending'
+        },
+        newValue: `Generated Bill #${ok.billNo} | Total: NPR ${ok.totalAmount} | Months: ${ok.coveredMonths.join(', ')}`,
+        result: 'SUCCESS',
+        reason: `Server-authoritative remit bill generation by ${adminUser.userData?.fullName || adminUser.email}`,
+        includeLedger: true
+      });
+
+      return res.status(201).json({
+        success: true,
+        skipped: false,
+        billId: ok.billId,
+        billNo: ok.billNo,
+        studentId: ok.studentId,
+        studentName: ok.studentName,
+        totalAmount: ok.totalAmount,
+        itemizedCharges: ok.itemizedCharges,
+        coveredMonths: ok.coveredMonths,
+        ...(ok.reissuedFromBillNo ? { reissuedFromBillNo: ok.reissuedFromBillNo } : {})
+      });
+    } catch (err: any) {
+      console.error('[REMIT_BILL_GENERATE] error:', err);
+      return res.status(500).json({ error: 'Failed to generate remit bill.' });
+    }
+  });
+
+  // 7C. Server-Authoritative Excess Payment Request Creation
+  app.post('/api/fees/excess-requests/create', rateLimiter(60, 60000), async (req: Request, res: Response) => {
+    try {
+      const adminUser = await requireAdminAuth(req, res);
+      if (!adminUser) return;
+
+      const body = req.body || {};
+      const rawMethod = body.method ?? body.paymentMethod;
+      if (!isCashOnlyMethodAllowed(rawMethod)) {
+        return res.status(400).json({
+          code: 'CASH_ONLY_POLICY_VIOLATION',
+          error: `Method "${String(rawMethod)}" is not allowed. Shikshantar Academy accepts physical cash payments only.`
+        });
+      }
+
+      const studentId = String(body.studentId || body.student?.id || '').trim();
+      if (!studentId || studentId.includes('/')) {
+        return res.status(400).json({ code: 'INVALID_STUDENT_ID', error: 'Valid studentId is required.' });
+      }
+
+      const rawCash = body.cashCollection ?? body.cashTendered;
+      const rawNetPayable = body.netPayable;
+      if (!isStrictPositiveWholeNPR(rawCash) || !isStrictNonNegativeWholeNPR(rawNetPayable)) {
+        return res.status(400).json({
+          code: 'INVALID_WHOLE_NPR_INTEGER',
+          error: 'cashCollection must be a positive whole integer NPR and netPayable must be a non-negative whole integer NPR.'
+        });
+      }
+      const cashCollection = Number(String(rawCash).trim());
+      const netPayable = Number(String(rawNetPayable).trim());
+      if (cashCollection <= netPayable) {
+        return res.status(400).json({
+          code: 'NO_EXCESS_AMOUNT',
+          error: `Excess payment request requires cashCollection (${cashCollection}) > netPayable (${netPayable}).`
+        });
+      }
+      const serverExcessAmount = cashCollection - netPayable;
+
+      const nowDate = new Date();
+      const todayBsYMD = formatBSDateYMD(nowDate);
+      const rawDateBS = String(body.dateBS || '').trim();
+      const canonicalDateBS = rawDateBS ? canonicalizeServerBSDateYMD(rawDateBS) : todayBsYMD;
+      if (!isValidCanonicalBSDateYMD(canonicalDateBS)) {
+        return res.status(400).json({ code: 'INVALID_BS_DATE', error: `Invalid BS date "${rawDateBS}".` });
+      }
+      if (todayBsYMD && /^\d{4}-\d{2}-\d{2}$/.test(todayBsYMD) && canonicalDateBS > todayBsYMD) {
+        return res.status(400).json({
+          code: 'FUTURE_DATE_NOT_ALLOWED',
+          error: `Cannot create excess payment request for future BS date ${canonicalDateBS} (today is ${todayBsYMD}).`
+        });
+      }
+
+      const cleanYear = String(body.academicYear || canonicalDateBS.slice(0, 4)).replace(/[^0-9]/g, '');
+      const yearNum = Number(cleanYear);
+      if (!/^\d{4}$/.test(cleanYear) || yearNum < 2050 || yearNum > 2110) {
+        return res.status(400).json({ code: 'INVALID_ACADEMIC_YEAR', error: `Invalid academicYear "${String(body.academicYear || '')}".` });
+      }
+
+      const rawIdempotencyKey = String(body.idempotencyKey || body.clientRequestId || '').trim();
+      const cleanIdempotencyKey = rawIdempotencyKey ? rawIdempotencyKey.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 80) : '';
+      if (rawIdempotencyKey && !cleanIdempotencyKey) {
+        return res.status(400).json({ code: 'INVALID_IDEMPOTENCY_KEY', error: 'Invalid idempotencyKey format.' });
+      }
+
+      const db = resolveServerDb();
+      const studentRef = db.collection('users').doc(studentId);
+      const closingRef = db.collection('daily_cash_closings').doc(canonicalDateBS);
+      const rawClosingRef = rawDateBS && rawDateBS !== canonicalDateBS ? db.collection('daily_cash_closings').doc(rawDateBS) : null;
+      const seqRef = db.collection('document_sequences').doc(`RCP_${cleanYear}`);
+      const idemLockRef = cleanIdempotencyKey ? db.collection('excess_request_locks').doc(cleanIdempotencyKey) : null;
+      const reqDocRef = db.collection('excess_payment_requests').doc();
+
+      const txOutcome = await db.runTransaction(async (tx: any) => {
+        const [studentSnap, closingSnap, rawClosingSnap, seqSnap, idemSnap] = await Promise.all([
+          tx.get(studentRef),
+          tx.get(closingRef),
+          rawClosingRef ? tx.get(rawClosingRef) : Promise.resolve(null),
+          tx.get(seqRef),
+          idemLockRef ? tx.get(idemLockRef) : Promise.resolve(null)
+        ]);
+
+        if (idemSnap && idemSnap.exists) {
+          return {
+            ok: false,
+            status: 409,
+            code: 'DUPLICATE_EXCESS_REQUEST',
+            error: `Duplicate excess payment request (idempotencyKey "${cleanIdempotencyKey}" already exists).`
+          };
+        }
+        if (!studentSnap.exists) {
+          return { ok: false, status: 404, code: 'STUDENT_NOT_FOUND', error: `Student ${studentId} not found.` };
+        }
+        const stuData = studentSnap.data() || {};
+        if (String(stuData.role || '').toLowerCase() !== 'student') {
+          return { ok: false, status: 400, code: 'INVALID_STUDENT_ROLE', error: 'Excess payment requests are only valid for student accounts.' };
+        }
+        if (
+          (closingSnap.exists && isServerDailyClosingLocked(closingSnap.data())) ||
+          (rawClosingSnap && rawClosingSnap.exists && isServerDailyClosingLocked(rawClosingSnap.data()))
+        ) {
+          return {
+            ok: false,
+            status: 403,
+            code: 'DAILY_CASH_CLOSED',
+            dateBS: canonicalDateBS,
+            error: `Daily cash register for ${canonicalDateBS} is CLOSED/LOCKED. Excess payment requests cannot be submitted on a closed day.`
+          };
+        }
+
+        const seqData = seqSnap.exists ? seqSnap.data() || {} : {};
+        const nextNum = Math.max(Number(seqData.lastNumber || 0), Number(seqData.lastIssuedSequence || 0)) + 1;
+        const receiptNoDraft = `RCP-${cleanYear}-${String(nextNum).padStart(6, '0')}`;
+        const nowIso = new Date().toISOString();
+        const studentName = String(stuData.fullName || stuData.name || 'Student').trim();
+        const studentClass = String(stuData.class || '').trim();
+        const rollNumber = String(stuData.rollNumber || stuData.roll || '-').trim();
+        const permanentStudentId = String(stuData.permanentStudentId || stuData.studentId || '').trim() || null;
+        const cashierName = String(adminUser.userData?.fullName || adminUser.email || 'Admin Fee Desk');
+
+        // Strip student.fees from paymentParams so untrusted client balances are never stored
+        const rawPaymentParams =
+          body.paymentParams && typeof body.paymentParams === 'object' && !Array.isArray(body.paymentParams)
+            ? JSON.parse(JSON.stringify(body.paymentParams))
+            : {};
+        if (rawPaymentParams.student && typeof rawPaymentParams.student === 'object') {
+          delete rawPaymentParams.student.fees;
+        }
+        rawPaymentParams.receiptNo = receiptNoDraft;
+        rawPaymentParams.cashCollection = cashCollection;
+        rawPaymentParams.cashTendered = cashCollection;
+        rawPaymentParams.netPayable = netPayable;
+        rawPaymentParams.academicYear = cleanYear;
+
+        tx.set(
+          seqRef,
+          {
+            lastNumber: nextNum,
+            lastIssuedSequence: nextNum,
+            docType: 'RCP',
+            bsYear: yearNum,
+            academicYear: cleanYear,
+            updatedAtIso: nowIso,
+            updatedAt: FieldValue.serverTimestamp()
+          },
+          { merge: true }
+        );
+
+        tx.set(reqDocRef, {
+          id: reqDocRef.id,
+          receiptNoDraft,
+          studentId,
+          permanentStudentId,
+          studentName,
+          class: studentClass,
+          rollNumber,
+          academicYear: `${cleanYear} BS`,
+          netPayable,
+          cashCollection,
+          excessAmount: serverExcessAmount,
+          cashierId: adminUser.uid,
+          cashierName,
+          paymentParams: rawPaymentParams,
+          status: 'PENDING_ADMIN_DECISION',
+          createdAt: nowIso,
+          createdAtBS: canonicalDateBS,
+          timestamp: FieldValue.serverTimestamp()
+        });
+
+        if (idemLockRef) {
+          tx.set(idemLockRef, {
+            idempotencyKey: cleanIdempotencyKey,
+            requestId: reqDocRef.id,
+            receiptNoDraft,
+            studentId,
+            actorUid: adminUser.uid,
+            createdAtIso: nowIso,
+            createdAt: FieldValue.serverTimestamp()
+          });
+        }
+
+        return {
+          ok: true,
+          status: 201,
+          requestId: reqDocRef.id,
+          receiptNoDraft,
+          studentName,
+          studentClass
+        };
+      });
+
+      if (!txOutcome.ok) {
+        const fail = txOutcome as any;
+        return res.status(fail.status).json({
+          code: fail.code,
+          error: fail.error,
+          ...(fail.dateBS ? { dateBS: fail.dateBS } : {})
+        });
+      }
+
+      const ok = txOutcome as any;
+      await recordServerAuditLog({
+        actorUid: adminUser.uid,
+        actorEmail: adminUser.email,
+        actorName: adminUser.userData?.fullName || adminUser.email,
+        actorRole: adminUser.role,
+        adminTier: adminUser.adminTier,
+        targetType: 'excess_payment_request',
+        targetId: ok.requestId,
+        studentId,
+        studentName: ok.studentName,
+        studentClass: ok.studentClass,
+        receipt: ok.receiptNoDraft,
+        academicYear: cleanYear,
+        action: 'EXCESS_PAYMENT_REQUEST_CREATED',
+        category: 'financial',
+        afterState: {
+          requestId: ok.requestId,
+          receiptNoDraft: ok.receiptNoDraft,
+          cashCollection,
+          netPayable,
+          excessAmount: serverExcessAmount,
+          status: 'PENDING_ADMIN_DECISION'
+        },
+        newValue: `Pending Excess Decision: NPR ${serverExcessAmount} (Cash NPR ${cashCollection} vs Payable NPR ${netPayable})`,
+        result: 'SUCCESS',
+        reason: 'Excess cash collection submitted for administrative decision',
+        includeLedger: true
+      });
+
+      return res.status(201).json({
+        success: true,
+        requestId: ok.requestId,
+        receiptNoDraft: ok.receiptNoDraft,
+        excessAmount: serverExcessAmount,
+        status: 'PENDING_ADMIN_DECISION'
+      });
+    } catch (err: any) {
+      console.error('[EXCESS_REQUEST_CREATE] error:', err);
+      return res.status(500).json({ error: 'Failed to create excess payment request.' });
+    }
+  });
+
+  // 7D. Server-Authoritative Excess Payment Request Decision
+  app.post('/api/fees/excess-requests/decide', rateLimiter(60, 60000), async (req: Request, res: Response) => {
+    try {
+      const adminUser = await requireAdminAuth(req, res);
+      if (!adminUser) return;
+
+      const body = req.body || {};
+      const requestId = String(body.requestId || '').trim();
+      const decision = String(body.decision || '').trim().toUpperCase();
+      const completedTransactionId = String(body.completedTransactionId || '').trim();
+      const remarks = String(body.remarks || 'Admin decision executed').trim().slice(0, 400);
+      const approvalRequestId = String(body.approvalRequestId || '').trim();
+      const approvalToken = String(body.approvalToken || '').trim();
+
+      if (!requestId || requestId.includes('/')) {
+        return res.status(400).json({ code: 'INVALID_REQUEST_ID', error: 'Valid requestId is required.' });
+      }
+      if (decision !== 'ADVANCE' && decision !== 'RETURN') {
+        return res.status(400).json({ code: 'INVALID_DECISION', error: 'decision must be ADVANCE or RETURN.' });
+      }
+      if (!completedTransactionId || completedTransactionId.includes('/')) {
+        return res.status(400).json({ code: 'INVALID_TRANSACTION_ID', error: 'Valid completedTransactionId is required.' });
+      }
+      if (approvalRequestId && approvalRequestId.includes('/')) {
+        return res.status(400).json({ code: 'INVALID_APPROVAL_REQUEST_ID', error: 'Invalid approvalRequestId format.' });
+      }
+
+      const nowDate = new Date();
+      const todayBsYMD = formatBSDateYMD(nowDate);
+      const rawDateBS = String(body.dateBS || '').trim();
+      const canonicalDateBS = rawDateBS ? canonicalizeServerBSDateYMD(rawDateBS) : todayBsYMD;
+      if (!isValidCanonicalBSDateYMD(canonicalDateBS)) {
+        return res.status(400).json({ code: 'INVALID_BS_DATE', error: `Invalid BS date "${rawDateBS}".` });
+      }
+      if (todayBsYMD && /^\d{4}-\d{2}-\d{2}$/.test(todayBsYMD) && canonicalDateBS > todayBsYMD) {
+        return res.status(400).json({
+          code: 'FUTURE_DATE_NOT_ALLOWED',
+          error: `Cannot finalize excess payment decision for future BS date ${canonicalDateBS}.`
+        });
+      }
+
+      const rawIdempotencyKey = String(body.idempotencyKey || body.clientRequestId || '').trim();
+      const cleanIdempotencyKey = rawIdempotencyKey ? rawIdempotencyKey.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 80) : '';
+      if (rawIdempotencyKey && !cleanIdempotencyKey) {
+        return res.status(400).json({ code: 'INVALID_IDEMPOTENCY_KEY', error: 'Invalid idempotencyKey format.' });
+      }
+
+      const db = resolveServerDb();
+      const reqRef = db.collection('excess_payment_requests').doc(requestId);
+      const completedTxRef = db.collection('transactions').doc(completedTransactionId);
+      const closingRef = db.collection('daily_cash_closings').doc(canonicalDateBS);
+      const rawClosingRef = rawDateBS && rawDateBS !== canonicalDateBS ? db.collection('daily_cash_closings').doc(rawDateBS) : null;
+      const approvalRef = approvalRequestId ? db.collection('fee_approval_requests').doc(approvalRequestId) : null;
+      const idemLockRef = cleanIdempotencyKey ? db.collection('excess_decision_locks').doc(cleanIdempotencyKey) : null;
+
+      const txOutcome = await db.runTransaction(async (tx: any) => {
+        const [reqSnap, completedTxSnap, closingSnap, rawClosingSnap, approvalSnap, idemSnap] = await Promise.all([
+          tx.get(reqRef),
+          tx.get(completedTxRef),
+          tx.get(closingRef),
+          rawClosingRef ? tx.get(rawClosingRef) : Promise.resolve(null),
+          approvalRef ? tx.get(approvalRef) : Promise.resolve(null),
+          idemLockRef ? tx.get(idemLockRef) : Promise.resolve(null)
+        ]);
+
+        if (idemSnap && idemSnap.exists) {
+          return { ok: false, status: 409, code: 'DUPLICATE_DECISION', error: `Duplicate decision request "${cleanIdempotencyKey}".` };
+        }
+        if (!reqSnap.exists) {
+          return { ok: false, status: 404, code: 'EXCESS_REQUEST_NOT_FOUND', error: `Excess payment request ${requestId} not found.` };
+        }
+        const excessData = reqSnap.data() || {};
+        if (String(excessData.status || '').toUpperCase() !== 'PENDING_ADMIN_DECISION') {
+          return {
+            ok: false,
+            status: 409,
+            code: 'ALREADY_DECIDED',
+            error: `Excess payment request ${requestId} is already in status "${String(excessData.status || '')}".`
+          };
+        }
+        if (
+          (closingSnap.exists && isServerDailyClosingLocked(closingSnap.data())) ||
+          (rawClosingSnap && rawClosingSnap.exists && isServerDailyClosingLocked(rawClosingSnap.data()))
+        ) {
+          return {
+            ok: false,
+            status: 403,
+            code: 'DAILY_CASH_CLOSED',
+            dateBS: canonicalDateBS,
+            error: `Daily cash register for ${canonicalDateBS} is CLOSED/LOCKED.`
+          };
+        }
+
+        if (!completedTxSnap.exists) {
+          return {
+            ok: false,
+            status: 404,
+            code: 'TRANSACTION_NOT_FOUND',
+            error: `Linked completed transaction ${completedTransactionId} not found.`
+          };
+        }
+        const txData = completedTxSnap.data() || {};
+        const authStudentId = String(excessData.studentId || '').trim();
+        if (String(txData.studentId || '').trim() !== authStudentId) {
+          return {
+            ok: false,
+            status: 403,
+            code: 'STUDENT_MISMATCH',
+            error: `Transaction ${completedTransactionId} does not belong to excess request student ${authStudentId}.`
+          };
+        }
+        const txSt = String(txData.status || '').toUpperCase();
+        if (['CANCELLED', 'REFUNDED', 'VOID', 'VOIDED'].includes(txSt)) {
+          return {
+            ok: false,
+            status: 409,
+            code: 'TRANSACTION_INVALID_STATE',
+            error: `Linked transaction ${completedTransactionId} is in invalid state "${txSt}".`
+          };
+        }
+
+        const authoritativeExcessAmount = Math.max(0, Math.round(Number(excessData.excessAmount || 0)));
+        const hasTokenCredentials = Boolean(approvalRequestId || approvalToken);
+        const requiresTokenValidation = adminUser.adminTier !== 'primary' || hasTokenCredentials;
+        if (requiresTokenValidation) {
+          if (!approvalRef || !approvalToken) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'PRIMARY_APPROVAL_REQUIRED',
+              suggestedTargetId: requestId,
+              studentId: authStudentId,
+              amount: authoritativeExcessAmount,
+              error: 'Only Primary Admin (or an Admin with a bound single-use EXCESS_PAYMENT_DECISION approval token) may finalize excess payment decisions.'
+            };
+          }
+          if (!approvalSnap || !approvalSnap.exists) {
+            return { ok: false, status: 404, code: 'APPROVAL_NOT_FOUND', error: 'Primary Admin approval request not found.' };
+          }
+          const rec = approvalSnap.data() as any;
+          if (String(rec.operationType || '').trim().toUpperCase() !== 'EXCESS_PAYMENT_DECISION') {
+            return {
+              ok: false,
+              status: 403,
+              code: 'OPERATION_MISMATCH',
+              error: `Approval token operationType "${rec.operationType}" cannot authorize an excess payment decision.`
+            };
+          }
+          if (String(rec.studentId || '').trim() !== authStudentId) {
+            return { ok: false, status: 403, code: 'STUDENT_MISMATCH', error: 'Approval token studentId does not match excess payment request.' };
+          }
+          if (Math.round(Number(rec.amount || 0)) !== authoritativeExcessAmount) {
+            return { ok: false, status: 403, code: 'AMOUNT_MISMATCH', error: 'Approval token amount does not match authoritative excessAmount.' };
+          }
+          if (String(rec.targetId || '').trim() !== requestId) {
+            return { ok: false, status: 403, code: 'TARGET_MISMATCH', error: 'Approval token targetId does not match requestId.' };
+          }
+          const recExtra = rec.extra && typeof rec.extra === 'object' && !Array.isArray(rec.extra) ? rec.extra : {};
+          if (String(recExtra.decision || '').trim().toUpperCase() !== decision) {
+            return { ok: false, status: 403, code: 'PAYLOAD_TAMPERED', error: 'Approval token bound decision does not match requested decision.' };
+          }
+          const expectedPayloadHash = computeServerApprovalPayloadHash({
+            operationType: 'EXCESS_PAYMENT_DECISION',
+            studentId: authStudentId,
+            amount: authoritativeExcessAmount,
+            targetId: requestId,
+            extra: recExtra
+          });
+          if (!rec.payloadHash || !safeHashEquals(String(rec.payloadHash), expectedPayloadHash)) {
+            return { ok: false, status: 403, code: 'PAYLOAD_TAMPERED', error: 'Approval token payload hash mismatch.' };
+          }
+          if (rec.status === 'CONSUMED') {
+            return { ok: false, status: 403, code: 'ALREADY_CONSUMED', error: 'Approval token has already been consumed.' };
+          }
+          if (rec.status !== 'APPROVED') {
+            return { ok: false, status: 403, code: 'NOT_APPROVED', error: `Approval status is "${rec.status}".` };
+          }
+          const expiresAt = Number(rec.tokenExpiresAtMs || 0);
+          if (!expiresAt || Date.now() > expiresAt) {
+            tx.set(approvalRef, { status: 'EXPIRED', expiredAtIso: new Date().toISOString() }, { merge: true });
+            return { ok: false, status: 403, code: 'EXPIRED', error: 'Approval token has expired.' };
+          }
+          if (!rec.tokenHash || !safeHashEquals(hashApprovalToken(approvalToken), String(rec.tokenHash))) {
+            return { ok: false, status: 403, code: 'INVALID_TOKEN', error: 'Invalid Primary Admin approval token.' };
+          }
+          tx.set(
+            approvalRef,
+            {
+              status: 'CONSUMED',
+              consumedAtIso: new Date().toISOString(),
+              consumedByUid: adminUser.uid,
+              consumedByEmail: adminUser.email,
+              consumedForEndpoint: '/api/fees/excess-requests/decide',
+              tokenHash: FieldValue.delete()
+            },
+            { merge: true }
+          );
+        }
+
+        const nowIso = new Date().toISOString();
+        const nextStatus = decision === 'ADVANCE' ? 'APPROVED_AS_ADVANCE' : 'APPROVED_FOR_RETURN';
+        const deciderName = String(adminUser.userData?.fullName || adminUser.email || 'Admin');
+
+        tx.set(
+          reqRef,
+          {
+            status: nextStatus,
+            decision,
+            decisionBy: deciderName,
+            decisionUid: adminUser.uid,
+            decisionRemarks: remarks,
+            decisionAt: nowIso,
+            completedTransactionId,
+            ...(approvalRequestId ? { approvalRequestId } : {})
+          },
+          { merge: true }
+        );
+
+        if (idemLockRef) {
+          tx.set(idemLockRef, {
+            idempotencyKey: cleanIdempotencyKey,
+            requestId,
+            decision,
+            completedTransactionId,
+            actorUid: adminUser.uid,
+            createdAtIso: nowIso,
+            createdAt: FieldValue.serverTimestamp()
+          });
+        }
+
+        return {
+          ok: true,
+          status: 200,
+          nextStatus,
+          studentId: authStudentId,
+          studentName: String(excessData.studentName || ''),
+          studentClass: String(excessData.class || ''),
+          excessAmount: authoritativeExcessAmount,
+          receiptNo: String(txData.receiptNo || txData.receipt || excessData.receiptNoDraft || '')
+        };
+      });
+
+      if (!txOutcome.ok) {
+        const fail = txOutcome as any;
+        return res.status(fail.status).json({
+          code: fail.code,
+          error: fail.error,
+          ...(fail.suggestedTargetId ? { suggestedTargetId: fail.suggestedTargetId } : {}),
+          ...(fail.studentId ? { studentId: fail.studentId } : {}),
+          ...(fail.amount !== undefined ? { amount: fail.amount } : {}),
+          ...(fail.dateBS ? { dateBS: fail.dateBS } : {})
+        });
+      }
+
+      const ok = txOutcome as any;
+      await recordServerAuditLog({
+        actorUid: adminUser.uid,
+        actorEmail: adminUser.email,
+        actorName: adminUser.userData?.fullName || adminUser.email,
+        actorRole: adminUser.role,
+        adminTier: adminUser.adminTier,
+        targetType: 'excess_payment_request',
+        targetId: requestId,
+        studentId: ok.studentId,
+        studentName: ok.studentName,
+        studentClass: ok.studentClass,
+        transactionId: completedTransactionId,
+        receipt: ok.receiptNo,
+        action: decision === 'ADVANCE' ? 'EXCESS_APPROVED_ADVANCE' : 'EXCESS_APPROVED_RETURN',
+        category: 'financial',
+        beforeState: { status: 'PENDING_ADMIN_DECISION', excessAmount: ok.excessAmount },
+        afterState: { status: ok.nextStatus, decision, completedTransactionId },
+        previousValue: `Pending Excess Decision: NPR ${ok.excessAmount}`,
+        newValue: `Processed as ${decision === 'ADVANCE' ? 'Student Advance Credit' : 'Returned Cash to Guardian'}`,
+        result: 'SUCCESS',
+        reason: remarks,
+        includeLedger: true
+      });
+
+      return res.status(200).json({
+        success: true,
+        requestId,
+        decision,
+        status: ok.nextStatus,
+        completedTransactionId
+      });
+    } catch (err: any) {
+      console.error('[EXCESS_REQUEST_DECIDE] error:', err);
+      return res.status(500).json({ error: 'Failed to finalize excess payment decision.' });
+    }
+  });
+
+  // 7E. Server-Authoritative Bulk Levy & Initial Student Fee Seeding
+  app.post('/api/fees/student-fees/levy', rateLimiter(30, 60000), async (req: Request, res: Response) => {
+    try {
+      const adminUser = await requireAdminAuth(req, res);
+      if (!adminUser) return;
+
+      const body = req.body || {};
+      const mode = String(body.mode || 'bulk_levy').trim().toLowerCase();
+
+      const nowDate = new Date();
+      const todayBsYMD = formatBSDateYMD(nowDate);
+      const rawDateBS = String(body.dateBS || '').trim();
+      const canonicalDateBS = rawDateBS ? canonicalizeServerBSDateYMD(rawDateBS) : todayBsYMD;
+      if (!isValidCanonicalBSDateYMD(canonicalDateBS)) {
+        return res.status(400).json({ code: 'INVALID_BS_DATE', error: `Invalid BS date "${rawDateBS}".` });
+      }
+      if (todayBsYMD && /^\d{4}-\d{2}-\d{2}$/.test(todayBsYMD) && canonicalDateBS > todayBsYMD) {
+        return res.status(400).json({
+          code: 'FUTURE_DATE_NOT_ALLOWED',
+          error: `Cannot post student fee levy for future BS date ${canonicalDateBS} (today is ${todayBsYMD}).`
+        });
+      }
+
+      const defaultYear = canonicalDateBS.slice(0, 4);
+      const cleanYear = String(body.academicYear || defaultYear).replace(/[^0-9]/g, '');
+      const yearNum = Number(cleanYear);
+      if (!/^\d{4}$/.test(cleanYear) || yearNum < 2050 || yearNum > 2110) {
+        return res.status(400).json({ code: 'INVALID_ACADEMIC_YEAR', error: `Invalid academicYear "${String(body.academicYear || '')}".` });
+      }
+
+      const rawIdempotencyKey = String(body.idempotencyKey || body.clientRequestId || '').trim();
+      const cleanIdempotencyKey = rawIdempotencyKey ? rawIdempotencyKey.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 80) : '';
+      if (rawIdempotencyKey && !cleanIdempotencyKey) {
+        return res.status(400).json({ code: 'INVALID_IDEMPOTENCY_KEY', error: 'Invalid idempotencyKey format.' });
+      }
+
+      const db = resolveServerDb();
+      const feeStructRef = db.collection('settings').doc('fee_structure');
+      const closingRef = db.collection('daily_cash_closings').doc(canonicalDateBS);
+      const rawClosingRef = rawDateBS && rawDateBS !== canonicalDateBS ? db.collection('daily_cash_closings').doc(rawDateBS) : null;
+      const idemLockRef = cleanIdempotencyKey ? db.collection('fee_levy_locks').doc(cleanIdempotencyKey) : null;
+
+      // Mode A: Initial Admission & Baisakh fee seeding (used after server student creation in UserApprovals.tsx)
+      if (mode === 'initial_admission_seed') {
+        const studentId = String(body.studentId || '').trim();
+        if (!studentId || studentId.includes('/')) {
+          return res.status(400).json({ code: 'INVALID_STUDENT_ID', error: 'Valid studentId is required.' });
+        }
+
+        const studentRef = db.collection('users').doc(studentId);
+        const admFeeRef = db.collection('studentFees').doc(`${studentId}_Admission`);
+        const baiFeeRef = db.collection('studentFees').doc(`${studentId}_Baisakh`);
+
+        const seedOutcome = await db.runTransaction(async (tx: any) => {
+          const [stuSnap, fsSnap, admSnap, baiSnap, closingSnap, rawClosingSnap, idemSnap] = await Promise.all([
+            tx.get(studentRef),
+            tx.get(feeStructRef),
+            tx.get(admFeeRef),
+            tx.get(baiFeeRef),
+            tx.get(closingRef),
+            rawClosingRef ? tx.get(rawClosingRef) : Promise.resolve(null),
+            idemLockRef ? tx.get(idemLockRef) : Promise.resolve(null)
+          ]);
+
+          if (idemSnap && idemSnap.exists) {
+            return { ok: false, status: 409, code: 'DUPLICATE_LEVY', error: `Duplicate seed request "${cleanIdempotencyKey}".` };
+          }
+          if (!stuSnap.exists) {
+            return { ok: false, status: 404, code: 'STUDENT_NOT_FOUND', error: `Student ${studentId} not found.` };
+          }
+          const stuData = stuSnap.data() || {};
+          if (String(stuData.role || '').toLowerCase() !== 'student') {
+            return { ok: false, status: 400, code: 'INVALID_STUDENT_ROLE', error: 'Initial fees may only be seeded for student accounts.' };
+          }
+          if (
+            (closingSnap.exists && isServerDailyClosingLocked(closingSnap.data())) ||
+            (rawClosingSnap && rawClosingSnap.exists && isServerDailyClosingLocked(rawClosingSnap.data()))
+          ) {
+            return { ok: false, status: 403, code: 'DAILY_CASH_CLOSED', dateBS: canonicalDateBS, error: `Daily cash register for ${canonicalDateBS} is CLOSED/LOCKED.` };
+          }
+
+          const rows = computeInitialStudentFeeRows({
+            studentUid: studentId,
+            studentData: stuData,
+            feeStructureData: fsSnap.exists ? fsSnap.data() || null : null,
+            academicYear: cleanYear
+          });
+
+          const createdIds: string[] = [];
+          for (const row of rows) {
+            const existsAlready = row.docId === `${studentId}_Admission` ? admSnap.exists : baiSnap.exists;
+            if (!existsAlready) {
+              const targetRef = row.docId === `${studentId}_Admission` ? admFeeRef : baiFeeRef;
+              tx.set(targetRef, {
+                ...row.payload,
+                seededByUid: adminUser.uid,
+                updatedAt: FieldValue.serverTimestamp()
+              });
+              createdIds.push(row.docId);
+            }
+          }
+
+          if (idemLockRef) {
+            tx.set(idemLockRef, {
+              idempotencyKey: cleanIdempotencyKey,
+              mode: 'initial_admission_seed',
+              studentId,
+              createdIds,
+              createdAtIso: new Date().toISOString(),
+              createdAt: FieldValue.serverTimestamp()
+            });
+          }
+
+          return { ok: true, status: 201, studentName: String(stuData.fullName || stuData.name || ''), createdIds };
+        });
+
+        if (!seedOutcome.ok) {
+          const fail = seedOutcome as any;
+          return res.status(fail.status).json({ code: fail.code, error: fail.error });
+        }
+
+        const okSeed = seedOutcome as any;
+        await recordServerAuditLog({
+          actorUid: adminUser.uid,
+          actorEmail: adminUser.email,
+          actorName: adminUser.userData?.fullName || adminUser.email,
+          actorRole: adminUser.role,
+          adminTier: adminUser.adminTier,
+          targetType: 'studentFees',
+          targetId: studentId,
+          studentId,
+          studentName: okSeed.studentName,
+          academicYear: cleanYear,
+          action: 'INITIAL_STUDENT_FEES_SEEDED',
+          category: 'financial',
+          afterState: { createdIds: okSeed.createdIds },
+          newValue: `Seeded initial fee rows: ${okSeed.createdIds.join(', ') || 'none (already existed)'}`,
+          result: 'SUCCESS',
+          reason: 'Server-authoritative initial admission/tuition fee creation',
+          includeLedger: true
+        });
+
+        return res.status(201).json({ success: true, studentId, createdIds: okSeed.createdIds });
+      }
+
+      // Mode B: Bulk Levy Surcharge (Primary Admin OR bound single-use FEE_STRUCTURE_UPDATE token)
+      const levyLabel = String(body.levyLabel || '').trim().slice(0, 100);
+      if (levyLabel.length < 2 || /^(tuition|scholarship|__proto__|constructor|prototype)$/i.test(levyLabel)) {
+        return res.status(400).json({ code: 'INVALID_LEVY_LABEL', error: 'Valid non-reserved levyLabel (2–100 chars) is required.' });
+      }
+      if (!isStrictPositiveWholeNPR(body.levyAmount)) {
+        return res.status(400).json({
+          code: 'INVALID_WHOLE_NPR_INTEGER',
+          error: `Invalid levyAmount "${String(body.levyAmount)}". Levy amount must be a strictly positive whole integer NPR.`
+        });
+      }
+      const levyAmount = Number(String(body.levyAmount).trim());
+      const levyClass = String(body.levyClass || 'All').trim().slice(0, 60) || 'All';
+      const resolvedLevyMonth = resolveCanonicalNepaliMonth(body.levyMonth);
+      if (!resolvedLevyMonth) {
+        return res.status(400).json({ code: 'INVALID_MONTH', error: `Invalid Nepali month "${String(body.levyMonth || '')}".` });
+      }
+      const levyMonth = resolvedLevyMonth.monthName;
+
+      const approvalRequestId = String(body.approvalRequestId || '').trim();
+      const approvalToken = String(body.approvalToken || '').trim();
+      if (approvalRequestId && approvalRequestId.includes('/')) {
+        return res.status(400).json({ code: 'INVALID_APPROVAL_REQUEST_ID', error: 'Invalid approvalRequestId format.' });
+      }
+
+      const cleanClassSlug = levyClass.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 40) || 'All';
+      const levyTargetId = `LEVY_${cleanYear}_${levyMonth}_${cleanClassSlug}`;
+      const liveLevyPayloadHash = computeCanonicalStep7Hash({
+        academicYear: cleanYear,
+        levyClass,
+        levyMonth,
+        levyLabel,
+        levyAmount
+      });
+
+      const targetStudentsQuery =
+        levyClass === 'All'
+          ? db.collection('users').where('role', '==', 'student')
+          : db.collection('users').where('role', '==', 'student').where('class', '==', levyClass);
+      const targetSnap = await targetStudentsQuery.get();
+      const targetStudentIds = targetSnap.docs.map((d: any) => d.id).sort();
+      if (targetStudentIds.length === 0) {
+        return res.status(404).json({
+          code: 'NO_TARGET_STUDENTS',
+          error: `No students found in the selected Class category "${levyClass}".`
+        });
+      }
+
+      const approvalRef = approvalRequestId ? db.collection('fee_approval_requests').doc(approvalRequestId) : null;
+
+      const levyOutcome = await db.runTransaction(async (tx: any) => {
+        const [closingSnap, rawClosingSnap, fsSnap, approvalSnap, idemSnap, stuSnaps, feeSnaps] = await Promise.all([
+          tx.get(closingRef),
+          rawClosingRef ? tx.get(rawClosingRef) : Promise.resolve(null),
+          tx.get(feeStructRef),
+          approvalRef ? tx.get(approvalRef) : Promise.resolve(null),
+          idemLockRef ? tx.get(idemLockRef) : Promise.resolve(null),
+          Promise.all(targetStudentIds.map((sid: string) => tx.get(db.collection('users').doc(sid)))),
+          Promise.all(targetStudentIds.map((sid: string) => tx.get(db.collection('studentFees').doc(`${sid}_${cleanYear}_${levyMonth}`))))
+        ]);
+
+        if (idemSnap && idemSnap.exists) {
+          return {
+            ok: false,
+            status: 409,
+            code: 'DUPLICATE_LEVY',
+            error: `Duplicate bulk levy request (idempotencyKey "${cleanIdempotencyKey}" already applied).`
+          };
+        }
+        if (
+          (closingSnap.exists && isServerDailyClosingLocked(closingSnap.data())) ||
+          (rawClosingSnap && rawClosingSnap.exists && isServerDailyClosingLocked(rawClosingSnap.data()))
+        ) {
+          return {
+            ok: false,
+            status: 403,
+            code: 'DAILY_CASH_CLOSED',
+            dateBS: canonicalDateBS,
+            error: `Daily cash register for ${canonicalDateBS} is CLOSED/LOCKED. Bulk levies cannot be posted on a closed day.`
+          };
+        }
+
+        const hasTokenCredentials = Boolean(approvalRequestId || approvalToken);
+        const requiresTokenValidation = adminUser.adminTier !== 'primary' || hasTokenCredentials;
+        if (requiresTokenValidation) {
+          if (!approvalRef || !approvalToken) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'PRIMARY_APPROVAL_REQUIRED',
+              suggestedTargetId: levyTargetId,
+              levyPayloadHash: liveLevyPayloadHash,
+              academicYear: cleanYear,
+              levyMonth,
+              levyClass,
+              levyAmount,
+              error: 'Only Primary Admin (or an Admin with a bound single-use FEE_STRUCTURE_UPDATE approval token) may apply bulk fee levies.'
+            };
+          }
+          if (!approvalSnap || !approvalSnap.exists) {
+            return { ok: false, status: 404, code: 'APPROVAL_NOT_FOUND', error: 'Primary Admin approval request not found.' };
+          }
+          const rec = approvalSnap.data() as any;
+          if (String(rec.operationType || '').trim().toUpperCase() !== 'FEE_STRUCTURE_UPDATE') {
+            return {
+              ok: false,
+              status: 403,
+              code: 'OPERATION_MISMATCH',
+              error: `Approval token operationType "${rec.operationType}" cannot authorize a bulk fee levy. Exact FEE_STRUCTURE_UPDATE approval is required.`
+            };
+          }
+          if (String(rec.studentId || '').trim() !== '') {
+            return { ok: false, status: 403, code: 'STUDENT_MISMATCH', error: 'Bulk levy approval token cannot be bound to a single student.' };
+          }
+          if (Math.round(Number(rec.amount || 0)) !== levyAmount) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'AMOUNT_MISMATCH',
+              error: `Approval token amount (${Math.round(Number(rec.amount || 0))}) does not match levyAmount (${levyAmount}).`
+            };
+          }
+          if (String(rec.targetId || '').trim() !== levyTargetId) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'TARGET_MISMATCH',
+              suggestedTargetId: levyTargetId,
+              levyPayloadHash: liveLevyPayloadHash,
+              error: `Approval token targetId "${String(rec.targetId || '')}" does not match "${levyTargetId}".`
+            };
+          }
+          const recExtra = rec.extra && typeof rec.extra === 'object' && !Array.isArray(rec.extra) ? rec.extra : {};
+          const boundLevyHash = typeof recExtra.levyPayloadHash === 'string' ? recExtra.levyPayloadHash.trim() : '';
+          if (!boundLevyHash || boundLevyHash !== liveLevyPayloadHash) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'PAYLOAD_TAMPERED',
+              suggestedTargetId: levyTargetId,
+              levyPayloadHash: liveLevyPayloadHash,
+              error: 'Bulk levy approval payload hash mismatch. Levy parameters differ from the Primary Admin approved payload.'
+            };
+          }
+          const expectedPayloadHash = computeServerApprovalPayloadHash({
+            operationType: 'FEE_STRUCTURE_UPDATE',
+            studentId: '',
+            amount: levyAmount,
+            targetId: levyTargetId,
+            extra: recExtra
+          });
+          if (!rec.payloadHash || !safeHashEquals(String(rec.payloadHash), expectedPayloadHash)) {
+            return { ok: false, status: 403, code: 'PAYLOAD_TAMPERED', error: 'Bulk levy approval payload integrity check failed.' };
+          }
+          if (rec.status === 'CONSUMED') {
+            return { ok: false, status: 403, code: 'ALREADY_CONSUMED', error: 'Approval token has already been consumed.' };
+          }
+          if (rec.status !== 'APPROVED') {
+            return { ok: false, status: 403, code: 'NOT_APPROVED', error: `Approval status is "${rec.status}".` };
+          }
+          const expiresAt = Number(rec.tokenExpiresAtMs || 0);
+          if (!expiresAt || Date.now() > expiresAt) {
+            tx.set(approvalRef, { status: 'EXPIRED', expiredAtIso: new Date().toISOString() }, { merge: true });
+            return { ok: false, status: 403, code: 'EXPIRED', error: 'Approval token has expired.' };
+          }
+          if (!rec.tokenHash || !safeHashEquals(hashApprovalToken(approvalToken), String(rec.tokenHash))) {
+            return { ok: false, status: 403, code: 'INVALID_TOKEN', error: 'Invalid Primary Admin approval token.' };
+          }
+          tx.set(
+            approvalRef,
+            {
+              status: 'CONSUMED',
+              consumedAtIso: new Date().toISOString(),
+              consumedByUid: adminUser.uid,
+              consumedByEmail: adminUser.email,
+              consumedForEndpoint: '/api/fees/student-fees/levy',
+              tokenHash: FieldValue.delete()
+            },
+            { merge: true }
+          );
+        }
+
+        const feeStructData = fsSnap.exists ? fsSnap.data() || {} : {};
+        const structMap = new Map<string, any>();
+        if (Array.isArray(feeStructData.academic)) {
+          feeStructData.academic.forEach((s: any) => {
+            if (s?.className) structMap.set(String(s.className).trim(), s);
+          });
+        }
+
+        const nowIso = new Date().toISOString();
+        let appliedCount = 0;
+
+        for (let i = 0; i < targetStudentIds.length; i++) {
+          const stuSnap = stuSnaps[i];
+          if (!stuSnap.exists) continue;
+          const stu = stuSnap.data() || {};
+          if (String(stu.role || '').toLowerCase() !== 'student') continue;
+          if (levyClass !== 'All' && String(stu.class || '').trim() !== levyClass) continue;
+
+          const sid = targetStudentIds[i];
+          const fSnap = feeSnaps[i];
+          const fRef = db.collection('studentFees').doc(`${sid}_${cleanYear}_${levyMonth}`);
+
+          let finalBreakdown: Record<string, number> = {};
+          let finalTotalFee = levyAmount;
+          let finalPaid = 0;
+          let finalDue = levyAmount;
+
+          if (fSnap.exists) {
+            const detail = fSnap.data() || {};
+            const currentBreakdown = detail.breakdown && typeof detail.breakdown === 'object' ? { ...detail.breakdown } : {};
+            finalBreakdown = { ...currentBreakdown, [levyLabel]: levyAmount };
+            const tuitionVal = Math.round(Number(finalBreakdown.tuition || 0));
+            const otherSum = Object.keys(finalBreakdown)
+              .filter((k) => k !== 'tuition' && k !== 'scholarship')
+              .reduce((sum, k) => sum + Math.round(Number(finalBreakdown[k] || 0)), 0);
+            let subtotal = tuitionVal + otherSum;
+            if (finalBreakdown.scholarship) {
+              const cappedSch = Math.min(tuitionVal, Math.round(Number(finalBreakdown.scholarship || 0)));
+              subtotal = Math.max(0, subtotal - cappedSch);
+            }
+            finalTotalFee = subtotal;
+            finalPaid = Math.round(Number(detail.paidAmount || 0));
+            finalDue = Math.max(0, finalTotalFee - finalPaid);
+          } else {
+            const rawClass = String(stu.class || '').trim();
+            const formattedClass = ['PG', 'Play Group', 'Nursery', 'LKG', 'UKG'].includes(rawClass)
+              ? rawClass
+              : rawClass.toLowerCase().startsWith('class ')
+                ? rawClass
+                : `Class ${rawClass}`;
+            const feeStruct = structMap.get(formattedClass) || structMap.get(rawClass);
+            const tuitionFee = feeStruct ? parseNumericFeeFromCatalog(feeStruct.tuition) : 0;
+
+            finalBreakdown = { tuition: tuitionFee };
+            if (stu.examFee) finalBreakdown.exam = parseNumericFeeFromCatalog(stu.examFee);
+            if (stu.computerFee) finalBreakdown.computer = parseNumericFeeFromCatalog(stu.computerFee);
+            if (stu.transportFee) finalBreakdown.transport = parseNumericFeeFromCatalog(stu.transportFee);
+            if (stu.otherFee) finalBreakdown.other = parseNumericFeeFromCatalog(stu.otherFee);
+            finalBreakdown[levyLabel] = levyAmount;
+
+            const otherSum = Object.keys(finalBreakdown)
+              .filter((k) => k !== 'tuition' && k !== 'scholarship')
+              .reduce((sum, k) => sum + Math.round(Number(finalBreakdown[k] || 0)), 0);
+            let totalOverall = tuitionFee + otherSum;
+            if (String(stu.scholarshipStatus || '').trim() === 'Provided' && stu.scholarshipAmount) {
+              const cappedSch = Math.min(tuitionFee, parseNumericFeeFromCatalog(stu.scholarshipAmount));
+              finalBreakdown.scholarship = cappedSch;
+              totalOverall = Math.max(0, totalOverall - cappedSch);
+            }
+            finalTotalFee = totalOverall;
+            finalDue = totalOverall;
+          }
+
+          tx.set(
+            fRef,
+            {
+              studentId: sid,
+              academicYear: cleanYear,
+              month: levyMonth,
+              totalFee: finalTotalFee,
+              breakdown: finalBreakdown,
+              paidAmount: finalPaid,
+              dueAmount: finalDue,
+              status: finalDue <= 0 ? 'paid' : 'due',
+              lastLevyAppliedAtIso: nowIso,
+              lastLevyAppliedByUid: adminUser.uid,
+              createdAt: fSnap.exists ? fSnap.data()?.createdAt || nowIso : nowIso
+            },
+            { merge: true }
+          );
+          appliedCount++;
+        }
+
+        if (idemLockRef) {
+          tx.set(idemLockRef, {
+            idempotencyKey: cleanIdempotencyKey,
+            mode: 'bulk_levy',
+            levyTargetId,
+            levyPayloadHash: liveLevyPayloadHash,
+            appliedCount,
+            actorUid: adminUser.uid,
+            createdAtIso: nowIso,
+            createdAt: FieldValue.serverTimestamp()
+          });
+        }
+
+        return { ok: true, status: 200, appliedCount, levyTargetId, levyPayloadHash: liveLevyPayloadHash };
+      });
+
+      if (!levyOutcome.ok) {
+        const fail = levyOutcome as any;
+        return res.status(fail.status).json({
+          code: fail.code,
+          error: fail.error,
+          ...(fail.suggestedTargetId ? { suggestedTargetId: fail.suggestedTargetId } : {}),
+          ...(fail.levyPayloadHash ? { levyPayloadHash: fail.levyPayloadHash } : {}),
+          ...(fail.academicYear ? { academicYear: fail.academicYear } : {}),
+          ...(fail.levyMonth ? { levyMonth: fail.levyMonth } : {}),
+          ...(fail.levyClass ? { levyClass: fail.levyClass } : {}),
+          ...(fail.levyAmount !== undefined ? { levyAmount: fail.levyAmount } : {}),
+          ...(fail.dateBS ? { dateBS: fail.dateBS } : {})
+        });
+      }
+
+      const okLevy = levyOutcome as any;
+      await recordServerAuditLog({
+        actorUid: adminUser.uid,
+        actorEmail: adminUser.email,
+        actorName: adminUser.userData?.fullName || adminUser.email,
+        actorRole: adminUser.role,
+        adminTier: adminUser.adminTier,
+        targetType: 'studentFees_bulk_levy',
+        targetId: okLevy.levyTargetId,
+        academicYear: cleanYear,
+        action: 'BULK_LEVY_APPLIED',
+        category: 'financial',
+        newValue: `Applied "${levyLabel}" (NPR ${levyAmount}) to ${okLevy.appliedCount} student(s) in Class ${levyClass} for ${levyMonth} ${cleanYear}`,
+        afterState: {
+          levyLabel,
+          levyAmount,
+          levyClass,
+          levyMonth,
+          appliedCount: okLevy.appliedCount,
+          levyPayloadHash: okLevy.levyPayloadHash
+        },
+        result: 'SUCCESS',
+        reason: `Server-authoritative bulk fee levy (${levyLabel})`,
+        includeLedger: true
+      });
+
+      return res.status(200).json({
+        success: true,
+        appliedCount: okLevy.appliedCount,
+        updatedCount: okLevy.appliedCount,
+        levyMonth,
+        levyTargetId: okLevy.levyTargetId,
+        levyPayloadHash: okLevy.levyPayloadHash,
+        dateBS: canonicalDateBS
+      });
+    } catch (err: any) {
+      console.error('[STUDENT_FEES_LEVY] error:', err);
+      return res.status(500).json({ error: 'Failed to apply student fee levy.' });
+    }
+  });
+
+  // 7F. Server-Authoritative Fee Structure Scholarship Policy Save
+  app.post('/api/fees/structure-policy/save', rateLimiter(30, 60000), async (req: Request, res: Response) => {
+    try {
+      const adminUser = await requireAdminAuth(req, res);
+      if (!adminUser) return;
+
+      const body = req.body || {};
+      const rawPolicy = body.scholarshipPolicy;
+      let sanitizedPolicy: string | Record<string, any>;
+
+      if (typeof rawPolicy === 'string') {
+        const cleanedHtml = rawPolicy
+          .replace(/<\s*script\b[^>]*>[\s\S]*?<\s*\/\s*script\s*>/gi, '')
+          .replace(/<\s*(iframe|object|embed|style)\b[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi, '')
+          .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+          .replace(/javascript\s*:/gi, '')
+          .trim()
+          .slice(0, 20000);
+        if (!cleanedHtml) {
+          return res.status(400).json({
+            code: 'INVALID_POLICY_PAYLOAD',
+            error: 'scholarshipPolicy cannot be empty.'
+          });
+        }
+        sanitizedPolicy = cleanedHtml;
+      } else if (rawPolicy && typeof rawPolicy === 'object' && !Array.isArray(rawPolicy)) {
+        const rawRules = Array.isArray(rawPolicy.rules) ? rawPolicy.rules : null;
+        if (!rawRules || rawRules.length === 0) {
+          return res.status(400).json({
+            code: 'INVALID_POLICY_PAYLOAD',
+            error: 'scholarshipPolicy.rules must be a non-empty array of policy clauses.'
+          });
+        }
+        const sanitizedRules = rawRules
+          .map((r: any) => (typeof r === 'string' ? r.trim().slice(0, 600) : r && typeof r === 'object' ? { ...r } : null))
+          .filter((r: any) => r !== null && r !== '');
+        if (sanitizedRules.length === 0) {
+          return res.status(400).json({
+            code: 'INVALID_POLICY_PAYLOAD',
+            error: 'scholarshipPolicy.rules must contain at least one non-empty rule.'
+          });
+        }
+        sanitizedPolicy = {
+          ...(rawPolicy.title !== undefined ? { title: String(rawPolicy.title).trim().slice(0, 200) } : {}),
+          ...(rawPolicy.subtitle !== undefined ? { subtitle: String(rawPolicy.subtitle).trim().slice(0, 400) } : {}),
+          ...(rawPolicy.note !== undefined ? { note: String(rawPolicy.note).trim().slice(0, 600) } : {}),
+          ...(rawPolicy.categories !== undefined && Array.isArray(rawPolicy.categories) ? { categories: rawPolicy.categories } : {}),
+          rules: sanitizedRules
+        };
+      } else {
+        return res.status(400).json({
+          code: 'INVALID_POLICY_PAYLOAD',
+          error: 'Valid scholarshipPolicy text or object is required.'
+        });
+      }
+
+      const nowDate = new Date();
+      const todayBsYMD = formatBSDateYMD(nowDate);
+      const rawDateBS = String(body.dateBS || '').trim();
+      const canonicalDateBS = rawDateBS ? canonicalizeServerBSDateYMD(rawDateBS) : todayBsYMD;
+      if (!isValidCanonicalBSDateYMD(canonicalDateBS)) {
+        return res.status(400).json({ code: 'INVALID_BS_DATE', error: `Invalid BS date "${rawDateBS}".` });
+      }
+      if (todayBsYMD && /^\d{4}-\d{2}-\d{2}$/.test(todayBsYMD) && canonicalDateBS > todayBsYMD) {
+        return res.status(400).json({
+          code: 'FUTURE_DATE_NOT_ALLOWED',
+          error: `Cannot save scholarship policy with future BS date ${canonicalDateBS} (today is ${todayBsYMD}).`
+        });
+      }
+
+      const approvalRequestId = String(body.approvalRequestId || '').trim();
+      const approvalToken = String(body.approvalToken || '').trim();
+      if (approvalRequestId && approvalRequestId.includes('/')) {
+        return res.status(400).json({ code: 'INVALID_APPROVAL_REQUEST_ID', error: 'Invalid approvalRequestId format.' });
+      }
+
+      const rawIdempotencyKey = String(body.idempotencyKey || body.clientRequestId || '').trim();
+      const cleanIdempotencyKey = rawIdempotencyKey ? rawIdempotencyKey.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 80) : '';
+      if (rawIdempotencyKey && !cleanIdempotencyKey) {
+        return res.status(400).json({ code: 'INVALID_IDEMPOTENCY_KEY', error: 'Invalid idempotencyKey format.' });
+      }
+
+      const policyTargetId = 'POLICY_SAVE';
+      const livePolicyPayloadHash = computeCanonicalStep7Hash({ scholarshipPolicy: sanitizedPolicy });
+
+      const db = resolveServerDb();
+      const settingsRef = db.collection('settings').doc('fee_structure');
+      const closingRef = db.collection('daily_cash_closings').doc(canonicalDateBS);
+      const rawClosingRef = rawDateBS && rawDateBS !== canonicalDateBS ? db.collection('daily_cash_closings').doc(rawDateBS) : null;
+      const approvalRef = approvalRequestId ? db.collection('fee_approval_requests').doc(approvalRequestId) : null;
+      const idemLockRef = cleanIdempotencyKey ? db.collection('structure_policy_locks').doc(cleanIdempotencyKey) : null;
+
+      const txOutcome = await db.runTransaction(async (tx: any) => {
+        const [settingsSnap, closingSnap, rawClosingSnap, approvalSnap, idemSnap] = await Promise.all([
+          tx.get(settingsRef),
+          tx.get(closingRef),
+          rawClosingRef ? tx.get(rawClosingRef) : Promise.resolve(null),
+          approvalRef ? tx.get(approvalRef) : Promise.resolve(null),
+          idemLockRef ? tx.get(idemLockRef) : Promise.resolve(null)
+        ]);
+
+        if (idemSnap && idemSnap.exists) {
+          return {
+            ok: false,
+            status: 409,
+            code: 'DUPLICATE_POLICY_SAVE',
+            error: `Duplicate policy save request (idempotencyKey "${cleanIdempotencyKey}" already committed).`
+          };
+        }
+        if (
+          (closingSnap.exists && isServerDailyClosingLocked(closingSnap.data())) ||
+          (rawClosingSnap && rawClosingSnap.exists && isServerDailyClosingLocked(rawClosingSnap.data()))
+        ) {
+          return {
+            ok: false,
+            status: 403,
+            code: 'DAILY_CASH_CLOSED',
+            dateBS: canonicalDateBS,
+            error: `Daily cash register for ${canonicalDateBS} is CLOSED/LOCKED.`
+          };
+        }
+
+        const hasTokenCredentials = Boolean(approvalRequestId || approvalToken);
+        const requiresTokenValidation = adminUser.adminTier !== 'primary' || hasTokenCredentials;
+        if (requiresTokenValidation) {
+          if (!approvalRef || !approvalToken) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'PRIMARY_ADMIN_REQUIRED',
+              suggestedTargetId: policyTargetId,
+              policyPayloadHash: livePolicyPayloadHash,
+              error: 'Only Primary Admin (or an Admin with a bound single-use FEE_STRUCTURE_UPDATE approval token) may update scholarship & fee policies.'
+            };
+          }
+          if (!approvalSnap || !approvalSnap.exists) {
+            return { ok: false, status: 404, code: 'APPROVAL_NOT_FOUND', error: 'Primary Admin approval request not found.' };
+          }
+          const rec = approvalSnap.data() as any;
+          if (String(rec.operationType || '').trim().toUpperCase() !== 'FEE_STRUCTURE_UPDATE') {
+            return {
+              ok: false,
+              status: 403,
+              code: 'OPERATION_MISMATCH',
+              error: `Approval token operationType "${rec.operationType}" cannot authorize a scholarship policy update.`
+            };
+          }
+          if (String(rec.studentId || '').trim() !== '') {
+            return { ok: false, status: 403, code: 'STUDENT_MISMATCH', error: 'Policy save approval token cannot be bound to a student.' };
+          }
+          if (Math.round(Number(rec.amount || 0)) !== 0) {
+            return { ok: false, status: 403, code: 'AMOUNT_MISMATCH', error: 'Policy save approval token must have bound amount 0.' };
+          }
+          if (String(rec.targetId || '').trim() !== policyTargetId) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'TARGET_MISMATCH',
+              suggestedTargetId: policyTargetId,
+              policyPayloadHash: livePolicyPayloadHash,
+              error: `Approval token targetId "${String(rec.targetId || '')}" does not match "${policyTargetId}".`
+            };
+          }
+          const recExtra = rec.extra && typeof rec.extra === 'object' && !Array.isArray(rec.extra) ? rec.extra : {};
+          const boundPolicyHash = typeof recExtra.policyPayloadHash === 'string' ? recExtra.policyPayloadHash.trim() : '';
+          if (!boundPolicyHash || boundPolicyHash !== livePolicyPayloadHash) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'PAYLOAD_TAMPERED',
+              suggestedTargetId: policyTargetId,
+              policyPayloadHash: livePolicyPayloadHash,
+              error: 'Scholarship policy payload hash mismatch. Policy text differs from the Primary Admin approved payload.'
+            };
+          }
+          const expectedPayloadHash = computeServerApprovalPayloadHash({
+            operationType: 'FEE_STRUCTURE_UPDATE',
+            studentId: '',
+            amount: 0,
+            targetId: policyTargetId,
+            extra: recExtra
+          });
+          if (!rec.payloadHash || !safeHashEquals(String(rec.payloadHash), expectedPayloadHash)) {
+            return { ok: false, status: 403, code: 'PAYLOAD_TAMPERED', error: 'Policy save approval payload integrity check failed.' };
+          }
+          if (rec.status === 'CONSUMED') {
+            return { ok: false, status: 403, code: 'ALREADY_CONSUMED', error: 'Approval token has already been consumed.' };
+          }
+          if (rec.status !== 'APPROVED') {
+            return { ok: false, status: 403, code: 'NOT_APPROVED', error: `Approval status is "${rec.status}".` };
+          }
+          const expiresAt = Number(rec.tokenExpiresAtMs || 0);
+          if (!expiresAt || Date.now() > expiresAt) {
+            tx.set(approvalRef, { status: 'EXPIRED', expiredAtIso: new Date().toISOString() }, { merge: true });
+            return { ok: false, status: 403, code: 'EXPIRED', error: 'Approval token has expired.' };
+          }
+          if (!rec.tokenHash || !safeHashEquals(hashApprovalToken(approvalToken), String(rec.tokenHash))) {
+            return { ok: false, status: 403, code: 'INVALID_TOKEN', error: 'Invalid Primary Admin approval token.' };
+          }
+          tx.set(
+            approvalRef,
+            {
+              status: 'CONSUMED',
+              consumedAtIso: new Date().toISOString(),
+              consumedByUid: adminUser.uid,
+              consumedByEmail: adminUser.email,
+              consumedForEndpoint: '/api/fees/structure-policy/save',
+              tokenHash: FieldValue.delete()
+            },
+            { merge: true }
+          );
+        }
+
+        const prevPolicy = settingsSnap.exists ? settingsSnap.data()?.scholarshipPolicy || null : null;
+        const nowIso = new Date().toISOString();
+
+        tx.set(
+          settingsRef,
+          {
+            scholarshipPolicy: sanitizedPolicy,
+            scholarshipPolicyUpdatedAtIso: nowIso,
+            scholarshipPolicyUpdatedByUid: adminUser.uid,
+            scholarshipPolicyUpdatedByEmail: adminUser.email
+          },
+          { merge: true }
+        );
+
+        if (idemLockRef) {
+          tx.set(idemLockRef, {
+            idempotencyKey: cleanIdempotencyKey,
+            policyPayloadHash: livePolicyPayloadHash,
+            actorUid: adminUser.uid,
+            createdAtIso: nowIso,
+            createdAt: FieldValue.serverTimestamp()
+          });
+        }
+
+        return { ok: true, status: 200, prevPolicy, policyPayloadHash: livePolicyPayloadHash };
+      });
+
+      if (!txOutcome.ok) {
+        const fail = txOutcome as any;
+        return res.status(fail.status).json({
+          code: fail.code,
+          error: fail.error,
+          ...(fail.suggestedTargetId ? { suggestedTargetId: fail.suggestedTargetId } : {}),
+          ...(fail.policyPayloadHash ? { policyPayloadHash: fail.policyPayloadHash } : {}),
+          ...(fail.dateBS ? { dateBS: fail.dateBS } : {})
+        });
+      }
+
+      const okRes = txOutcome as any;
+      await recordServerAuditLog({
+        actorUid: adminUser.uid,
+        actorEmail: adminUser.email,
+        actorName: adminUser.userData?.fullName || adminUser.email,
+        actorRole: adminUser.role,
+        adminTier: adminUser.adminTier,
+        targetType: 'settings',
+        targetId: 'fee_structure',
+        action: 'FEE_STRUCTURE_POLICY_SAVED',
+        category: 'fee_structure',
+        beforeState: { scholarshipPolicy: okRes.prevPolicy },
+        afterState: { scholarshipPolicy: sanitizedPolicy, policyPayloadHash: okRes.policyPayloadHash },
+        newValue:
+          typeof sanitizedPolicy === 'string'
+            ? `Updated scholarshipPolicy (${sanitizedPolicy.length} chars)`
+            : `Updated scholarshipPolicy (${Array.isArray((sanitizedPolicy as any).rules) ? (sanitizedPolicy as any).rules.length : 0} rule(s))`,
+        result: 'SUCCESS',
+        reason: String(body.reason || 'Server-authoritative scholarship & fee policy update').slice(0, 300),
+        includeLedger: true
+      });
+
+      return res.status(200).json({
+        success: true,
+        scholarshipPolicy: sanitizedPolicy,
+        policyPayloadHash: okRes.policyPayloadHash
+      });
+    } catch (err: any) {
+      console.error('[FEE_STRUCTURE_POLICY_SAVE] error:', err);
+      return res.status(500).json({ error: 'Failed to save fee structure scholarship policy.' });
+    }
+  });
+
+  // 3i. Phase 10 Step 7 (NEW-05): Server-Authoritative Manual Student Fee Override (Primary Admin Only)
+  app.post('/api/fees/student-fees/override', rateLimiter(40, 60000), async (req: Request, res: Response) => {
+    try {
+      const adminUser = await requireAdminAuth(req, res);
+      if (!adminUser) return;
+
+      // Primary Admin ONLY (never trust client-side isPrimaryAdmin flag)
+      if (adminUser.adminTier !== 'primary') {
+        return res.status(403).json({
+          code: 'PRIMARY_ADMIN_REQUIRED',
+          error: 'Primary Admin authorization required: Direct manual ledger overrides of studentFees rows are restricted to Primary Admin accounts.'
+        });
+      }
+
+      const body = req.body || {};
+
+      // Cash-only / no digital gateway override enforcement
+      const rawMethod = body.method ?? body.paymentMethod;
+      if (
+        rawMethod !== undefined &&
+        rawMethod !== null &&
+        String(rawMethod).trim() !== '' &&
+        String(rawMethod).trim().toLowerCase() !== 'manual override' &&
+        !isCashOnlyMethodAllowed(rawMethod)
+      ) {
+        return res.status(400).json({
+          code: 'CASH_ONLY_POLICY_VIOLATION',
+          error: `Method "${String(rawMethod)}" is not allowed. Digital/bank/cheque overrides are strictly prohibited.`
+        });
+      }
+
+      const studentId = String(body.studentId || '').trim();
+      const month = String(body.month || '').trim().slice(0, 80);
+      const feeType = String(body.type || 'Tuition Fee').trim().slice(0, 80) || 'Tuition Fee';
+      const reason = String(body.reason || body.overrideReason || '').trim().slice(0, 400);
+      const ledgerPageNo = String(body.ledgerPageNo || '').trim().slice(0, 60);
+      const rawStatus = String(body.status || '').trim().toLowerCase();
+
+      if (!studentId || studentId.includes('/')) {
+        return res.status(400).json({ code: 'INVALID_STUDENT_ID', error: 'Valid studentId is required.' });
+      }
+      if (!month) {
+        return res.status(400).json({ code: 'INVALID_MONTH', error: 'Month label is required.' });
+      }
+      if (reason.length < 3) {
+        return res.status(400).json({ code: 'REASON_REQUIRED', error: 'A clear override reason (at least 3 characters) is required.' });
+      }
+      if (!['due', 'partial', 'paid', 'waived'].includes(rawStatus)) {
+        return res.status(400).json({ code: 'INVALID_STATUS', error: `Invalid fee status "${rawStatus}". Expected due, partial, paid, or waived.` });
+      }
+
+      // Strict non-negative whole-integer NPR validation
+      if (!isStrictNonNegativeWholeNPR(body.totalFee) || !isStrictNonNegativeWholeNPR(body.paidAmount) || !isStrictNonNegativeWholeNPR(body.dueAmount)) {
+        return res.status(400).json({
+          code: 'INVALID_WHOLE_NPR_INTEGER',
+          error: 'totalFee, paidAmount, and dueAmount must all be non-negative whole integer NPR values.'
+        });
+      }
+      const totalFee = Number(String(body.totalFee).trim());
+      const paidAmount = Number(String(body.paidAmount).trim());
+      const dueAmount = Number(String(body.dueAmount).trim());
+
+      // Financial balance invariant: paid + due must equal totalFee (except waived where paid + due <= totalFee and due === 0)
+      if (rawStatus === 'waived') {
+        if (dueAmount !== 0 || paidAmount > totalFee) {
+          return res.status(400).json({
+            code: 'BALANCE_MISMATCH',
+            error: `Waived fee row must have dueAmount 0 and paidAmount (${paidAmount}) <= totalFee (${totalFee}).`
+          });
+        }
+      } else if (paidAmount + dueAmount !== totalFee) {
+        return res.status(400).json({
+          code: 'BALANCE_MISMATCH',
+          error: `Inconsistent override amounts: paidAmount (${paidAmount}) + dueAmount (${dueAmount}) must equal totalFee (${totalFee}).`
+        });
+      }
+      if (rawStatus === 'paid' && dueAmount !== 0) {
+        return res.status(400).json({ code: 'STATUS_BALANCE_MISMATCH', error: 'Status "paid" requires dueAmount to be 0.' });
+      }
+      if (rawStatus === 'partial' && (paidAmount <= 0 || dueAmount <= 0)) {
+        return res.status(400).json({ code: 'STATUS_BALANCE_MISMATCH', error: 'Status "partial" requires both paidAmount > 0 and dueAmount > 0.' });
+      }
+      if (rawStatus === 'due' && dueAmount <= 0) {
+        return res.status(400).json({ code: 'STATUS_BALANCE_MISMATCH', error: 'Status "due" requires dueAmount > 0.' });
+      }
+
+      const nowDate = new Date();
+      const todayBsYMD = formatBSDateYMD(nowDate);
+      const rawDateBS = String(body.dateBS || '').trim();
+      const canonicalDateBS = rawDateBS ? canonicalizeServerBSDateYMD(rawDateBS) : todayBsYMD;
+      if (!isValidCanonicalBSDateYMD(canonicalDateBS)) {
+        return res.status(400).json({ code: 'INVALID_BS_DATE', error: `Invalid BS date "${rawDateBS}".` });
+      }
+      if (todayBsYMD && /^\d{4}-\d{2}-\d{2}$/.test(todayBsYMD) && canonicalDateBS > todayBsYMD) {
+        return res.status(400).json({
+          code: 'FUTURE_DATE_NOT_ALLOWED',
+          error: `Cannot post manual override for future BS date ${canonicalDateBS} (today is ${todayBsYMD}).`
+        });
+      }
+
+      const defaultYear = canonicalDateBS.slice(0, 4);
+      const cleanYear = String(body.academicYear || defaultYear).replace(/[^0-9]/g, '');
+      const yearNum = Number(cleanYear);
+      if (!/^\d{4}$/.test(cleanYear) || yearNum < 2050 || yearNum > 2110) {
+        return res.status(400).json({ code: 'INVALID_ACADEMIC_YEAR', error: `Invalid academicYear "${String(body.academicYear || '')}".` });
+      }
+
+      const rawFeeId = String(body.feeId || '').trim();
+      if (rawFeeId && rawFeeId.includes('/')) {
+        return res.status(400).json({ code: 'INVALID_FEE_ID', error: 'Invalid feeId format.' });
+      }
+      const feeId = rawFeeId || `${studentId}_${cleanYear}_${month.replace(/\s+/g, '')}_${feeType.replace(/\s+/g, '')}`;
+
+      const rawIdempotencyKey = String(body.idempotencyKey || body.clientRequestId || '').trim();
+      const cleanIdempotencyKey = rawIdempotencyKey ? rawIdempotencyKey.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 80) : '';
+      if (rawIdempotencyKey && !cleanIdempotencyKey) {
+        return res.status(400).json({ code: 'INVALID_IDEMPOTENCY_KEY', error: 'Invalid idempotencyKey format.' });
+      }
+
+      const db = resolveServerDb();
+      const studentRef = db.collection('users').doc(studentId);
+      const feeRef = db.collection('studentFees').doc(feeId);
+      const closingRef = db.collection('daily_cash_closings').doc(canonicalDateBS);
+      const rawClosingRef = rawDateBS && rawDateBS !== canonicalDateBS ? db.collection('daily_cash_closings').doc(rawDateBS) : null;
+      const seqRef = db.collection('document_sequences').doc(`REV_${cleanYear}`);
+      const idemLockRef = cleanIdempotencyKey ? db.collection('fee_override_locks').doc(cleanIdempotencyKey) : null;
+      const txRef = db.collection('transactions').doc();
+
+      const txOutcome = await db.runTransaction(async (tx: any) => {
+        // READ PHASE FIRST (all reads before any writes)
+        const [studentSnap, feeSnap, closingSnap, rawClosingSnap, seqSnap, idemSnap] = await Promise.all([
+          tx.get(studentRef),
+          tx.get(feeRef),
+          tx.get(closingRef),
+          rawClosingRef ? tx.get(rawClosingRef) : Promise.resolve(null),
+          tx.get(seqRef),
+          idemLockRef ? tx.get(idemLockRef) : Promise.resolve(null)
+        ]);
+
+        if (idemSnap && idemSnap.exists) {
+          return {
+            ok: false,
+            status: 409,
+            code: 'DUPLICATE_OVERRIDE',
+            error: `Duplicate manual override request (idempotencyKey "${cleanIdempotencyKey}" already processed).`
+          };
+        }
+
+        if (!studentSnap.exists) {
+          return { ok: false, status: 404, code: 'STUDENT_NOT_FOUND', error: `Student ${studentId} not found.` };
+        }
+        const stuData = studentSnap.data() || {};
+        if (String(stuData.role || '').toLowerCase() !== 'student') {
+          return { ok: false, status: 400, code: 'INVALID_STUDENT_ROLE', error: 'Manual fee overrides may only target student accounts.' };
+        }
+
+        if (
+          (closingSnap.exists && isServerDailyClosingLocked(closingSnap.data())) ||
+          (rawClosingSnap && rawClosingSnap.exists && isServerDailyClosingLocked(rawClosingSnap.data()))
+        ) {
+          return {
+            ok: false,
+            status: 403,
+            code: 'DAILY_CASH_CLOSED',
+            dateBS: canonicalDateBS,
+            error: `Daily cash register for ${canonicalDateBS} is CLOSED/LOCKED. Manual fee overrides cannot be posted onto a closed financial day.`
+          };
+        }
+
+        const existingFee = feeSnap.exists ? feeSnap.data() || {} : null;
+        if (existingFee && existingFee.studentId && String(existingFee.studentId).trim() !== studentId) {
+          return {
+            ok: false,
+            status: 403,
+            code: 'STUDENT_MISMATCH',
+            error: `Fee row ${feeId} belongs to another student (${existingFee.studentId}).`
+          };
+        }
+
+        const prevPaid = Math.round(Number(existingFee?.paidAmount || 0));
+        const prevDue = Math.round(Number(existingFee?.dueAmount || 0));
+        const prevStatus = String(existingFee?.status || 'due');
+        const overpaidDiff = paidAmount - prevPaid;
+
+        const seqData = seqSnap.exists ? seqSnap.data() || {} : {};
+        const nextNum = Math.max(Number(seqData.lastNumber || 0), Number(seqData.lastIssuedSequence || 0)) + 1;
+        const overrideReceiptNo = `REV-${cleanYear}-${String(nextNum).padStart(6, '0')}`;
+
+        const nowIso = new Date().toISOString();
+        const operatorName = String(adminUser.userData?.fullName || adminUser.email || 'Primary Admin').trim();
+        const preservedReceipt =
+          existingFee?.receiptNo && existingFee.receiptNo !== '*Auto-Calculated*'
+            ? String(existingFee.receiptNo)
+            : 'MANUAL-OVERRIDE';
+
+        // WRITE PHASE (atomic)
+        tx.set(seqRef, {
+          docType: 'REV',
+          bsYear: yearNum,
+          academicYear: cleanYear,
+          lastNumber: nextNum,
+          lastIssuedSequence: nextNum,
+          updatedAtIso: nowIso,
+          updatedAt: FieldValue.serverTimestamp()
+        }, { merge: true });
+
+        tx.set(feeRef, {
+          studentId,
+          academicYear: cleanYear,
+          month,
+          type: feeType,
+          totalFee,
+          paidAmount,
+          dueAmount,
+          status: rawStatus,
+          ledgerPageNo,
+          isManualOverride: true,
+          overrideReason: reason,
+          overrideUpdatedAt: nowIso,
+          overrideUpdatedByUid: adminUser.uid,
+          receiptNo: preservedReceipt,
+          updatedAt: FieldValue.serverTimestamp()
+        }, { merge: true });
+
+        tx.set(txRef, {
+          id: txRef.id,
+          date: canonicalDateBS,
+          dateBS: canonicalDateBS,
+          academicYear: cleanYear,
+          receipt: overrideReceiptNo,
+          receiptNo: overrideReceiptNo,
+          studentId,
+          studentName: String(stuData.fullName || stuData.name || 'Student'),
+          class: String(stuData.class || ''),
+          amount: overpaidDiff,
+          method: 'Manual Override',
+          collectedBy: operatorName,
+          createdBy: operatorName,
+          creatorUid: adminUser.uid,
+          status: 'OVERRIDE_SUCCESS',
+          months: [month],
+          feeId,
+          remarks: `Status manually set to '${rawStatus}' for ${month} (${feeType}). Reason: ${reason} | Handled by: ${operatorName}`,
+          ledgerPageNo,
+          createdAtIso: nowIso,
+          timestamp: FieldValue.serverTimestamp()
+        });
+
+        if (idemLockRef) {
+          tx.set(idemLockRef, {
+            idempotencyKey: cleanIdempotencyKey,
+            feeId,
+            transactionId: txRef.id,
+            receiptNo: overrideReceiptNo,
+            studentId,
+            actorUid: adminUser.uid,
+            createdAtIso: nowIso,
+            createdAt: FieldValue.serverTimestamp()
+          });
+        }
+
+        return {
+          ok: true,
+          status: 200,
+          feeId,
+          transactionId: txRef.id,
+          receiptNo: overrideReceiptNo,
+          overpaidDiff,
+          dateBS: canonicalDateBS,
+          studentName: String(stuData.fullName || stuData.name || 'Student'),
+          studentClass: String(stuData.class || ''),
+          beforeState: {
+            exists: Boolean(existingFee),
+            status: prevStatus,
+            paidAmount: prevPaid,
+            dueAmount: prevDue,
+            totalFee: Math.round(Number(existingFee?.totalFee || 0))
+          },
+          afterState: {
+            status: rawStatus,
+            paidAmount,
+            dueAmount,
+            totalFee,
+            ledgerPageNo,
+            overrideReceiptNo
+          }
+        };
+      });
+
+      if (!txOutcome.ok) {
+        const fail = txOutcome as any;
+        return res.status(fail.status).json({
+          code: fail.code,
+          error: fail.error,
+          ...(fail.dateBS ? { dateBS: fail.dateBS } : {})
+        });
+      }
+
+      const okRes = txOutcome as any;
+      await recordServerAuditLog({
+        actorUid: adminUser.uid,
+        actorEmail: adminUser.email,
+        actorName: adminUser.userData?.fullName || adminUser.email,
+        actorRole: adminUser.role,
+        adminTier: adminUser.adminTier,
+        targetType: 'studentFees',
+        targetId: okRes.feeId,
+        studentUid: studentId,
+        studentId,
+        studentName: okRes.studentName,
+        academicYear: cleanYear,
+        action: 'MANUAL_OVERRIDE',
+        category: 'financial',
+        previousValue: `Status: ${okRes.beforeState.status} | Paid: NPR ${okRes.beforeState.paidAmount} | Due: NPR ${okRes.beforeState.dueAmount}`,
+        newValue: `Status: ${rawStatus} | Paid: NPR ${paidAmount} | Due: NPR ${dueAmount} | Receipt: ${okRes.receiptNo}`,
+        beforeState: okRes.beforeState,
+        afterState: okRes.afterState,
+        result: 'SUCCESS',
+        reason,
+        includeLedger: true
+      });
+
+      return res.status(200).json({
+        success: true,
+        feeId: okRes.feeId,
+        transactionId: okRes.transactionId,
+        receiptNo: okRes.receiptNo,
+        overpaidDiff: okRes.overpaidDiff,
+        dateBS: okRes.dateBS
+      });
+    } catch (err: any) {
+      console.error('[STUDENT_FEE_OVERRIDE] error:', err);
+      return res.status(500).json({ error: 'Failed to execute server-authoritative manual fee override.' });
+    }
+  });
+
+  // 3j. Phase 10 Step 7 (NEW-05): Server-Authoritative Atomic Remit Bill Generation
+  app.post('/api/fees/remit-bills/generate', rateLimiter(120, 60000), async (req: Request, res: Response) => {
+    try {
+      const adminUser = await requireAdminAuth(req, res);
+      if (!adminUser) return;
+
+      const body = req.body || {};
+      const studentId = String(body.studentId || body.student?.id || '').trim();
+      if (!studentId || studentId.includes('/')) {
+        return res.status(400).json({ code: 'INVALID_STUDENT_ID', error: 'Valid studentId is required.' });
+      }
+
+      const rawYear = String(body.academicYear || '2083').replace(/[^0-9]/g, '');
+      const yearNum = Number(rawYear);
+      if (!/^\d{4}$/.test(rawYear) || yearNum < 2050 || yearNum > 2110) {
+        return res.status(400).json({ code: 'INVALID_ACADEMIC_YEAR', error: `Invalid academicYear "${String(body.academicYear || '')}".` });
+      }
+
+      const nowDate = new Date();
+      const todayBsYMD = formatBSDateYMD(nowDate);
+      const rawDateBS = String(body.dateBS || '').trim();
+      const canonicalDateBS = rawDateBS ? canonicalizeServerBSDateYMD(rawDateBS) : todayBsYMD;
+      if (!isValidCanonicalBSDateYMD(canonicalDateBS)) {
+        return res.status(400).json({ code: 'INVALID_BS_DATE', error: `Invalid BS date "${rawDateBS}".` });
+      }
+      if (todayBsYMD && /^\d{4}-\d{2}-\d{2}$/.test(todayBsYMD) && canonicalDateBS > todayBsYMD) {
+        return res.status(400).json({
+          code: 'FUTURE_DATE_NOT_ALLOWED',
+          error: `Cannot generate remit bill for future BS date ${canonicalDateBS} (today is ${todayBsYMD}).`
+        });
+      }
+
+      const rawMonthsInput: unknown[] = Array.isArray(body.unbilledForStudent)
+        ? body.unbilledForStudent
+        : Array.isArray(body.months)
+          ? body.months
+          : [];
+      if (rawMonthsInput.length === 0) {
+        return res.status(400).json({ code: 'INVALID_MONTHS', error: 'At least one valid Nepali billing month is required.' });
+      }
+
+      const resolvedMonths: Array<{ monthName: string; monthId: string }> = [];
+      const seenMonthNames = new Set<string>();
+      for (const mRaw of rawMonthsInput) {
+        const resolved = resolveCanonicalNepaliMonth(mRaw);
+        if (!resolved) {
+          return res.status(400).json({ code: 'INVALID_MONTH', error: `Invalid Nepali month "${String(mRaw)}".` });
+        }
+        if (!seenMonthNames.has(resolved.monthName)) {
+          seenMonthNames.add(resolved.monthName);
+          resolvedMonths.push({ monthName: resolved.monthName, monthId: resolved.monthId });
+        }
+      }
+
+      const rawCharges: unknown[] = Array.isArray(body.itemizedCharges) ? body.itemizedCharges : [];
+      if (rawCharges.length === 0) {
+        return res.status(400).json({ code: 'INVALID_CHARGES', error: 'At least one itemized charge is required.' });
+      }
+
+      if (body.totalAmount !== undefined && body.totalAmount !== null && !isStrictPositiveWholeNPR(body.totalAmount)) {
+        return res.status(400).json({
+          code: 'INVALID_WHOLE_NPR_INTEGER',
+          error: `Invalid client totalAmount "${String(body.totalAmount)}". All bill totals must be strictly positive whole integer NPR.`
+        });
+      }
+
+      const sanitizedCharges: Array<{
+        name: string;
+        rate: number;
+        multiplier: number;
+        discount: number;
+        total: number;
+        month?: string;
+        frequency?: string;
+      }> = [];
+
+      for (const rawItem of rawCharges) {
+        if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
+          return res.status(400).json({ code: 'INVALID_CHARGES', error: 'Malformed itemized charge entry.' });
+        }
+        const it = rawItem as Record<string, any>;
+        const name = String(it.name || '').trim().slice(0, 140);
+        if (!name) {
+          return res.status(400).json({ code: 'INVALID_CHARGES', error: 'Each itemized charge must have a non-empty name.' });
+        }
+        const rateNum = Number(it.rate);
+        const totalNum = Number(it.total);
+        const discountNum = it.discount === undefined || it.discount === null ? 0 : Number(it.discount);
+        const multNum = it.multiplier === undefined || it.multiplier === null ? (it.months === undefined ? 1 : Number(it.months)) : Number(it.multiplier);
+
+        if (!Number.isSafeInteger(rateNum) || !Number.isSafeInteger(totalNum) || !Number.isSafeInteger(discountNum) || discountNum < 0) {
+          return res.status(400).json({
+            code: 'INVALID_WHOLE_NPR_INTEGER',
+            error: `Charge "${name}" contains non-integer NPR amounts. All fee rates, discounts, and totals must be whole integer NPR.`
+          });
+        }
+        if (!Number.isSafeInteger(multNum) || multNum <= 0 || multNum > 12) {
+          return res.status(400).json({ code: 'INVALID_CHARGES', error: `Invalid month multiplier for charge "${name}".` });
+        }
+        // Only scholarship/concession deduction lines may have negative rate/total
+        const isDeductionLine = /scholarship|concession|discount/i.test(name);
+        if (!isDeductionLine && (rateNum < 0 || totalNum < 0)) {
+          return res.status(400).json({
+            code: 'INVALID_WHOLE_NPR_INTEGER',
+            error: `Charge "${name}" cannot have negative rate or total.`
+          });
+        }
+        // Server recomputes authoritative line total from rate * multiplier - discount
+        const computedLineTotal = isDeductionLine
+          ? (rateNum <= 0 ? rateNum * multNum : -Math.abs(rateNum) * multNum)
+          : Math.max(0, rateNum * multNum - discountNum);
+
+        sanitizedCharges.push({
+          name,
+          rate: rateNum,
+          multiplier: multNum,
+          discount: discountNum,
+          total: computedLineTotal,
+          ...(it.month ? { month: String(it.month).trim().slice(0, 40) } : {}),
+          ...(it.frequency ? { frequency: String(it.frequency).trim().slice(0, 30) } : {})
+        });
+      }
+
+      const rawIdempotencyKey = String(body.idempotencyKey || body.clientRequestId || '').trim();
+      const cleanIdempotencyKey = rawIdempotencyKey ? rawIdempotencyKey.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 80) : '';
+      if (rawIdempotencyKey && !cleanIdempotencyKey) {
+        return res.status(400).json({ code: 'INVALID_IDEMPOTENCY_KEY', error: 'Invalid idempotencyKey format.' });
+      }
+
+      const db = resolveServerDb();
+      const studentRef = db.collection('users').doc(studentId);
+      const closingRef = db.collection('daily_cash_closings').doc(canonicalDateBS);
+      const rawClosingRef = rawDateBS && rawDateBS !== canonicalDateBS ? db.collection('daily_cash_closings').doc(rawDateBS) : null;
+      const seqRef = db.collection('document_sequences').doc(`RMT_${rawYear}`);
+      const idemLockRef = cleanIdempotencyKey ? db.collection('remit_bill_generate_locks').doc(cleanIdempotencyKey) : null;
+
+      // Pre-tx sequence baseline scan ONLY if RMT_{year} sequence doc does not exist yet
+      const seqPreSnap = await seqRef.get();
+      let scannedSeqBaseline = 0;
+      if (!seqPreSnap.exists) {
+        const existingBillsSnap = await db.collection('remitBills').where('academicYear', '==', rawYear).get();
+        existingBillsSnap.docs.forEach((d: any) => {
+          const bNo = String(d.data()?.billNo || '');
+          const m = bNo.match(new RegExp(`^RMT-${rawYear}-(\\d+)$`));
+          if (m) {
+            const n = Number(m[1]);
+            if (n > scannedSeqBaseline) scannedSeqBaseline = n;
+          }
+        });
+      }
+
+      // Pre-read student doc only to determine admissionEventId for lock ref preparation (authoritatively re-read inside tx!)
+      const preStudentSnap = await studentRef.get();
+      if (!preStudentSnap.exists) {
+        return res.status(404).json({ code: 'STUDENT_NOT_FOUND', error: `Student ${studentId} not found.` });
+      }
+      const preStu = preStudentSnap.data() || {};
+      const admissionEventId = String(
+        preStu.admissionEventId || preStu.admissionNumber || preStu.admissionNo || studentId
+      ).trim().replace(/[^A-Za-z0-9_-]/g, '') || studentId;
+
+      const annualLockRef = db.collection('annual_fee_locks').doc(`${rawYear}_${studentId}`);
+      const admissionLockRef = db.collection('admission_fee_locks').doc(admissionEventId);
+
+      const monthLockCandidates = resolvedMonths.map((rm) => ({
+        monthName: rm.monthName,
+        monthId: rm.monthId,
+        canonicalRef: db.collection('billing_month_locks').doc(`${rawYear}_${studentId}_${rm.monthId}`),
+        plainRef: db.collection('billing_month_locks').doc(`${rawYear}_${studentId}_${rm.monthName}`)
+      }));
+
+      const billRef = db.collection('remitBills').doc();
+      const creatorName = String(adminUser.userData?.fullName || adminUser.email || 'Admin Fee Desk').trim();
+      const feeStructureVersion = String(body.feeStructureVersion || `v1_${rawYear}`).trim().slice(0, 60);
+      const feeStructureSnapshotId = body.feeStructureSnapshotId ? String(body.feeStructureSnapshotId).trim().slice(0, 80) : null;
+      const reissuedFromBillNo = body.reissueContext?.fromBillNo ? String(body.reissueContext.fromBillNo).trim().slice(0, 60) : '';
+
+      const txOutcome = await db.runTransaction(async (tx: any) => {
+        // READ PHASE FIRST (strict Firestore ordering)
+        const [
+          studentSnap,
+          closingSnap,
+          rawClosingSnap,
+          seqSnap,
+          idemSnap,
+          annualSnap,
+          admissionSnap,
+          monthCanonicalSnaps,
+          monthPlainSnaps
+        ] = await Promise.all([
+          tx.get(studentRef),
+          tx.get(closingRef),
+          rawClosingRef ? tx.get(rawClosingRef) : Promise.resolve(null),
+          tx.get(seqRef),
+          idemLockRef ? tx.get(idemLockRef) : Promise.resolve(null),
+          tx.get(annualLockRef),
+          tx.get(admissionLockRef),
+          Promise.all(monthLockCandidates.map((c) => tx.get(c.canonicalRef))),
+          Promise.all(monthLockCandidates.map((c) => tx.get(c.plainRef)))
+        ]);
+
+        if (idemSnap && idemSnap.exists) {
+          return {
+            ok: false,
+            status: 409,
+            code: 'DUPLICATE_BILL_GENERATE',
+            error: `Duplicate bill generation request (idempotencyKey "${cleanIdempotencyKey}" already committed).`
+          };
+        }
+
+        if (!studentSnap.exists) {
+          return { ok: false, status: 404, code: 'STUDENT_NOT_FOUND', error: `Student ${studentId} not found.` };
+        }
+        const stuData = studentSnap.data() || {};
+        if (String(stuData.role || '').toLowerCase() !== 'student') {
+          return { ok: false, status: 400, code: 'INVALID_STUDENT_ROLE', error: 'Remit bills may only be generated for student accounts.' };
+        }
+
+        if (
+          (closingSnap.exists && isServerDailyClosingLocked(closingSnap.data())) ||
+          (rawClosingSnap && rawClosingSnap.exists && isServerDailyClosingLocked(rawClosingSnap.data()))
+        ) {
+          return {
+            ok: false,
+            status: 403,
+            code: 'DAILY_CASH_CLOSED',
+            dateBS: canonicalDateBS,
+            error: `Daily cash register for ${canonicalDateBS} is CLOSED/LOCKED. Remit bills cannot be generated on a closed financial day.`
+          };
+        }
+
+        // Filter months against active billing_month_locks (both canonical & legacy plain key)
+        const effectiveMonths: Array<{ monthName: string; monthId: string; canonicalRef: any }> = [];
+        monthLockCandidates.forEach((cand, idx) => {
+          const cSnap = monthCanonicalSnaps[idx];
+          const pSnap = monthPlainSnaps[idx];
+          const isClaimed =
+            (cSnap.exists && String(cSnap.data()?.status || '').toLowerCase() === 'active') ||
+            (pSnap.exists && String(pSnap.data()?.status || '').toLowerCase() === 'active');
+          if (!isClaimed) {
+            effectiveMonths.push({ monthName: cand.monthName, monthId: cand.monthId, canonicalRef: cand.canonicalRef });
+          }
+        });
+
+        const annualClaimed = annualSnap.exists && String(annualSnap.data()?.status || '').toLowerCase() === 'active';
+        const admissionClaimed = admissionSnap.exists && String(admissionSnap.data()?.status || '').toLowerCase() === 'active';
+
+        // Recompute authoritative effective charges strictly from live student scholarship & unblocked locks
+        const requestedMonthCount = Math.max(1, resolvedMonths.length);
+        const effectiveCharges: typeof sanitizedCharges = [];
+
+        for (const item of sanitizedCharges) {
+          const iName = item.name;
+          if (/annual/i.test(iName) && annualClaimed) continue;
+          if (/admission/i.test(iName) && admissionClaimed) continue;
+
+          const isRecurringMonthly = /tuition|transport|computer|academy|sports/i.test(iName);
+          const isScholarshipLine = /scholarship|concession|discount/i.test(iName);
+
+          if (isRecurringMonthly) {
+            if (effectiveMonths.length === 0) continue;
+            const newTotal = item.rate * effectiveMonths.length;
+            const scaledDiscount = Math.round((item.discount * effectiveMonths.length) / requestedMonthCount);
+            effectiveCharges.push({
+              ...item,
+              multiplier: effectiveMonths.length,
+              discount: scaledDiscount,
+              total: Math.max(0, newTotal - scaledDiscount)
+            });
+            continue;
+          }
+
+          if (isScholarshipLine) {
+            if (effectiveMonths.length === 0) continue;
+            // Enforce authoritative server student scholarship cap if student profile specifies scholarshipAmount
+            const stuSchActive = String(stuData.scholarshipStatus || '').trim() === 'Provided';
+            const stuSchCap = stuSchActive ? Math.max(0, Math.round(Number(stuData.scholarshipAmount || 0) || 0)) : 0;
+            const requestedPerMonthDeduction = Math.abs(item.rate);
+            const authoritativePerMonthDeduction = stuSchCap > 0 ? Math.min(requestedPerMonthDeduction, stuSchCap) : 0;
+            if (authoritativePerMonthDeduction > 0) {
+              effectiveCharges.push({
+                ...item,
+                rate: -authoritativePerMonthDeduction,
+                multiplier: effectiveMonths.length,
+                discount: 0,
+                total: -authoritativePerMonthDeduction * effectiveMonths.length
+              });
+            }
+            continue;
+          }
+
+          // One-time / exam / custom charges
+          effectiveCharges.push(item);
+        }
+
+        const effectiveTotalAmount = effectiveCharges.reduce((sum, it) => sum + Math.round(Number(it.total || 0)), 0);
+        if (effectiveCharges.length === 0 || effectiveTotalAmount <= 0 || effectiveMonths.length === 0) {
+          return {
+            ok: false,
+            status: 409,
+            code: 'DUPLICATE_BILLING_LOCK',
+            skipped: true,
+            error: `All requested months/charges for student ${studentId} in ${rawYear} are already claimed by active billing locks (or net total is zero).`
+          };
+        }
+
+        const seqData = seqSnap.exists ? seqSnap.data() || {} : {};
+        const currentLast = Math.max(
+          scannedSeqBaseline,
+          Number(seqData.lastNumber || 0),
+          Number(seqData.lastIssuedSequence || 0)
+        );
+        const nextNum = currentLast + 1;
+        const docSerial = `RMT-${rawYear}-${String(nextNum).padStart(6, '0')}`;
+
+        const nowIso = new Date().toISOString();
+        const studentName = String(stuData.fullName || stuData.name || 'Student').trim();
+        const studentClass = String(stuData.class || '').trim();
+        const permanentStudentId = String(stuData.permanentStudentId || stuData.studentId || '').trim();
+        const rollVal = String(stuData.rollNumber || stuData.rollNo || '').trim();
+        const guardianName = String(stuData.guardianName || '').trim();
+        const regNo = String(body.student?.physicalRegisterNo || stuData.physicalRegisterNo || '').trim();
+        const folioNo = String(body.student?.physicalFolioPageNo || stuData.physicalFolioPageNo || '').trim();
+        const physicalRegisterRef = regNo || folioNo ? `${regNo || 'REG'} / Page ${folioNo || '-'}` : null;
+
+        const coveredMonthNames = effectiveMonths.map((m) => m.monthName);
+        const periodLabel =
+          coveredMonthNames.length === 1
+            ? `${coveredMonthNames[0]} (1 Month)`
+            : `${coveredMonthNames[0]} to ${coveredMonthNames[coveredMonthNames.length - 1]} (${coveredMonthNames.length} Months)`;
+
+        const billPayload: Record<string, any> = {
+          id: billRef.id,
+          billNo: docSerial,
+          studentId,
+          studentUid: studentId,
+          permanentStudentId: permanentStudentId || null,
+          studentName,
+          class: studentClass,
+          billingPeriod: periodLabel,
+          periodMonths: coveredMonthNames.length,
+          coveredMonths: coveredMonthNames,
+          academicYear: rawYear,
+          itemizedCharges: effectiveCharges,
+          feeStructureVersion,
+          feeStructureSnapshotId,
+          chargeSnapshotImmutable: true,
+          physicalRegisterNo: regNo || null,
+          physicalFolioPageNo: folioNo || null,
+          physicalRegisterRef,
+          physicalPostingStatus: 'Pending',
+          totalAmount: effectiveTotalAmount,
+          paidAmount: 0,
+          dueAmount: effectiveTotalAmount,
+          status: 'pending',
+          dateBS: canonicalDateBS,
+          createdAt: canonicalDateBS,
+          createdAtIso: nowIso,
+          createdBy: creatorName,
+          createdByUid: adminUser.uid,
+          updatedAt: FieldValue.serverTimestamp()
+        };
+        if (rollVal) billPayload.studentRoll = rollVal;
+        if (guardianName) billPayload.guardianName = guardianName;
+        if (reissuedFromBillNo) billPayload.reissuedFromBillNo = reissuedFromBillNo;
+
+        // WRITE PHASE (100% atomic)
+        tx.set(seqRef, {
+          lastNumber: nextNum,
+          lastIssuedSequence: nextNum,
+          docType: 'RMT',
+          bsYear: yearNum,
+          academicYear: rawYear,
+          updatedAtIso: nowIso,
+          updatedAt: FieldValue.serverTimestamp()
+        }, { merge: true });
+
+        tx.set(billRef, billPayload);
+
+        if (effectiveCharges.some((it) => /annual/i.test(it.name))) {
+          const annAmt = effectiveCharges.find((it) => /annual/i.test(it.name))?.total || 0;
+          tx.set(annualLockRef, {
+            claimed: true,
+            status: 'active',
+            studentId,
+            academicYear: rawYear,
+            billId: billRef.id,
+            billNo: docSerial,
+            amount: annAmt,
+            claimedAt: nowIso
+          });
+        }
+
+        if (effectiveCharges.some((it) => /admission/i.test(it.name))) {
+          const admAmt = effectiveCharges.find((it) => /admission/i.test(it.name))?.total || 0;
+          tx.set(admissionLockRef, {
+            claimed: true,
+            status: 'active',
+            studentId,
+            admissionEventId,
+            billId: billRef.id,
+            billNo: docSerial,
+            amount: admAmt,
+            claimedAt: nowIso
+          });
+        }
+
+        for (const em of effectiveMonths) {
+          tx.set(em.canonicalRef, {
+            claimed: true,
+            status: 'active',
+            studentId,
+            academicYear: rawYear,
+            monthName: em.monthName,
+            monthId: em.monthId,
+            billId: billRef.id,
+            billNo: docSerial,
+            claimedAt: nowIso
+          });
+        }
+
+        // Deterministic billItems
+        for (const item of effectiveCharges) {
+          const chargeSlug = item.name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'charge';
+          for (const em of effectiveMonths) {
+            const billItemDocId = `${studentId}_${rawYear}_${em.monthId}_${chargeSlug}`;
+            tx.set(db.collection('billItems').doc(billItemDocId), {
+              id: billItemDocId,
+              billId: billRef.id,
+              billNo: docSerial,
+              studentId,
+              academicYear: rawYear,
+              month: em.monthName,
+              monthId: em.monthId,
+              chargeName: item.name,
+              chargeSlug,
+              unitRate: item.rate,
+              amount: item.rate,
+              total: item.total,
+              status: 'active',
+              createdAt: nowIso
+            }, { merge: true });
+          }
+        }
+
+        // Deterministic studentFees
+        for (const item of effectiveCharges) {
+          if (/arrears|outstanding/i.test(item.name) || item.rate < 0) continue;
+          let fType = 'Other Fee';
+          if (/tuition/i.test(item.name)) fType = 'Tuition Fee';
+          else if (/computer/i.test(item.name)) fType = 'Computer Fee';
+          else if (/transport/i.test(item.name)) fType = 'Transportation Fee';
+          else if (/academy|sports/i.test(item.name)) fType = 'Academy Fee';
+          else if (/annual/i.test(item.name)) fType = 'Annual Fee';
+          else if (/admission/i.test(item.name)) fType = 'Admission Fee';
+          else if (/exam/i.test(item.name)) fType = 'Terminal Exam Fee';
+          else fType = item.name;
+
+          if (fType === 'Annual Fee' || fType === 'Admission Fee') {
+            const feeId = `${studentId}_${rawYear}_${fType.replace(/\s+/g, '')}`;
+            const feeAmt = Math.max(0, Math.round(item.total));
+            tx.set(db.collection('studentFees').doc(feeId), {
+              studentId,
+              permanentStudentId: permanentStudentId || null,
+              month: coveredMonthNames[0] || 'Baisakh',
+              academicYear: rawYear,
+              type: fType,
+              totalFee: feeAmt,
+              paidAmount: 0,
+              dueAmount: feeAmt,
+              status: feeAmt <= 0 ? 'paid' : 'due',
+              remitBillId: billRef.id,
+              billNo: docSerial,
+              feeStructureVersion,
+              createdAt: nowIso
+            }, { merge: true });
+          } else {
+            const monthlyRate = Math.max(0, Math.round(item.rate || item.total / effectiveMonths.length));
+            for (const em of effectiveMonths) {
+              const feeId = `${studentId}_${rawYear}_${em.monthName.replace(/\s+/g, '')}_${fType.replace(/\s+/g, '')}`;
+              tx.set(db.collection('studentFees').doc(feeId), {
+                studentId,
+                permanentStudentId: permanentStudentId || null,
+                month: em.monthName,
+                academicYear: rawYear,
+                type: fType,
+                totalFee: monthlyRate,
+                paidAmount: 0,
+                dueAmount: monthlyRate,
+                status: monthlyRate <= 0 ? 'paid' : 'due',
+                remitBillId: billRef.id,
+                billNo: docSerial,
+                feeStructureVersion,
+                createdAt: nowIso
+              }, { merge: true });
+            }
+          }
+        }
+
+        if (idemLockRef) {
+          tx.set(idemLockRef, {
+            idempotencyKey: cleanIdempotencyKey,
+            billId: billRef.id,
+            billNo: docSerial,
+            studentId,
+            academicYear: rawYear,
+            createdAtIso: nowIso,
+            createdAt: FieldValue.serverTimestamp()
+          });
+        }
+
+        return {
+          ok: true,
+          status: 201,
+          result: {
+            success: true,
+            skipped: false,
+            billId: billRef.id,
+            billNo: docSerial,
+            studentId,
+            studentName,
+            studentClass,
+            totalAmount: effectiveTotalAmount,
+            itemizedCharges: effectiveCharges,
+            coveredMonths: coveredMonthNames,
+            ...(reissuedFromBillNo ? { reissuedFromBillNo } : {})
+          }
+        };
+      });
+
+      if (!txOutcome.ok) {
+        const fail = txOutcome as any;
+        return res.status(fail.status).json({
+          success: false,
+          code: fail.code,
+          error: fail.error,
+          ...(fail.skipped !== undefined ? { skipped: fail.skipped } : {}),
+          ...(fail.dateBS ? { dateBS: fail.dateBS } : {})
+        });
+      }
+
+      const generated = (txOutcome as any).result;
+      await recordServerAuditLog({
+        actorUid: adminUser.uid,
+        actorEmail: adminUser.email,
+        actorName: creatorName,
+        actorRole: adminUser.role,
+        adminTier: adminUser.adminTier,
+        targetType: 'remit_bill',
+        targetId: generated.billId,
+        studentUid: studentId,
+        studentId,
+        studentName: generated.studentName,
+        academicYear: rawYear,
+        action: 'BILL_GENERATED',
+        category: 'financial',
+        previousValue: `Unbilled months requested: ${resolvedMonths.map((m) => m.monthName).join(', ')}`,
+        newValue: `Generated Bill #${generated.billNo} | Total: NPR ${generated.totalAmount} | Months: ${generated.coveredMonths.join(', ')}`,
+        afterState: {
+          billId: generated.billId,
+          billNo: generated.billNo,
+          academicYear: rawYear,
+          totalAmount: generated.totalAmount,
+          coveredMonths: generated.coveredMonths,
+          feeStructureVersion
+        },
+        result: 'SUCCESS',
+        reason: `Server-authoritative remit bill generation by ${creatorName}`,
+        includeLedger: true
+      });
+
+      return res.status(201).json(generated);
+    } catch (err: any) {
+      console.error('[REMIT_BILL_GENERATE] error:', err);
+      return res.status(500).json({ error: 'Failed to generate remit bill atomically.' });
+    }
+  });
+
+  // 3k. Phase 10 Step 7 (NEW-05): Server-Authoritative Excess Cash Payment Request Creation
+  app.post('/api/fees/excess-requests/create', rateLimiter(60, 60000), async (req: Request, res: Response) => {
+    try {
+      const adminUser = await requireAdminAuth(req, res);
+      if (!adminUser) return;
+
+      const body = req.body || {};
+      const rawMethod = body.method ?? body.paymentMethod;
+      if (!isCashOnlyMethodAllowed(rawMethod)) {
+        return res.status(400).json({
+          code: 'CASH_ONLY_POLICY_VIOLATION',
+          error: `Method "${String(rawMethod)}" is not allowed. Shikshantar Academy accepts physical cash payments only.`
+        });
+      }
+
+      const studentId = String(body.studentId || body.student?.id || '').trim();
+      if (!studentId || studentId.includes('/')) {
+        return res.status(400).json({ code: 'INVALID_STUDENT_ID', error: 'Valid studentId is required.' });
+      }
+
+      const rawCash = body.cashCollection ?? body.cashTendered;
+      const rawNetPayable = body.netPayable;
+      if (!isStrictPositiveWholeNPR(rawCash) || !isStrictNonNegativeWholeNPR(rawNetPayable)) {
+        return res.status(400).json({
+          code: 'INVALID_WHOLE_NPR_INTEGER',
+          error: 'cashCollection must be a positive whole integer NPR and netPayable must be a non-negative whole integer NPR.'
+        });
+      }
+      const cashCollection = Number(String(rawCash).trim());
+      const netPayable = Number(String(rawNetPayable).trim());
+      if (cashCollection <= netPayable) {
+        return res.status(400).json({
+          code: 'NO_EXCESS_AMOUNT',
+          error: `Excess payment request requires cashCollection (${cashCollection}) > netPayable (${netPayable}).`
+        });
+      }
+      const serverExcessAmount = cashCollection - netPayable;
+
+      const nowDate = new Date();
+      const todayBsYMD = formatBSDateYMD(nowDate);
+      const rawDateBS = String(body.dateBS || '').trim();
+      const canonicalDateBS = rawDateBS ? canonicalizeServerBSDateYMD(rawDateBS) : todayBsYMD;
+      if (!isValidCanonicalBSDateYMD(canonicalDateBS)) {
+        return res.status(400).json({ code: 'INVALID_BS_DATE', error: `Invalid BS date "${rawDateBS}".` });
+      }
+      if (todayBsYMD && /^\d{4}-\d{2}-\d{2}$/.test(todayBsYMD) && canonicalDateBS > todayBsYMD) {
+        return res.status(400).json({
+          code: 'FUTURE_DATE_NOT_ALLOWED',
+          error: `Cannot create excess payment request for future BS date ${canonicalDateBS} (today is ${todayBsYMD}).`
+        });
+      }
+
+      const cleanYear = String(body.academicYear || canonicalDateBS.slice(0, 4)).replace(/[^0-9]/g, '');
+      const yearNum = Number(cleanYear);
+      if (!/^\d{4}$/.test(cleanYear) || yearNum < 2050 || yearNum > 2110) {
+        return res.status(400).json({ code: 'INVALID_ACADEMIC_YEAR', error: `Invalid academicYear "${String(body.academicYear || '')}".` });
+      }
+
+      const rawIdempotencyKey = String(body.idempotencyKey || body.clientRequestId || '').trim();
+      const cleanIdempotencyKey = rawIdempotencyKey ? rawIdempotencyKey.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 80) : '';
+      if (rawIdempotencyKey && !cleanIdempotencyKey) {
+        return res.status(400).json({ code: 'INVALID_IDEMPOTENCY_KEY', error: 'Invalid idempotencyKey format.' });
+      }
+
+      const db = resolveServerDb();
+      const studentRef = db.collection('users').doc(studentId);
+      const closingRef = db.collection('daily_cash_closings').doc(canonicalDateBS);
+      const rawClosingRef = rawDateBS && rawDateBS !== canonicalDateBS ? db.collection('daily_cash_closings').doc(rawDateBS) : null;
+      const seqRef = db.collection('document_sequences').doc(`RCP_${cleanYear}`);
+      const idemLockRef = cleanIdempotencyKey ? db.collection('excess_request_locks').doc(cleanIdempotencyKey) : null;
+      const reqDocRef = db.collection('excess_payment_requests').doc();
+
+      const txOutcome = await db.runTransaction(async (tx: any) => {
+        const [studentSnap, closingSnap, rawClosingSnap, seqSnap, idemSnap] = await Promise.all([
+          tx.get(studentRef),
+          tx.get(closingRef),
+          rawClosingRef ? tx.get(rawClosingRef) : Promise.resolve(null),
+          tx.get(seqRef),
+          idemLockRef ? tx.get(idemLockRef) : Promise.resolve(null)
+        ]);
+
+        if (idemSnap && idemSnap.exists) {
+          return {
+            ok: false,
+            status: 409,
+            code: 'DUPLICATE_EXCESS_REQUEST',
+            error: `Duplicate excess payment request (idempotencyKey "${cleanIdempotencyKey}" already created).`
+          };
+        }
+
+        if (!studentSnap.exists) {
+          return { ok: false, status: 404, code: 'STUDENT_NOT_FOUND', error: `Student ${studentId} not found.` };
+        }
+        const stuData = studentSnap.data() || {};
+        if (String(stuData.role || '').toLowerCase() !== 'student') {
+          return { ok: false, status: 400, code: 'INVALID_STUDENT_ROLE', error: 'Excess payment requests may only target student accounts.' };
+        }
+
+        if (
+          (closingSnap.exists && isServerDailyClosingLocked(closingSnap.data())) ||
+          (rawClosingSnap && rawClosingSnap.exists && isServerDailyClosingLocked(rawClosingSnap.data()))
+        ) {
+          return {
+            ok: false,
+            status: 403,
+            code: 'DAILY_CASH_CLOSED',
+            dateBS: canonicalDateBS,
+            error: `Daily cash register for ${canonicalDateBS} is CLOSED/LOCKED. Excess payment requests cannot be submitted on a closed day.`
+          };
+        }
+
+        const nowIso = new Date().toISOString();
+        let receiptNoDraft = String(body.receiptNo || '').trim().slice(0, 60);
+        if (!receiptNoDraft) {
+          const seqData = seqSnap.exists ? seqSnap.data() || {} : {};
+          const nextNum = Math.max(Number(seqData.lastNumber || 0), Number(seqData.lastIssuedSequence || 0)) + 1;
+          receiptNoDraft = `RCP-${cleanYear}-${String(nextNum).padStart(6, '0')}`;
+          tx.set(seqRef, {
+            docType: 'RCP',
+            bsYear: yearNum,
+            academicYear: cleanYear,
+            lastNumber: nextNum,
+            lastIssuedSequence: nextNum,
+            updatedAtIso: nowIso,
+            updatedAt: FieldValue.serverTimestamp()
+          }, { merge: true });
+        }
+
+        // Sanitize paymentParams: NEVER persist client-forged student.fees array
+        const rawPaymentParams = body.paymentParams && typeof body.paymentParams === 'object' ? { ...body.paymentParams } : {};
+        if (rawPaymentParams.student && typeof rawPaymentParams.student === 'object') {
+          const { fees: _strippedFees, ...safeStudent } = rawPaymentParams.student;
+          rawPaymentParams.student = {
+            ...safeStudent,
+            id: studentId,
+            name: String(stuData.fullName || stuData.name || 'Student'),
+            fullName: String(stuData.fullName || stuData.name || 'Student'),
+            class: String(stuData.class || ''),
+            rollNumber: String(stuData.rollNumber || stuData.rollNo || '-')
+          };
+        } else {
+          rawPaymentParams.student = {
+            id: studentId,
+            name: String(stuData.fullName || stuData.name || 'Student'),
+            fullName: String(stuData.fullName || stuData.name || 'Student'),
+            class: String(stuData.class || ''),
+            rollNumber: String(stuData.rollNumber || stuData.rollNo || '-')
+          };
+        }
+        rawPaymentParams.receiptNo = receiptNoDraft;
+        rawPaymentParams.cashCollection = cashCollection;
+        rawPaymentParams.cashTendered = cashCollection;
+        rawPaymentParams.netPayable = netPayable;
+
+        const cashierName = String(adminUser.userData?.fullName || adminUser.email || 'Admin Fee Desk').trim();
+        const reqRecord = {
+          id: reqDocRef.id,
+          receiptNoDraft,
+          studentId,
+          permanentStudentId: String(stuData.permanentStudentId || stuData.studentId || '').trim() || null,
+          studentName: String(stuData.fullName || stuData.name || 'Student'),
+          class: String(stuData.class || ''),
+          rollNumber: String(stuData.rollNumber || stuData.rollNo || '-'),
+          academicYear: `${cleanYear} BS`,
+          netPayable,
+          cashCollection,
+          excessAmount: serverExcessAmount,
+          cashierId: adminUser.uid,
+          cashierName,
+          paymentParams: rawPaymentParams,
+          status: 'PENDING_ADMIN_DECISION',
+          dateBS: canonicalDateBS,
+          createdAt: nowIso,
+          createdAtBS: canonicalDateBS,
+          timestamp: FieldValue.serverTimestamp()
+        };
+
+        tx.set(reqDocRef, reqRecord);
+        if (idemLockRef) {
+          tx.set(idemLockRef, {
+            idempotencyKey: cleanIdempotencyKey,
+            requestId: reqDocRef.id,
+            receiptNoDraft,
+            studentId,
+            createdAtIso: nowIso,
+            createdAt: FieldValue.serverTimestamp()
+          });
+        }
+
+        return { ok: true, status: 201, requestId: reqDocRef.id, receiptNoDraft, excessAmount: serverExcessAmount, studentName: reqRecord.studentName };
+      });
+
+      if (!txOutcome.ok) {
+        const fail = txOutcome as any;
+        return res.status(fail.status).json({
+          code: fail.code,
+          error: fail.error,
+          ...(fail.dateBS ? { dateBS: fail.dateBS } : {})
+        });
+      }
+
+      const okRes = txOutcome as any;
+      await recordServerAuditLog({
+        actorUid: adminUser.uid,
+        actorEmail: adminUser.email,
+        actorName: adminUser.userData?.fullName || adminUser.email,
+        actorRole: adminUser.role,
+        adminTier: adminUser.adminTier,
+        targetType: 'excess_payment_request',
+        targetId: okRes.requestId,
+        studentUid: studentId,
+        studentId,
+        studentName: okRes.studentName,
+        academicYear: cleanYear,
+        action: 'EXCESS_PAYMENT_REQUEST_CREATED',
+        category: 'financial',
+        newValue: `Pending excess NPR ${serverExcessAmount} (Cash NPR ${cashCollection}, Net Payable NPR ${netPayable}, Draft ${okRes.receiptNoDraft})`,
+        result: 'SUCCESS',
+        reason: String(body.remarks || 'Excess cash collection submitted for administrative decision').slice(0, 300),
+        includeLedger: true
+      });
+
+      return res.status(201).json({
+        success: true,
+        requestId: okRes.requestId,
+        receiptNoDraft: okRes.receiptNoDraft,
+        excessAmount: serverExcessAmount,
+        dateBS: canonicalDateBS
+      });
+    } catch (err: any) {
+      console.error('[EXCESS_REQUEST_CREATE] error:', err);
+      return res.status(500).json({ error: 'Failed to create excess payment request.' });
+    }
+  });
+
+  // 3l. Phase 10 Step 7 (NEW-05): Server-Authoritative Excess Payment Request Decision
+  app.post('/api/fees/excess-requests/decide', rateLimiter(60, 60000), async (req: Request, res: Response) => {
+    try {
+      const adminUser = await requireAdminAuth(req, res);
+      if (!adminUser) return;
+
+      const body = req.body || {};
+      const requestId = String(body.requestId || '').trim();
+      const decision = String(body.decision || '').trim().toUpperCase();
+      const completedTransactionId = String(body.completedTransactionId || '').trim();
+      const remarks = String(body.remarks || '').trim().slice(0, 400);
+      const approvalRequestId = String(body.approvalRequestId || '').trim();
+      const approvalToken = String(body.approvalToken || '').trim();
+
+      if (!requestId || requestId.includes('/')) {
+        return res.status(400).json({ code: 'INVALID_REQUEST_ID', error: 'Valid requestId is required.' });
+      }
+      if (decision !== 'ADVANCE' && decision !== 'RETURN') {
+        return res.status(400).json({ code: 'INVALID_DECISION', error: `Invalid excess decision "${decision}". Expected ADVANCE or RETURN.` });
+      }
+      if (!completedTransactionId || completedTransactionId.includes('/')) {
+        return res.status(400).json({
+          code: 'TRANSACTION_REQUIRED',
+          error: 'completedTransactionId from server-authoritative /api/fees/payments/execute-cash is required.'
+        });
+      }
+      if (approvalRequestId && approvalRequestId.includes('/')) {
+        return res.status(400).json({ code: 'INVALID_APPROVAL_REQUEST_ID', error: 'Invalid approvalRequestId format.' });
+      }
+
+      const nowDate = new Date();
+      const todayBsYMD = formatBSDateYMD(nowDate);
+      const rawDateBS = String(body.dateBS || '').trim();
+      const canonicalDateBS = rawDateBS ? canonicalizeServerBSDateYMD(rawDateBS) : todayBsYMD;
+      if (!isValidCanonicalBSDateYMD(canonicalDateBS)) {
+        return res.status(400).json({ code: 'INVALID_BS_DATE', error: `Invalid BS date "${rawDateBS}".` });
+      }
+      if (todayBsYMD && /^\d{4}-\d{2}-\d{2}$/.test(todayBsYMD) && canonicalDateBS > todayBsYMD) {
+        return res.status(400).json({
+          code: 'FUTURE_DATE_NOT_ALLOWED',
+          error: `Cannot finalize excess decision for future BS date ${canonicalDateBS} (today is ${todayBsYMD}).`
+        });
+      }
+
+      const rawIdempotencyKey = String(body.idempotencyKey || body.clientRequestId || '').trim();
+      const cleanIdempotencyKey = rawIdempotencyKey ? rawIdempotencyKey.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 80) : '';
+      if (rawIdempotencyKey && !cleanIdempotencyKey) {
+        return res.status(400).json({ code: 'INVALID_IDEMPOTENCY_KEY', error: 'Invalid idempotencyKey format.' });
+      }
+
+      const db = resolveServerDb();
+      const excessReqRef = db.collection('excess_payment_requests').doc(requestId);
+      const completedTxRef = db.collection('transactions').doc(completedTransactionId);
+      const closingRef = db.collection('daily_cash_closings').doc(canonicalDateBS);
+      const rawClosingRef = rawDateBS && rawDateBS !== canonicalDateBS ? db.collection('daily_cash_closings').doc(rawDateBS) : null;
+      const approvalRef = approvalRequestId ? db.collection('fee_approval_requests').doc(approvalRequestId) : null;
+      const idemLockRef = cleanIdempotencyKey ? db.collection('excess_decision_locks').doc(cleanIdempotencyKey) : null;
+
+      const txOutcome = await db.runTransaction(async (tx: any) => {
+        const [excessSnap, completedTxSnap, closingSnap, rawClosingSnap, approvalSnap, idemSnap] = await Promise.all([
+          tx.get(excessReqRef),
+          tx.get(completedTxRef),
+          tx.get(closingRef),
+          rawClosingRef ? tx.get(rawClosingRef) : Promise.resolve(null),
+          approvalRef ? tx.get(approvalRef) : Promise.resolve(null),
+          idemLockRef ? tx.get(idemLockRef) : Promise.resolve(null)
+        ]);
+
+        if (idemSnap && idemSnap.exists) {
+          return {
+            ok: false,
+            status: 409,
+            code: 'DUPLICATE_DECISION',
+            error: `Duplicate excess decision request (idempotencyKey "${cleanIdempotencyKey}" already processed).`
+          };
+        }
+
+        if (!excessSnap.exists) {
+          return { ok: false, status: 404, code: 'EXCESS_REQUEST_NOT_FOUND', error: `Excess payment request ${requestId} not found.` };
+        }
+        const excessData = excessSnap.data() || {};
+        if (String(excessData.status || '').toUpperCase() !== 'PENDING_ADMIN_DECISION') {
+          return {
+            ok: false,
+            status: 409,
+            code: 'ALREADY_DECIDED',
+            error: `Excess payment request ${requestId} is already in status "${excessData.status}".`
+          };
+        }
+
+        if (
+          (closingSnap.exists && isServerDailyClosingLocked(closingSnap.data())) ||
+          (rawClosingSnap && rawClosingSnap.exists && isServerDailyClosingLocked(rawClosingSnap.data()))
+        ) {
+          return {
+            ok: false,
+            status: 403,
+            code: 'DAILY_CASH_CLOSED',
+            dateBS: canonicalDateBS,
+            error: `Daily cash register for ${canonicalDateBS} is CLOSED/LOCKED.`
+          };
+        }
+
+        if (!completedTxSnap.exists) {
+          return {
+            ok: false,
+            status: 404,
+            code: 'TRANSACTION_NOT_FOUND',
+            error: `Linked completed transaction ${completedTransactionId} not found.`
+          };
+        }
+        const txData = completedTxSnap.data() || {};
+        const authStudentId = String(excessData.studentId || '').trim();
+        if (String(txData.studentId || '').trim() !== authStudentId) {
+          return {
+            ok: false,
+            status: 403,
+            code: 'STUDENT_MISMATCH',
+            error: `Transaction ${completedTransactionId} does not belong to excess request student ${authStudentId}.`
+          };
+        }
+        const txSt = String(txData.status || '').toUpperCase();
+        if (['CANCELLED', 'REFUNDED', 'VOID', 'VOIDED'].includes(txSt)) {
+          return {
+            ok: false,
+            status: 409,
+            code: 'TRANSACTION_INVALID_STATE',
+            error: `Linked transaction ${completedTransactionId} is in invalid state "${txSt}".`
+          };
+        }
+
+        const authoritativeExcessAmount = Math.max(0, Math.round(Number(excessData.excessAmount || 0)));
+        const hasTokenCredentials = Boolean(approvalRequestId || approvalToken);
+        const requiresTokenValidation = adminUser.adminTier !== 'primary' || hasTokenCredentials;
+        if (requiresTokenValidation) {
+          if (!approvalRef || !approvalToken) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'PRIMARY_APPROVAL_REQUIRED',
+              suggestedTargetId: requestId,
+              studentId: authStudentId,
+              amount: authoritativeExcessAmount,
+              error: 'Only Primary Admin (or an Admin with a bound single-use EXCESS_PAYMENT_DECISION approval token) may finalize excess payment decisions.'
+            };
+          }
+          if (!approvalSnap || !approvalSnap.exists) {
+            return { ok: false, status: 404, code: 'APPROVAL_NOT_FOUND', error: 'Primary Admin approval request not found.' };
+          }
+          const rec = approvalSnap.data() as any;
+          if (String(rec.operationType || '').trim().toUpperCase() !== 'EXCESS_PAYMENT_DECISION') {
+            return {
+              ok: false,
+              status: 403,
+              code: 'OPERATION_MISMATCH',
+              error: `Approval token operationType "${rec.operationType}" cannot authorize an excess payment decision.`
+            };
+          }
+          const recExtra = rec.extra && typeof rec.extra === 'object' && !Array.isArray(rec.extra) ? rec.extra : {};
+          if (String(recExtra.decision || '').trim().toUpperCase() !== decision) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'PAYLOAD_TAMPERED',
+              error: `Approval token decision "${String(recExtra.decision || '')}" does not match "${decision}".`
+            };
+          }
+          const expectedHash = computeServerApprovalPayloadHash({
+            operationType: 'EXCESS_PAYMENT_DECISION',
+            studentId: authStudentId,
+            amount: authoritativeExcessAmount,
+            targetId: requestId,
+            extra: recExtra
+          });
+          const check = validateBoundApprovalConsumption({
+            record: rec,
+            rawToken: approvalToken,
+            operationType: 'EXCESS_PAYMENT_DECISION',
+            studentId: authStudentId,
+            amount: authoritativeExcessAmount,
+            targetId: requestId,
+            payloadHash: expectedHash,
+            extra: recExtra,
+            nowMs: Date.now()
+          });
+          if (!check.valid) {
+            if (check.code === 'EXPIRED' && String(rec.status || '').toUpperCase() === 'APPROVED') {
+              tx.set(approvalRef, { status: 'EXPIRED', updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+            }
+            return { ok: false, status: 403, code: check.code, error: check.error || 'Primary Admin approval token rejected.' };
+          }
+          const nowMs = Date.now();
+          tx.set(approvalRef, {
+            status: 'CONSUMED',
+            consumedAtMs: nowMs,
+            consumedAtIso: new Date(nowMs).toISOString(),
+            consumedByUid: adminUser.uid,
+            consumedByEmail: adminUser.email,
+            updatedAt: FieldValue.serverTimestamp()
+          }, { merge: true });
+        }
+
+        const nowIso = new Date().toISOString();
+        const adminName = String(adminUser.userData?.fullName || adminUser.email || 'Admin').trim();
+        const nextStatus = decision === 'ADVANCE' ? 'APPROVED_AS_ADVANCE' : 'APPROVED_FOR_RETURN';
+
+        tx.set(excessReqRef, {
+          status: nextStatus,
+          decision,
+          decisionBy: adminName,
+          decisionUid: adminUser.uid,
+          decisionRemarks: remarks || 'Admin decision executed',
+          decisionAt: nowIso,
+          decisionDateBS: canonicalDateBS,
+          completedTransactionId,
+          approvalRequestId: requiresTokenValidation ? approvalRequestId : '',
+          updatedAt: FieldValue.serverTimestamp()
+        }, { merge: true });
+
+        if (idemLockRef) {
+          tx.set(idemLockRef, {
+            idempotencyKey: cleanIdempotencyKey,
+            requestId,
+            decision: nextStatus,
+            completedTransactionId,
+            actorUid: adminUser.uid,
+            createdAtIso: nowIso,
+            createdAt: FieldValue.serverTimestamp()
+          });
+        }
+
+        return {
+          ok: true,
+          status: 200,
+          requestId,
+          nextStatus,
+          completedTransactionId,
+          studentId: authStudentId,
+          studentName: String(excessData.studentName || ''),
+          excessAmount: authoritativeExcessAmount,
+          receiptNo: String(txData.receipt || txData.receiptNo || excessData.receiptNoDraft || '')
+        };
+      });
+
+      if (!txOutcome.ok) {
+        const fail = txOutcome as any;
+        return res.status(fail.status).json({
+          code: fail.code,
+          error: fail.error,
+          ...(fail.suggestedTargetId ? { suggestedTargetId: fail.suggestedTargetId } : {}),
+          ...(fail.studentId ? { studentId: fail.studentId } : {}),
+          ...(fail.amount !== undefined ? { amount: fail.amount } : {}),
+          ...(fail.dateBS ? { dateBS: fail.dateBS } : {})
+        });
+      }
+
+      const okRes = txOutcome as any;
+      await recordServerAuditLog({
+        actorUid: adminUser.uid,
+        actorEmail: adminUser.email,
+        actorName: adminUser.userData?.fullName || adminUser.email,
+        actorRole: adminUser.role,
+        adminTier: adminUser.adminTier,
+        targetType: 'excess_payment_request',
+        targetId: requestId,
+        studentUid: okRes.studentId,
+        studentId: okRes.studentId,
+        studentName: okRes.studentName,
+        action: decision === 'ADVANCE' ? 'EXCESS_APPROVED_ADVANCE' : 'EXCESS_APPROVED_RETURN',
+        category: 'financial',
+        previousValue: `PENDING_ADMIN_DECISION (Excess NPR ${okRes.excessAmount})`,
+        newValue: `${okRes.nextStatus} | Linked Tx: ${completedTransactionId} (${okRes.receiptNo})`,
+        result: 'SUCCESS',
+        reason: remarks || 'Server-verified excess payment decision',
+        includeLedger: true
+      });
+
+      return res.status(200).json({
+        success: true,
+        requestId,
+        status: okRes.nextStatus,
+        completedTransactionId
+      });
+    } catch (err: any) {
+      console.error('[EXCESS_REQUEST_DECIDE] error:', err);
+      return res.status(500).json({ error: 'Failed to finalize excess payment decision.' });
+    }
+  });
+
+  // 3m. Phase 10 Step 7 (NEW-05): Server-Authoritative Student Fee Bulk Levy & Initial Admission Fee Seeding
+  app.post('/api/fees/student-fees/levy', rateLimiter(30, 60000), async (req: Request, res: Response) => {
+    try {
+      const adminUser = await requireAdminAuth(req, res);
+      if (!adminUser) return;
+
+      const body = req.body || {};
+      const mode = String(body.mode || 'bulk_levy').trim().toLowerCase();
+
+      const nowDate = new Date();
+      const todayBsYMD = formatBSDateYMD(nowDate);
+      const rawDateBS = String(body.dateBS || '').trim();
+      const canonicalDateBS = rawDateBS ? canonicalizeServerBSDateYMD(rawDateBS) : todayBsYMD;
+      if (!isValidCanonicalBSDateYMD(canonicalDateBS)) {
+        return res.status(400).json({ code: 'INVALID_BS_DATE', error: `Invalid BS date "${rawDateBS}".` });
+      }
+      if (todayBsYMD && /^\d{4}-\d{2}-\d{2}$/.test(todayBsYMD) && canonicalDateBS > todayBsYMD) {
+        return res.status(400).json({
+          code: 'FUTURE_DATE_NOT_ALLOWED',
+          error: `Cannot post student fee levy for future BS date ${canonicalDateBS} (today is ${todayBsYMD}).`
+        });
+      }
+
+      const defaultYear = canonicalDateBS.slice(0, 4);
+      const cleanYear = String(body.academicYear || defaultYear).replace(/[^0-9]/g, '');
+      const yearNum = Number(cleanYear);
+      if (!/^\d{4}$/.test(cleanYear) || yearNum < 2050 || yearNum > 2110) {
+        return res.status(400).json({ code: 'INVALID_ACADEMIC_YEAR', error: `Invalid academicYear "${String(body.academicYear || '')}".` });
+      }
+
+      const rawIdempotencyKey = String(body.idempotencyKey || body.clientRequestId || '').trim();
+      const cleanIdempotencyKey = rawIdempotencyKey ? rawIdempotencyKey.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 80) : '';
+      if (rawIdempotencyKey && !cleanIdempotencyKey) {
+        return res.status(400).json({ code: 'INVALID_IDEMPOTENCY_KEY', error: 'Invalid idempotencyKey format.' });
+      }
+
+      const db = resolveServerDb();
+      const feeStructRef = db.collection('settings').doc('fee_structure');
+      const closingRef = db.collection('daily_cash_closings').doc(canonicalDateBS);
+      const rawClosingRef = rawDateBS && rawDateBS !== canonicalDateBS ? db.collection('daily_cash_closings').doc(rawDateBS) : null;
+      const idemLockRef = cleanIdempotencyKey ? db.collection('fee_levy_locks').doc(cleanIdempotencyKey) : null;
+
+      // Mode A: Initial Admission & Baisakh fee seeding (used after server student creation in UserApprovals.tsx)
+      if (mode === 'initial_admission_seed') {
+        const studentId = String(body.studentId || '').trim();
+        if (!studentId || studentId.includes('/')) {
+          return res.status(400).json({ code: 'INVALID_STUDENT_ID', error: 'Valid studentId is required.' });
+        }
+
+        const studentRef = db.collection('users').doc(studentId);
+        const admFeeRef = db.collection('studentFees').doc(`${studentId}_Admission`);
+        const baiFeeRef = db.collection('studentFees').doc(`${studentId}_Baisakh`);
+
+        const seedOutcome = await db.runTransaction(async (tx: any) => {
+          const [stuSnap, fsSnap, admSnap, baiSnap, closingSnap, rawClosingSnap, idemSnap] = await Promise.all([
+            tx.get(studentRef),
+            tx.get(feeStructRef),
+            tx.get(admFeeRef),
+            tx.get(baiFeeRef),
+            tx.get(closingRef),
+            rawClosingRef ? tx.get(rawClosingRef) : Promise.resolve(null),
+            idemLockRef ? tx.get(idemLockRef) : Promise.resolve(null)
+          ]);
+
+          if (idemSnap && idemSnap.exists) {
+            return { ok: false, status: 409, code: 'DUPLICATE_LEVY', error: `Duplicate seed request "${cleanIdempotencyKey}".` };
+          }
+          if (!stuSnap.exists) {
+            return { ok: false, status: 404, code: 'STUDENT_NOT_FOUND', error: `Student ${studentId} not found.` };
+          }
+          const stuData = stuSnap.data() || {};
+          if (String(stuData.role || '').toLowerCase() !== 'student') {
+            return { ok: false, status: 400, code: 'INVALID_STUDENT_ROLE', error: 'Initial fees may only be seeded for student accounts.' };
+          }
+          if (
+            (closingSnap.exists && isServerDailyClosingLocked(closingSnap.data())) ||
+            (rawClosingSnap && rawClosingSnap.exists && isServerDailyClosingLocked(rawClosingSnap.data()))
+          ) {
+            return { ok: false, status: 403, code: 'DAILY_CASH_CLOSED', dateBS: canonicalDateBS, error: `Daily cash register for ${canonicalDateBS} is CLOSED/LOCKED.` };
+          }
+
+          const rows = computeInitialStudentFeeRows({
+            studentUid: studentId,
+            studentData: stuData,
+            feeStructureData: fsSnap.exists ? fsSnap.data() || null : null,
+            academicYear: cleanYear
+          });
+
+          const createdIds: string[] = [];
+          for (const row of rows) {
+            const existsAlready = row.docId === `${studentId}_Admission` ? admSnap.exists : baiSnap.exists;
+            if (!existsAlready) {
+              const targetRef = row.docId === `${studentId}_Admission` ? admFeeRef : baiFeeRef;
+              tx.set(targetRef, {
+                ...row.payload,
+                seededByUid: adminUser.uid,
+                updatedAt: FieldValue.serverTimestamp()
+              });
+              createdIds.push(row.docId);
+            }
+          }
+
+          if (idemLockRef) {
+            tx.set(idemLockRef, {
+              idempotencyKey: cleanIdempotencyKey,
+              mode: 'initial_admission_seed',
+              studentId,
+              createdIds,
+              createdAtIso: new Date().toISOString(),
+              createdAt: FieldValue.serverTimestamp()
+            });
+          }
+
+          return { ok: true, status: 201, studentName: String(stuData.fullName || stuData.name || ''), createdIds };
+        });
+
+        if (!seedOutcome.ok) {
+          const fail = seedOutcome as any;
+          return res.status(fail.status).json({ code: fail.code, error: fail.error });
+        }
+
+        const okSeed = seedOutcome as any;
+        await recordServerAuditLog({
+          actorUid: adminUser.uid,
+          actorEmail: adminUser.email,
+          actorName: adminUser.userData?.fullName || adminUser.email,
+          actorRole: adminUser.role,
+          adminTier: adminUser.adminTier,
+          targetType: 'studentFees',
+          targetId: studentId,
+          studentUid: studentId,
+          studentId,
+          studentName: okSeed.studentName,
+          academicYear: cleanYear,
+          action: 'INITIAL_STUDENT_FEES_SEEDED',
+          category: 'financial',
+          newValue: `Seeded ${okSeed.createdIds.length} initial fee row(s): ${okSeed.createdIds.join(', ') || 'already existed'}`,
+          result: 'SUCCESS',
+          reason: 'Server-authoritative initial admission/tuition fee creation',
+          includeLedger: true
+        });
+
+        return res.status(201).json({ success: true, studentId, createdIds: okSeed.createdIds });
+      }
+
+      // Mode B: Bulk Levy Surcharge (Primary Admin OR bound single-use FEE_STRUCTURE_UPDATE token)
+      const levyLabel = String(body.levyLabel || '').trim().slice(0, 100);
+      if (levyLabel.length < 2 || /^(tuition|scholarship|__proto__|constructor|prototype)$/i.test(levyLabel)) {
+        return res.status(400).json({ code: 'INVALID_LEVY_LABEL', error: 'Valid non-reserved levyLabel (2–100 chars) is required.' });
+      }
+      if (!isStrictPositiveWholeNPR(body.levyAmount)) {
+        return res.status(400).json({
+          code: 'INVALID_WHOLE_NPR_INTEGER',
+          error: `Invalid levyAmount "${String(body.levyAmount)}". Levy amount must be a strictly positive whole integer NPR.`
+        });
+      }
+      const levyAmount = Number(String(body.levyAmount).trim());
+      const levyClass = String(body.levyClass || 'All').trim().slice(0, 60) || 'All';
+      const resolvedLevyMonth = resolveCanonicalNepaliMonth(body.levyMonth);
+      if (!resolvedLevyMonth) {
+        return res.status(400).json({ code: 'INVALID_MONTH', error: `Invalid Nepali month "${String(body.levyMonth || '')}".` });
+      }
+      const levyMonth = resolvedLevyMonth.monthName;
+
+      const approvalRequestId = String(body.approvalRequestId || '').trim();
+      const approvalToken = String(body.approvalToken || '').trim();
+      if (approvalRequestId && approvalRequestId.includes('/')) {
+        return res.status(400).json({ code: 'INVALID_APPROVAL_REQUEST_ID', error: 'Invalid approvalRequestId format.' });
+      }
+
+      const cleanClassSlug = levyClass.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 40) || 'All';
+      const levyTargetId = `LEVY_${cleanYear}_${levyMonth}_${cleanClassSlug}`;
+      const liveLevyPayloadHash = computeCanonicalStep7Hash({
+        academicYear: cleanYear,
+        levyClass,
+        levyMonth,
+        levyLabel,
+        levyAmount
+      });
+
+      // Pre-tx query target student UIDs (re-read authoritatively inside transaction before writes)
+      const targetStudentsQuery =
+        levyClass === 'All'
+          ? db.collection('users').where('role', '==', 'student')
+          : db.collection('users').where('role', '==', 'student').where('class', '==', levyClass);
+      const targetSnap = await targetStudentsQuery.get();
+      const targetStudentIds = targetSnap.docs.map((d: any) => d.id).sort();
+      if (targetStudentIds.length === 0) {
+        return res.status(404).json({
+          code: 'NO_TARGET_STUDENTS',
+          error: `No students found in the selected Class category "${levyClass}".`
+        });
+      }
+
+      const approvalRef = approvalRequestId ? db.collection('fee_approval_requests').doc(approvalRequestId) : null;
+
+      const levyOutcome = await db.runTransaction(async (tx: any) => {
+        // READ PHASE FIRST (all docs read inside transaction before any mutation)
+        const [closingSnap, rawClosingSnap, fsSnap, approvalSnap, idemSnap, stuSnaps, feeSnaps] = await Promise.all([
+          tx.get(closingRef),
+          rawClosingRef ? tx.get(rawClosingRef) : Promise.resolve(null),
+          tx.get(feeStructRef),
+          approvalRef ? tx.get(approvalRef) : Promise.resolve(null),
+          idemLockRef ? tx.get(idemLockRef) : Promise.resolve(null),
+          Promise.all(targetStudentIds.map((sid: string) => tx.get(db.collection('users').doc(sid)))),
+          Promise.all(targetStudentIds.map((sid: string) => tx.get(db.collection('studentFees').doc(`${sid}_${cleanYear}_${levyMonth}`))))
+        ]);
+
+        if (idemSnap && idemSnap.exists) {
+          return {
+            ok: false,
+            status: 409,
+            code: 'DUPLICATE_LEVY',
+            error: `Duplicate bulk levy request (idempotencyKey "${cleanIdempotencyKey}" already applied).`
+          };
+        }
+
+        if (
+          (closingSnap.exists && isServerDailyClosingLocked(closingSnap.data())) ||
+          (rawClosingSnap && rawClosingSnap.exists && isServerDailyClosingLocked(rawClosingSnap.data()))
+        ) {
+          return {
+            ok: false,
+            status: 403,
+            code: 'DAILY_CASH_CLOSED',
+            dateBS: canonicalDateBS,
+            error: `Daily cash register for ${canonicalDateBS} is CLOSED/LOCKED. Bulk levies cannot be posted on a closed day.`
+          };
+        }
+
+        const hasTokenCredentials = Boolean(approvalRequestId || approvalToken);
+        const requiresTokenValidation = adminUser.adminTier !== 'primary' || hasTokenCredentials;
+        if (requiresTokenValidation) {
+          if (!approvalRef || !approvalToken) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'PRIMARY_APPROVAL_REQUIRED',
+              suggestedTargetId: levyTargetId,
+              levyPayloadHash: liveLevyPayloadHash,
+              academicYear: cleanYear,
+              levyMonth,
+              levyClass,
+              levyAmount,
+              error: 'Only Primary Admin (or an Admin with a bound single-use FEE_STRUCTURE_UPDATE approval token) may apply bulk fee levies.'
+            };
+          }
+          if (!approvalSnap || !approvalSnap.exists) {
+            return { ok: false, status: 404, code: 'APPROVAL_NOT_FOUND', error: 'Primary Admin approval request not found.' };
+          }
+          const rec = approvalSnap.data() as any;
+          if (String(rec.operationType || '').trim().toUpperCase() !== 'FEE_STRUCTURE_UPDATE') {
+            return {
+              ok: false,
+              status: 403,
+              code: 'OPERATION_MISMATCH',
+              error: `Approval token operationType "${rec.operationType}" cannot authorize a bulk fee levy. Exact FEE_STRUCTURE_UPDATE approval is required.`
+            };
+          }
+          if (String(rec.studentId || '').trim() !== '') {
+            return { ok: false, status: 403, code: 'STUDENT_MISMATCH', error: 'Bulk levy approval token cannot be bound to a single student.' };
+          }
+          if (Math.round(Number(rec.amount || 0)) !== levyAmount) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'AMOUNT_MISMATCH',
+              error: `Approval token amount (${Math.round(Number(rec.amount || 0))}) does not match levyAmount (${levyAmount}).`
+            };
+          }
+          if (String(rec.targetId || '').trim() !== levyTargetId) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'TARGET_MISMATCH',
+              suggestedTargetId: levyTargetId,
+              levyPayloadHash: liveLevyPayloadHash,
+              error: `Approval token targetId "${String(rec.targetId || '')}" does not match "${levyTargetId}".`
+            };
+          }
+          const recExtra = rec.extra && typeof rec.extra === 'object' && !Array.isArray(rec.extra) ? rec.extra : {};
+          const boundLevyHash = typeof recExtra.levyPayloadHash === 'string' ? recExtra.levyPayloadHash.trim() : '';
+          if (!boundLevyHash || boundLevyHash !== liveLevyPayloadHash) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'PAYLOAD_TAMPERED',
+              suggestedTargetId: levyTargetId,
+              levyPayloadHash: liveLevyPayloadHash,
+              error: 'Bulk levy approval payload hash mismatch. Levy parameters differ from the Primary Admin approved payload.'
+            };
+          }
+          const expectedHash = computeServerApprovalPayloadHash({
+            operationType: 'FEE_STRUCTURE_UPDATE',
+            studentId: '',
+            amount: levyAmount,
+            targetId: levyTargetId,
+            extra: recExtra
+          });
+          const check = validateBoundApprovalConsumption({
+            record: rec,
+            rawToken: approvalToken,
+            operationType: 'FEE_STRUCTURE_UPDATE',
+            studentId: '',
+            amount: levyAmount,
+            targetId: levyTargetId,
+            payloadHash: expectedHash,
+            extra: recExtra,
+            nowMs: Date.now()
+          });
+          if (!check.valid) {
+            if (check.code === 'EXPIRED' && String(rec.status || '').toUpperCase() === 'APPROVED') {
+              tx.set(approvalRef, { status: 'EXPIRED', updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+            }
+            return { ok: false, status: 403, code: check.code, error: check.error || 'Primary Admin approval token rejected.' };
+          }
+          const nowMs = Date.now();
+          tx.set(approvalRef, {
+            status: 'CONSUMED',
+            consumedAtMs: nowMs,
+            consumedAtIso: new Date(nowMs).toISOString(),
+            consumedByUid: adminUser.uid,
+            consumedByEmail: adminUser.email,
+            levyPayloadHash: liveLevyPayloadHash,
+            updatedAt: FieldValue.serverTimestamp()
+          }, { merge: true });
+        }
+
+        const feeStructData = fsSnap.exists ? fsSnap.data() || {} : {};
+        const structMap = new Map<string, any>();
+        if (Array.isArray(feeStructData.academic)) {
+          feeStructData.academic.forEach((s: any) => {
+            if (s?.className) structMap.set(String(s.className).trim(), s);
+          });
+        }
+
+        const nowIso = new Date().toISOString();
+        let appliedCount = 0;
+
+        for (let i = 0; i < targetStudentIds.length; i++) {
+          const sid = targetStudentIds[i];
+          const sSnap = stuSnaps[i];
+          const fSnap = feeSnaps[i];
+          if (!sSnap.exists) continue;
+          const student = sSnap.data() || {};
+          if (String(student.role || '').toLowerCase() !== 'student') continue;
+          if (levyClass !== 'All' && String(student.class || '').trim() !== levyClass) continue;
+
+          let finalBreakdown: Record<string, number> = {};
+          let finalTotalFee = levyAmount;
+          let finalPaid = 0;
+          let finalDue = levyAmount;
+
+          if (fSnap.exists) {
+            const detail = fSnap.data() || {};
+            const currentBreakdown = detail.breakdown && typeof detail.breakdown === 'object' ? { ...detail.breakdown } : {};
+            finalBreakdown = { ...currentBreakdown, [levyLabel]: levyAmount };
+            const tuitionVal = Math.round(Number(finalBreakdown.tuition || 0));
+            const otherSum = Object.keys(finalBreakdown)
+              .filter((k) => k !== 'tuition' && k !== 'scholarship')
+              .reduce((sum, k) => sum + Math.round(Number(finalBreakdown[k] || 0)), 0);
+            let subtotal = tuitionVal + otherSum;
+            if (finalBreakdown.scholarship) {
+              const cappedSch = Math.min(tuitionVal, Math.round(Number(finalBreakdown.scholarship || 0)));
+              subtotal = Math.max(0, subtotal - cappedSch);
+            }
+            finalTotalFee = subtotal;
+            finalPaid = Math.round(Number(detail.paidAmount || 0));
+            finalDue = Math.max(0, finalTotalFee - finalPaid);
+          } else {
+            const rawClass = String(student.class || '').trim();
+            const formattedClass = ['PG', 'Play Group', 'Nursery', 'LKG', 'UKG'].includes(rawClass) ? rawClass : `Class ${rawClass}`;
+            const feeStruct = structMap.get(formattedClass) || structMap.get(rawClass);
+            const tuitionFee = feeStruct ? parseNumericFeeFromCatalog(feeStruct.tuition) : 0;
+
+            finalBreakdown = { tuition: tuitionFee };
+            if (Number(student.examFee || 0) > 0) finalBreakdown.exam = Math.round(Number(student.examFee));
+            if (Number(student.computerFee || 0) > 0) finalBreakdown.computer = Math.round(Number(student.computerFee));
+            if (Number(student.transportFee || 0) > 0) finalBreakdown.transport = Math.round(Number(student.transportFee));
+            if (Number(student.otherFee || 0) > 0) finalBreakdown.other = Math.round(Number(student.otherFee));
+            finalBreakdown[levyLabel] = levyAmount;
+
+            const otherSum = Object.keys(finalBreakdown)
+              .filter((k) => k !== 'tuition' && k !== 'scholarship')
+              .reduce((sum, k) => sum + Math.round(Number(finalBreakdown[k] || 0)), 0);
+            let totalOverall = tuitionFee + otherSum;
+            if (student.scholarshipStatus === 'Provided' && Number(student.scholarshipAmount || 0) > 0) {
+              const cappedSch = Math.min(tuitionFee, Math.round(Number(student.scholarshipAmount || 0)));
+              finalBreakdown.scholarship = cappedSch;
+              totalOverall = Math.max(0, totalOverall - cappedSch);
+            }
+            finalTotalFee = totalOverall;
+            finalPaid = 0;
+            finalDue = totalOverall;
+          }
+
+          const nextStatus = finalDue <= 0 ? 'paid' : finalPaid > 0 ? 'partial' : 'due';
+          tx.set(db.collection('studentFees').doc(`${sid}_${cleanYear}_${levyMonth}`), {
+            studentId: sid,
+            academicYear: cleanYear,
+            month: levyMonth,
+            totalFee: finalTotalFee,
+            breakdown: finalBreakdown,
+            paidAmount: finalPaid,
+            dueAmount: finalDue,
+            status: nextStatus,
+            lastLevyLabel: levyLabel,
+            lastLevyAmount: levyAmount,
+            lastLevyAppliedByUid: adminUser.uid,
+            createdAt: fSnap.exists ? (fSnap.data()?.createdAt || nowIso) : nowIso,
+            updatedAt: FieldValue.serverTimestamp()
+          }, { merge: true });
+          appliedCount++;
+        }
+
+        if (idemLockRef) {
+          tx.set(idemLockRef, {
+            idempotencyKey: cleanIdempotencyKey,
+            mode: 'bulk_levy',
+            levyTargetId,
+            levyPayloadHash: liveLevyPayloadHash,
+            appliedCount,
+            actorUid: adminUser.uid,
+            createdAtIso: nowIso,
+            createdAt: FieldValue.serverTimestamp()
+          });
+        }
+
+        return { ok: true, status: 200, appliedCount, levyTargetId, levyPayloadHash: liveLevyPayloadHash };
+      });
+
+      if (!levyOutcome.ok) {
+        const fail = levyOutcome as any;
+        return res.status(fail.status).json({
+          code: fail.code,
+          error: fail.error,
+          ...(fail.suggestedTargetId ? { suggestedTargetId: fail.suggestedTargetId } : {}),
+          ...(fail.levyPayloadHash ? { levyPayloadHash: fail.levyPayloadHash } : {}),
+          ...(fail.academicYear ? { academicYear: fail.academicYear } : {}),
+          ...(fail.levyMonth ? { levyMonth: fail.levyMonth } : {}),
+          ...(fail.levyClass ? { levyClass: fail.levyClass } : {}),
+          ...(fail.levyAmount !== undefined ? { levyAmount: fail.levyAmount } : {}),
+          ...(fail.dateBS ? { dateBS: fail.dateBS } : {})
+        });
+      }
+
+      const okLevy = levyOutcome as any;
+      await recordServerAuditLog({
+        actorUid: adminUser.uid,
+        actorEmail: adminUser.email,
+        actorName: adminUser.userData?.fullName || adminUser.email,
+        actorRole: adminUser.role,
+        adminTier: adminUser.adminTier,
+        targetType: 'studentFees_bulk_levy',
+        targetId: okLevy.levyTargetId,
+        academicYear: cleanYear,
+        action: 'BULK_LEVY_APPLIED',
+        category: 'financial',
+        newValue: `Applied "${levyLabel}" (NPR ${levyAmount}) to ${okLevy.appliedCount} student(s) in Class ${levyClass} for ${levyMonth} ${cleanYear}`,
+        afterState: {
+          levyLabel,
+          levyAmount,
+          levyClass,
+          levyMonth,
+          appliedCount: okLevy.appliedCount,
+          levyPayloadHash: okLevy.levyPayloadHash
+        },
+        result: 'SUCCESS',
+        reason: `Server-authoritative bulk fee levy (${levyLabel})`,
+        includeLedger: true
+      });
+
+      return res.status(200).json({
+        success: true,
+        appliedCount: okLevy.appliedCount,
+        updatedCount: okLevy.appliedCount,
+        levyMonth,
+        levyTargetId: okLevy.levyTargetId,
+        levyPayloadHash: okLevy.levyPayloadHash,
+        dateBS: canonicalDateBS
+      });
+    } catch (err: any) {
+      console.error('[STUDENT_FEES_LEVY] error:', err);
+      return res.status(500).json({ error: 'Failed to apply student fee levy.' });
+    }
+  });
+
+  // 3n. Phase 10 Step 7 (NEW-05): Server-Authoritative Fee Structure Scholarship Policy Save
+  app.post('/api/fees/structure-policy/save', rateLimiter(30, 60000), async (req: Request, res: Response) => {
+    try {
+      const adminUser = await requireAdminAuth(req, res);
+      if (!adminUser) return;
+
+      const body = req.body || {};
+      const rawPolicy = body.scholarshipPolicy;
+      let sanitizedPolicy: string | Record<string, any>;
+
+      if (typeof rawPolicy === 'string') {
+        const cleanedHtml = rawPolicy
+          .replace(/<\s*script\b[^>]*>[\s\S]*?<\s*\/\s*script\s*>/gi, '')
+          .replace(/<\s*(iframe|object|embed|style)\b[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi, '')
+          .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+          .replace(/javascript\s*:/gi, '')
+          .trim()
+          .slice(0, 20000);
+        if (!cleanedHtml) {
+          return res.status(400).json({
+            code: 'INVALID_POLICY_PAYLOAD',
+            error: 'scholarshipPolicy cannot be empty.'
+          });
+        }
+        sanitizedPolicy = cleanedHtml;
+      } else if (rawPolicy && typeof rawPolicy === 'object' && !Array.isArray(rawPolicy)) {
+        // Sanitize strictly to allowed scholarshipPolicy fields (never let clients inject arbitrary settings/fee_structure rates!)
+        const rawRules = Array.isArray(rawPolicy.rules) ? rawPolicy.rules : null;
+        if (!rawRules || rawRules.length === 0) {
+          return res.status(400).json({
+            code: 'INVALID_POLICY_PAYLOAD',
+            error: 'scholarshipPolicy.rules must be a non-empty array of policy clauses.'
+          });
+        }
+        const sanitizedRules = rawRules
+          .map((r: any) => (typeof r === 'string' ? r.trim().slice(0, 600) : r && typeof r === 'object' ? { ...r } : null))
+          .filter((r: any) => r !== null && r !== '');
+        if (sanitizedRules.length === 0) {
+          return res.status(400).json({
+            code: 'INVALID_POLICY_PAYLOAD',
+            error: 'scholarshipPolicy.rules must contain at least one non-empty rule.'
+          });
+        }
+        sanitizedPolicy = {
+          ...(rawPolicy.title !== undefined ? { title: String(rawPolicy.title).trim().slice(0, 200) } : {}),
+          ...(rawPolicy.subtitle !== undefined ? { subtitle: String(rawPolicy.subtitle).trim().slice(0, 400) } : {}),
+          ...(rawPolicy.note !== undefined ? { note: String(rawPolicy.note).trim().slice(0, 600) } : {}),
+          ...(rawPolicy.categories !== undefined && Array.isArray(rawPolicy.categories) ? { categories: rawPolicy.categories } : {}),
+          rules: sanitizedRules
+        };
+      } else {
+        return res.status(400).json({
+          code: 'INVALID_POLICY_PAYLOAD',
+          error: 'Valid scholarshipPolicy text or object is required.'
+        });
+      }
+
+      const nowDate = new Date();
+      const todayBsYMD = formatBSDateYMD(nowDate);
+      const rawDateBS = String(body.dateBS || '').trim();
+      const canonicalDateBS = rawDateBS ? canonicalizeServerBSDateYMD(rawDateBS) : todayBsYMD;
+      if (!isValidCanonicalBSDateYMD(canonicalDateBS)) {
+        return res.status(400).json({ code: 'INVALID_BS_DATE', error: `Invalid BS date "${rawDateBS}".` });
+      }
+      if (todayBsYMD && /^\d{4}-\d{2}-\d{2}$/.test(todayBsYMD) && canonicalDateBS > todayBsYMD) {
+        return res.status(400).json({
+          code: 'FUTURE_DATE_NOT_ALLOWED',
+          error: `Cannot save scholarship policy with future BS date ${canonicalDateBS} (today is ${todayBsYMD}).`
+        });
+      }
+
+      const approvalRequestId = String(body.approvalRequestId || '').trim();
+      const approvalToken = String(body.approvalToken || '').trim();
+      if (approvalRequestId && approvalRequestId.includes('/')) {
+        return res.status(400).json({ code: 'INVALID_APPROVAL_REQUEST_ID', error: 'Invalid approvalRequestId format.' });
+      }
+
+      const rawIdempotencyKey = String(body.idempotencyKey || body.clientRequestId || '').trim();
+      const cleanIdempotencyKey = rawIdempotencyKey ? rawIdempotencyKey.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 80) : '';
+      if (rawIdempotencyKey && !cleanIdempotencyKey) {
+        return res.status(400).json({ code: 'INVALID_IDEMPOTENCY_KEY', error: 'Invalid idempotencyKey format.' });
+      }
+
+      const policyTargetId = 'POLICY_SAVE';
+      const livePolicyPayloadHash = computeCanonicalStep7Hash({ scholarshipPolicy: sanitizedPolicy });
+
+      const db = resolveServerDb();
+      const settingsRef = db.collection('settings').doc('fee_structure');
+      const closingRef = db.collection('daily_cash_closings').doc(canonicalDateBS);
+      const rawClosingRef = rawDateBS && rawDateBS !== canonicalDateBS ? db.collection('daily_cash_closings').doc(rawDateBS) : null;
+      const approvalRef = approvalRequestId ? db.collection('fee_approval_requests').doc(approvalRequestId) : null;
+      const idemLockRef = cleanIdempotencyKey ? db.collection('structure_policy_locks').doc(cleanIdempotencyKey) : null;
+
+      const txOutcome = await db.runTransaction(async (tx: any) => {
+        const [settingsSnap, closingSnap, rawClosingSnap, approvalSnap, idemSnap] = await Promise.all([
+          tx.get(settingsRef),
+          tx.get(closingRef),
+          rawClosingRef ? tx.get(rawClosingRef) : Promise.resolve(null),
+          approvalRef ? tx.get(approvalRef) : Promise.resolve(null),
+          idemLockRef ? tx.get(idemLockRef) : Promise.resolve(null)
+        ]);
+
+        if (idemSnap && idemSnap.exists) {
+          return {
+            ok: false,
+            status: 409,
+            code: 'DUPLICATE_POLICY_SAVE',
+            error: `Duplicate policy save request (idempotencyKey "${cleanIdempotencyKey}" already committed).`
+          };
+        }
+
+        if (
+          (closingSnap.exists && isServerDailyClosingLocked(closingSnap.data())) ||
+          (rawClosingSnap && rawClosingSnap.exists && isServerDailyClosingLocked(rawClosingSnap.data()))
+        ) {
+          return {
+            ok: false,
+            status: 403,
+            code: 'DAILY_CASH_CLOSED',
+            dateBS: canonicalDateBS,
+            error: `Daily cash register for ${canonicalDateBS} is CLOSED/LOCKED.`
+          };
+        }
+
+        const hasTokenCredentials = Boolean(approvalRequestId || approvalToken);
+        const requiresTokenValidation = adminUser.adminTier !== 'primary' || hasTokenCredentials;
+        if (requiresTokenValidation) {
+          if (!approvalRef || !approvalToken) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'PRIMARY_ADMIN_REQUIRED',
+              suggestedTargetId: policyTargetId,
+              policyPayloadHash: livePolicyPayloadHash,
+              error: 'Only Primary Admin (or an Admin with a bound single-use FEE_STRUCTURE_UPDATE approval token) may update scholarship & fee policies.'
+            };
+          }
+          if (!approvalSnap || !approvalSnap.exists) {
+            return { ok: false, status: 404, code: 'APPROVAL_NOT_FOUND', error: 'Primary Admin approval request not found.' };
+          }
+          const rec = approvalSnap.data() as any;
+          if (String(rec.operationType || '').trim().toUpperCase() !== 'FEE_STRUCTURE_UPDATE') {
+            return {
+              ok: false,
+              status: 403,
+              code: 'OPERATION_MISMATCH',
+              error: `Approval token operationType "${rec.operationType}" cannot authorize a scholarship policy update.`
+            };
+          }
+          if (String(rec.studentId || '').trim() !== '') {
+            return { ok: false, status: 403, code: 'STUDENT_MISMATCH', error: 'Policy save approval token cannot be bound to a student.' };
+          }
+          if (Math.round(Number(rec.amount || 0)) !== 0) {
+            return { ok: false, status: 403, code: 'AMOUNT_MISMATCH', error: 'Policy save approval token must have bound amount 0.' };
+          }
+          if (String(rec.targetId || '').trim() !== policyTargetId) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'TARGET_MISMATCH',
+              suggestedTargetId: policyTargetId,
+              policyPayloadHash: livePolicyPayloadHash,
+              error: `Approval token targetId "${String(rec.targetId || '')}" does not match "${policyTargetId}".`
+            };
+          }
+          const recExtra = rec.extra && typeof rec.extra === 'object' && !Array.isArray(rec.extra) ? rec.extra : {};
+          const boundPolicyHash = typeof recExtra.policyPayloadHash === 'string' ? recExtra.policyPayloadHash.trim() : '';
+          if (!boundPolicyHash || boundPolicyHash !== livePolicyPayloadHash) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'PAYLOAD_TAMPERED',
+              suggestedTargetId: policyTargetId,
+              policyPayloadHash: livePolicyPayloadHash,
+              error: 'Scholarship policy payload hash mismatch. Policy text differs from the Primary Admin approved payload.'
+            };
+          }
+          const expectedHash = computeServerApprovalPayloadHash({
+            operationType: 'FEE_STRUCTURE_UPDATE',
+            studentId: '',
+            amount: 0,
+            targetId: policyTargetId,
+            extra: recExtra
+          });
+          const check = validateBoundApprovalConsumption({
+            record: rec,
+            rawToken: approvalToken,
+            operationType: 'FEE_STRUCTURE_UPDATE',
+            studentId: '',
+            amount: 0,
+            targetId: policyTargetId,
+            payloadHash: expectedHash,
+            extra: recExtra,
+            nowMs: Date.now()
+          });
+          if (!check.valid) {
+            if (check.code === 'EXPIRED' && String(rec.status || '').toUpperCase() === 'APPROVED') {
+              tx.set(approvalRef, { status: 'EXPIRED', updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+            }
+            return { ok: false, status: 403, code: check.code, error: check.error || 'Primary Admin approval token rejected.' };
+          }
+          const nowMs = Date.now();
+          tx.set(approvalRef, {
+            status: 'CONSUMED',
+            consumedAtMs: nowMs,
+            consumedAtIso: new Date(nowMs).toISOString(),
+            consumedByUid: adminUser.uid,
+            consumedByEmail: adminUser.email,
+            policyPayloadHash: livePolicyPayloadHash,
+            updatedAt: FieldValue.serverTimestamp()
+          }, { merge: true });
+        }
+
+        const nowIso = new Date().toISOString();
+        const prevPolicy = settingsSnap.exists ? settingsSnap.data()?.scholarshipPolicy || null : null;
+
+        tx.set(settingsRef, {
+          scholarshipPolicy: sanitizedPolicy,
+          policyUpdatedAtIso: nowIso,
+          policyUpdatedByUid: adminUser.uid,
+          policyPayloadHash: livePolicyPayloadHash,
+          updatedAt: FieldValue.serverTimestamp()
+        }, { merge: true });
+
+        if (idemLockRef) {
+          tx.set(idemLockRef, {
+            idempotencyKey: cleanIdempotencyKey,
+            policyPayloadHash: livePolicyPayloadHash,
+            actorUid: adminUser.uid,
+            createdAtIso: nowIso,
+            createdAt: FieldValue.serverTimestamp()
+          });
+        }
+
+        return { ok: true, status: 200, prevPolicy, policyPayloadHash: livePolicyPayloadHash };
+      });
+
+      if (!txOutcome.ok) {
+        const fail = txOutcome as any;
+        return res.status(fail.status).json({
+          code: fail.code,
+          error: fail.error,
+          ...(fail.suggestedTargetId ? { suggestedTargetId: fail.suggestedTargetId } : {}),
+          ...(fail.policyPayloadHash ? { policyPayloadHash: fail.policyPayloadHash } : {}),
+          ...(fail.dateBS ? { dateBS: fail.dateBS } : {})
+        });
+      }
+
+      const okRes = txOutcome as any;
+      await recordServerAuditLog({
+        actorUid: adminUser.uid,
+        actorEmail: adminUser.email,
+        actorName: adminUser.userData?.fullName || adminUser.email,
+        actorRole: adminUser.role,
+        adminTier: adminUser.adminTier,
+        targetType: 'settings',
+        targetId: 'fee_structure',
+        action: 'FEE_STRUCTURE_POLICY_SAVED',
+        category: 'fee_structure',
+        beforeState: { scholarshipPolicy: okRes.prevPolicy },
+        afterState: { scholarshipPolicy: sanitizedPolicy, policyPayloadHash: okRes.policyPayloadHash },
+        newValue:
+          typeof sanitizedPolicy === 'string'
+            ? `Updated scholarshipPolicy (${sanitizedPolicy.length} chars)`
+            : `Updated scholarshipPolicy (${Array.isArray((sanitizedPolicy as any).rules) ? (sanitizedPolicy as any).rules.length : 0} rule(s))`,
+        result: 'SUCCESS',
+        reason: String(body.reason || 'Server-authoritative scholarship & fee policy update').slice(0, 300),
+        includeLedger: true
+      });
+
+      return res.status(200).json({
+        success: true,
+        scholarshipPolicy: sanitizedPolicy,
+        policyPayloadHash: okRes.policyPayloadHash
+      });
+    } catch (err: any) {
+      console.error('[FEE_STRUCTURE_POLICY_SAVE] error:', err);
+      return res.status(500).json({ error: 'Failed to save fee structure scholarship policy.' });
+    }
+  });
+
   // 4. Server-Authoritative Once-Only Permanent Student Ledger ID Assignment (STU000001)
   app.post('/api/students/assign-permanent-id', rateLimiter(60, 60000), async (req: Request, res: Response) => {
     try {
@@ -12852,17 +24421,22 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
         return res.status(400).json({ error: 'Valid studentUid is required.' });
       }
 
-      const db = getAdminDb();
+      const db = resolveServerDb();
       const canonicalSeqRef = db.collection('document_sequences').doc('SEQ_STUDENT');
       const legacySeqRef = db.collection('document_sequences').doc('PERMANENT_STUDENT_ID');
+      const createSeqRef = db.collection('document_sequences').doc('student_id');
       const userRef = db.collection('users').doc(studentUid);
 
-      // High-water scan only if neither sequence counter document exists yet
-      const [canonicalPreSnap, legacyPreSnap] = await Promise.all([canonicalSeqRef.get(), legacySeqRef.get()]);
+      // High-water scan only if none of the student sequence counter documents exist yet
+      const [canonicalPreSnap, legacyPreSnap, createPreSnap] = await Promise.all([
+        canonicalSeqRef.get(),
+        legacySeqRef.get(),
+        createSeqRef.get()
+      ]);
       let scannedMaxSeq = 0;
-      if (!canonicalPreSnap.exists && !legacyPreSnap.exists) {
+      if (!canonicalPreSnap.exists && !legacyPreSnap.exists && !createPreSnap.exists) {
         const existingStudents = await db.collection('users').where('role', '==', 'student').get();
-        existingStudents.forEach((docSnap) => {
+        existingStudents.forEach((docSnap: any) => {
           const d = docSnap.data() || {};
           const parsed = Math.max(
             parsePermanentStudentLedgerSequence(d.permanentStudentId),
@@ -12873,10 +24447,11 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
       }
 
       const result = await db.runTransaction(async (tx) => {
-        const [uSnap, cSnap, lSnap] = await Promise.all([
+        const [uSnap, cSnap, lSnap, sSnap] = await Promise.all([
           tx.get(userRef),
           tx.get(canonicalSeqRef),
-          tx.get(legacySeqRef)
+          tx.get(legacySeqRef),
+          tx.get(createSeqRef)
         ]);
         if (!uSnap.exists) {
           return { ok: false, status: 404, error: 'Student profile not found.' };
@@ -12886,28 +24461,35 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
           return { ok: false, status: 400, error: 'Permanent Student Ledger ID can only be assigned to student accounts.' };
         }
 
-        // Strict once-only invariant: never overwrite an already assigned Permanent Student Ledger ID
-        const existingId = String(uData.permanentStudentId || uData.studentId || '').trim().toUpperCase();
-        if (existingId && /^STU\d{6,}$/.test(existingId)) {
-          if (uData.permanentStudentId !== existingId || uData.studentId !== existingId) {
+        // Strict once-only invariant: preserve any valid canonical or legacy Permanent Student Ledger ID
+        const existingRaw = String(uData.permanentStudentId || uData.studentId || '').trim().toUpperCase();
+        const isValidCanonicalOrLegacy =
+          /^STU\d{6,}$/.test(existingRaw) ||
+          /^STU[-_]\d{4,}$/.test(existingRaw) ||
+          /^SA[-_A-Z0-9]{4,20}$/.test(existingRaw);
+        if (existingRaw && isValidCanonicalOrLegacy) {
+          if (uData.permanentStudentId !== existingRaw || uData.studentId !== existingRaw || uData.permanentStudentIdImmutable !== true) {
             tx.set(
               userRef,
-              { permanentStudentId: existingId, studentId: existingId, permanentStudentIdImmutable: true },
+              { permanentStudentId: existingRaw, studentId: existingRaw, permanentStudentIdImmutable: true },
               { merge: true }
             );
           }
-          return { ok: true, status: 200, permanentStudentId: existingId, alreadyAssigned: true, studentName: uData.fullName || '' };
+          return { ok: true, status: 200, permanentStudentId: existingRaw, alreadyAssigned: true, studentName: uData.fullName || '' };
         }
 
         const cData = cSnap.exists ? cSnap.data() || {} : {};
         const lData = lSnap.exists ? lSnap.data() || {} : {};
+        const sData = sSnap.exists ? sSnap.data() || {} : {};
         const currentSeq = Math.max(
           scannedMaxSeq,
           Number(cData.lastIssuedSequence || 0),
           Number(cData.lastNumber || 0),
           Number(cData.current || 0),
           Number(lData.lastIssuedSequence || 0),
-          Number(lData.lastNumber || 0)
+          Number(lData.lastNumber || 0),
+          Number(sData.lastNumber || 0),
+          Number(sData.current || 0)
         );
         const nextSeq = currentSeq + 1;
         const newPermanentId = formatPermanentStudentLedgerId(nextSeq);
@@ -12925,9 +24507,10 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
           updatedAt: FieldValue.serverTimestamp()
         };
 
-        // Keep canonical SEQ_STUDENT and PERMANENT_STUDENT_ID strictly synchronized in one atomic tx
+        // Keep SEQ_STUDENT, PERMANENT_STUDENT_ID, and student_id strictly synchronized in one atomic tx
         tx.set(canonicalSeqRef, seqPayload, { merge: true });
         tx.set(legacySeqRef, seqPayload, { merge: true });
+        tx.set(createSeqRef, seqPayload, { merge: true });
 
         tx.set(
           userRef,
@@ -12981,6 +24564,232 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
     }
   });
 
+  // 4b. Atomic Pending User Activation + Once-Only Permanent Student ID Assignment
+  app.post('/api/students/approve', rateLimiter(60, 60000), async (req: Request, res: Response) => {
+    try {
+      const adminUser = await requireAdminAuth(req, res);
+      if (!adminUser) return;
+
+      const studentUid = String(req.body?.studentUid || '').trim();
+      if (!studentUid || !/^[a-zA-Z0-9_-]{3,128}$/.test(studentUid)) {
+        return res.status(400).json({ error: 'Valid studentUid is required.' });
+      }
+
+      const db = resolveServerDb();
+      const canonicalSeqRef = db.collection('document_sequences').doc('SEQ_STUDENT');
+      const legacySeqRef = db.collection('document_sequences').doc('PERMANENT_STUDENT_ID');
+      const createSeqRef = db.collection('document_sequences').doc('student_id');
+      const userRef = db.collection('users').doc(studentUid);
+
+      const [canonicalPreSnap, legacyPreSnap, createPreSnap, existingStudentsSnap] = await Promise.all([
+        canonicalSeqRef.get(),
+        legacySeqRef.get(),
+        createSeqRef.get(),
+        db.collection('users').where('role', '==', 'student').get()
+      ]);
+
+      let scannedMaxSeq = 0;
+      const activeStudentsByClassRoll = new Set<string>();
+      existingStudentsSnap.forEach((docSnap: any) => {
+        const d = docSnap.data() || {};
+        if (!canonicalPreSnap.exists && !legacyPreSnap.exists && !createPreSnap.exists) {
+          const parsed = Math.max(
+            parsePermanentStudentLedgerSequence(d.permanentStudentId),
+            parsePermanentStudentLedgerSequence(d.studentId)
+          );
+          if (parsed > scannedMaxSeq) scannedMaxSeq = parsed;
+        }
+        if (docSnap.id !== studentUid && d.status === 'active') {
+          const cls = String(d.class || '').trim().toLowerCase();
+          const roll = String(d.rollNumber || d.rollNo || '').trim().toLowerCase();
+          if (cls && roll) {
+            activeStudentsByClassRoll.add(`${cls}::${roll}`);
+          }
+        }
+      });
+
+      const feeStructureRef = db.collection('settings').doc('fee_structure');
+      const admFeeRef = db.collection('studentFees').doc(`${studentUid}_Admission`);
+      const baiFeeRef = db.collection('studentFees').doc(`${studentUid}_Baisakh`);
+      const currentBsYear = formatBSDateYMD(new Date()).slice(0, 4) || '2083';
+
+      const result = await db.runTransaction(async (tx) => {
+        const [uSnap, cSnap, lSnap, sSnap, fsSnap, admFeeSnap, baiFeeSnap] = await Promise.all([
+          tx.get(userRef),
+          tx.get(canonicalSeqRef),
+          tx.get(legacySeqRef),
+          tx.get(createSeqRef),
+          tx.get(feeStructureRef),
+          tx.get(admFeeRef),
+          tx.get(baiFeeRef)
+        ]);
+        if (!uSnap.exists) {
+          return { ok: false, status: 404, error: 'User profile not found.' };
+        }
+        const uData = uSnap.data() || {};
+        const userRole = String(uData.role || '').toLowerCase();
+
+        if (userRole === 'student') {
+          const cls = String(uData.class || '').trim().toLowerCase();
+          const roll = String(uData.rollNumber || uData.rollNo || '').trim().toLowerCase();
+          if (cls && roll && activeStudentsByClassRoll.has(`${cls}::${roll}`)) {
+            return {
+              ok: false,
+              status: 409,
+              error: `Duplicate Roll Number (${roll}) already exists in Class ${uData.class}.`
+            };
+          }
+
+          // Server-authoritative initial Admission & Baisakh fee seeding (idempotent, never overwrites existing fee rows)
+          const seedRows = computeInitialStudentFeeRows({
+            studentUid,
+            studentData: uData,
+            feeStructureData: fsSnap.exists ? fsSnap.data() || null : null,
+            academicYear: currentBsYear
+          });
+          const initialFeesSeeded: string[] = [];
+          const seedInitialFees = () => {
+            for (const row of seedRows) {
+              const existsAlready = row.docId === `${studentUid}_Admission` ? admFeeSnap.exists : baiFeeSnap.exists;
+              if (!existsAlready) {
+                const targetRef = row.docId === `${studentUid}_Admission` ? admFeeRef : baiFeeRef;
+                tx.set(targetRef, {
+                  ...row.payload,
+                  seededByUid: adminUser.uid,
+                  updatedAt: FieldValue.serverTimestamp()
+                });
+                initialFeesSeeded.push(row.docId);
+              }
+            }
+          };
+
+          const existingRaw = String(uData.permanentStudentId || uData.studentId || '').trim().toUpperCase();
+          const isValidCanonicalOrLegacy =
+            /^STU\d{6,}$/.test(existingRaw) ||
+            /^STU[-_]\d{4,}$/.test(existingRaw) ||
+            /^SA[-_A-Z0-9]{4,20}$/.test(existingRaw);
+
+          const nowIso = new Date().toISOString();
+          if (existingRaw && isValidCanonicalOrLegacy) {
+            tx.set(
+              userRef,
+              {
+                status: 'active',
+                active: true,
+                approvedAtIso: nowIso,
+                approvedByUid: adminUser.uid,
+                permanentStudentId: existingRaw,
+                studentId: existingRaw,
+                permanentStudentIdImmutable: true
+              },
+              { merge: true }
+            );
+            seedInitialFees();
+            return { ok: true, status: 200, permanentStudentId: existingRaw, alreadyAssigned: true, studentName: uData.fullName || '', initialFeesSeeded };
+          }
+
+          const cData = cSnap.exists ? cSnap.data() || {} : {};
+          const lData = lSnap.exists ? lSnap.data() || {} : {};
+          const sData = sSnap.exists ? sSnap.data() || {} : {};
+          const currentSeq = Math.max(
+            scannedMaxSeq,
+            Number(cData.lastIssuedSequence || 0),
+            Number(cData.lastNumber || 0),
+            Number(cData.current || 0),
+            Number(lData.lastIssuedSequence || 0),
+            Number(lData.lastNumber || 0),
+            Number(sData.lastNumber || 0),
+            Number(sData.current || 0)
+          );
+          const nextSeq = currentSeq + 1;
+          const newPermanentId = formatPermanentStudentLedgerId(nextSeq);
+
+          const seqPayload = {
+            docType: 'PERMANENT_STUDENT_ID',
+            prefix: 'STU',
+            current: nextSeq,
+            lastIssuedSequence: nextSeq,
+            lastNumber: nextSeq,
+            lastAssignedStudentUid: studentUid,
+            lastAssignedId: newPermanentId,
+            updatedAtIso: nowIso,
+            updatedAt: FieldValue.serverTimestamp()
+          };
+          tx.set(canonicalSeqRef, seqPayload, { merge: true });
+          tx.set(legacySeqRef, seqPayload, { merge: true });
+          tx.set(createSeqRef, seqPayload, { merge: true });
+          tx.set(
+            userRef,
+            {
+              status: 'active',
+              active: true,
+              approvedAtIso: nowIso,
+              approvedByUid: adminUser.uid,
+              permanentStudentId: newPermanentId,
+              studentId: newPermanentId,
+              permanentStudentIdAssignedAtIso: nowIso,
+              permanentStudentIdAssignedByUid: adminUser.uid,
+              permanentStudentIdImmutable: true
+            },
+            { merge: true }
+          );
+          seedInitialFees();
+          return { ok: true, status: 200, permanentStudentId: newPermanentId, alreadyAssigned: false, studentName: uData.fullName || '', initialFeesSeeded };
+        }
+
+        // Non-student account activation
+        tx.set(
+          userRef,
+          {
+            status: 'active',
+            active: true,
+            approvedAtIso: new Date().toISOString(),
+            approvedByUid: adminUser.uid
+          },
+          { merge: true }
+        );
+        return { ok: true, status: 200, permanentStudentId: undefined, alreadyAssigned: false, studentName: uData.fullName || '', initialFeesSeeded: [] as string[] };
+      });
+
+      if (!result.ok) {
+        return res.status(result.status).json({ error: result.error });
+      }
+
+      if (result.permanentStudentId && !result.alreadyAssigned) {
+        await recordServerAuditLog({
+          actorUid: adminUser.uid,
+          actorEmail: adminUser.email,
+          actorName: adminUser.userData?.fullName || adminUser.email,
+          actorRole: adminUser.role,
+          adminTier: adminUser.adminTier,
+          targetType: 'student_permanent_id',
+          targetUid: studentUid,
+          targetId: studentUid,
+          studentUid,
+          studentId: result.permanentStudentId,
+          studentName: result.studentName,
+          action: 'PERMANENT_STUDENT_ID_ASSIGNED',
+          category: 'fee_governance',
+          newValue: result.permanentStudentId,
+          afterState: { permanentStudentId: result.permanentStudentId, initialFeesSeeded: (result as any).initialFeesSeeded || [] },
+          result: 'SUCCESS',
+          reason: 'Atomic student account approval, Permanent Student Ledger ID assignment, and initial fee seeding',
+          includeLedger: true
+        });
+      }
+
+      return res.json({
+        success: true,
+        permanentStudentId: result.permanentStudentId,
+        alreadyAssigned: result.alreadyAssigned,
+        initialFeesSeeded: (result as any).initialFeesSeeded || []
+      });
+    } catch (err: any) {
+      console.error('[STUDENT_APPROVE] error:', err);
+      return res.status(500).json({ error: 'Failed to approve student account atomically.' });
+    }
+  });
+
   // 5. IDOR-Proof Sanitized Student Fee Ledger Endpoint (Own UID or Verified Sibling Family ID Only)
   app.get('/api/student/fee-ledger', rateLimiter(120, 60000), async (req: Request, res: Response) => {
     try {
@@ -12990,8 +24799,13 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
         return res.status(403).json({ error: 'Forbidden: Student fee ledger is restricted to students and administrators.' });
       }
 
-      const db = getAdminDb();
-      const requestedStudentUid = String(req.query.studentUid || caller.uid).trim();
+      const db = resolveServerDb();
+      const queryStudentUid = String(req.query.studentUid || '').trim();
+      const queryStudentId = String(req.query.studentId || '').trim();
+      if (queryStudentUid && queryStudentId && queryStudentUid !== queryStudentId) {
+        return res.status(403).json({ error: 'Forbidden: Conflicting student identifiers.' });
+      }
+      const requestedStudentUid = queryStudentUid || queryStudentId || caller.uid;
       const requestedYear = String(req.query.academicYear || '').trim();
 
       let targetStudentUid = caller.uid;
@@ -13025,37 +24839,58 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
         }
       }
 
-      const [billsSnap, txSnap, advSnap, regSnap] = await Promise.all([
-        db.collection('remitBills').where('studentId', '==', targetStudentUid).get(),
-        db.collection('transactions').where('studentId', '==', targetStudentUid).get(),
-        db.collection('student_advances').where('studentId', '==', targetStudentUid).get(),
-        db.collection('student_physical_registers').where('studentId', '==', targetStudentUid).get()
+      const targetPermId = String(targetUserData?.permanentStudentId || targetUserData?.studentId || '').trim();
+      const idQueries = [targetStudentUid];
+      if (targetPermId && targetPermId !== targetStudentUid) {
+        idQueries.push(targetPermId);
+      }
+
+      const [billsSnaps, txSnaps, advSnaps, regSnaps, legacyFeeSnaps, feeStructSnap] = await Promise.all([
+        Promise.all(idQueries.map((id) => db.collection('remitBills').where('studentId', '==', id).get())),
+        Promise.all(idQueries.map((id) => db.collection('transactions').where('studentId', '==', id).get())),
+        Promise.all(idQueries.map((id) => db.collection('student_advances').where('studentId', '==', id).get())),
+        Promise.all(idQueries.map((id) => db.collection('student_physical_registers').where('studentId', '==', id).get())),
+        Promise.all(idQueries.map((id) => db.collection('studentFees').where('studentId', '==', id).get())),
+        db.collection('settings').doc('fee_structure').get()
       ]);
 
-      const bills = billsSnap.docs
+      const dedupeDocs = (snaps: FirebaseFirestore.QuerySnapshot[]) => {
+        const seen = new Map<string, FirebaseFirestore.QueryDocumentSnapshot>();
+        snaps.forEach((s) => s.docs.forEach((d) => seen.set(d.id, d)));
+        return Array.from(seen.values());
+      };
+
+      const bills = dedupeDocs(billsSnaps)
         .map((d) => sanitizeStudentLedgerBill(d.id, d.data() || {}))
         .filter((b) => !requestedYear || !b.academicYear || b.academicYear === requestedYear);
 
-      const transactions = txSnap.docs
+      const transactions = dedupeDocs(txSnaps)
         .map((d) => sanitizeStudentLedgerTx(d.id, d.data() || {}))
         .filter((t) => !requestedYear || !t.academicYear || t.academicYear === requestedYear);
 
-      const activeAdvances = advSnap.docs
+      const studentFees = dedupeDocs(legacyFeeSnaps)
+        .map((d) => sanitizeStudentLegacyFee(d.id, d.data() || {}))
+        .filter((f) => !requestedYear || !f.academicYear || f.academicYear === requestedYear);
+
+      const activeAdvances = dedupeDocs(advSnaps)
         .map((d) => {
           const data = d.data() || {};
+          const rem = Math.round(Number(data.remainingAmount ?? data.remainingCredit ?? data.amount ?? 0));
           return {
             id: d.id,
             academicYear: String(data.academicYear || ''),
             receiptNo: String(data.receiptNo || ''),
             originalAmount: Math.round(Number(data.originalAmount || data.amount || 0)),
-            remainingAmount: Math.round(Number(data.remainingAmount || 0)),
+            remainingAmount: rem,
+            remainingCredit: rem,
+            amount: rem,
             status: String(data.status || 'ACTIVE'),
             dateBS: String(data.dateBS || '')
           };
         })
         .filter((a) => a.status === 'ACTIVE' && a.remainingAmount > 0);
 
-      const physicalRegisters = regSnap.docs.map((d) => {
+      const physicalRegisters = dedupeDocs(regSnaps).map((d) => {
         const data = d.data() || {};
         return {
           academicYear: String(data.academicYear || ''),
@@ -13063,6 +24898,16 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
           folioPageNo: String(data.folioPageNo || '')
         };
       });
+
+      // Sanitized public fee structure for student's class/overview
+      const feeStructureRaw = feeStructSnap.exists ? feeStructSnap.data() || {} : null;
+      const sanitizedFeeStructure = feeStructureRaw
+        ? {
+            academicYear: String(feeStructureRaw.academicYear || '2083'),
+            academic: Array.isArray(feeStructureRaw.academic) ? feeStructureRaw.academic : [],
+            transport: Array.isArray(feeStructureRaw.transport) ? feeStructureRaw.transport : []
+          }
+        : null;
 
       // Verified siblings list (minimal non-sensitive fields only)
       const verifiedFamilyId = String(targetUserData?.familyId || '').trim();
@@ -13089,14 +24934,27 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
         success: true,
         student: {
           uid: targetStudentUid,
-          fullName: String(targetUserData?.fullName || ''),
+          fullName: String(targetUserData?.fullName || targetUserData?.name || ''),
           class: String(targetUserData?.class || ''),
           section: String(targetUserData?.section || ''),
-          rollNumber: String(targetUserData?.rollNumber || ''),
-          permanentStudentId: String(targetUserData?.permanentStudentId || ''),
+          rollNumber: String(targetUserData?.rollNumber || targetUserData?.rollNo || ''),
+          permanentStudentId: String(targetUserData?.permanentStudentId || targetUserData?.studentId || ''),
           feeLifecycleStatus: String(targetUserData?.feeLifecycleStatus || 'ACTIVE'),
-          familyId: verifiedFamilyId || null
+          familyId: verifiedFamilyId || null,
+          fatherName: String(targetUserData?.fatherName || ''),
+          guardianName: String(targetUserData?.guardianName || targetUserData?.parentName || ''),
+          phone: String(targetUserData?.phone || targetUserData?.mobileNumber || ''),
+          hasTransportation: String(targetUserData?.hasTransportation || 'No'),
+          transportFee: Math.round(Number(targetUserData?.transportFee || 0)),
+          hasComputer: String(targetUserData?.hasComputer || 'No'),
+          computerFee: Math.round(Number(targetUserData?.computerFee || 0)),
+          scholarshipStatus: String(targetUserData?.scholarshipStatus || 'Not Provided'),
+          scholarshipAmount: Math.round(Number(targetUserData?.scholarshipAmount || 0)),
+          scholarshipReason: String(targetUserData?.scholarshipReason || targetUserData?.scholarshipDescription || ''),
+          advanceBalance: Math.round(Number(targetUserData?.advanceBalance ?? totalAdvanceAvailable)),
+          previousDue: Math.round(Number(targetUserData?.previousDue ?? targetUserData?.previousYearDue ?? targetUserData?.previousYearBalance ?? targetUserData?.backDues ?? 0))
         },
+        feeStructure: sanitizedFeeStructure,
         physicalRegisters,
         verifiedSiblings,
         summary: {
@@ -13106,6 +24964,7 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
           totalAdvanceAvailable
         },
         bills,
+        studentFees,
         transactions,
         activeAdvances
       });
@@ -13136,7 +24995,7 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
         return res.status(400).json({ error: 'Unsupported fee notification eventType.' });
       }
 
-      const db = getAdminDb();
+      const db = resolveServerDb();
       const userSnap = await db.collection('users').doc(studentUid).get();
       if (!userSnap.exists) {
         return res.status(404).json({ error: 'Recipient student not found.' });
@@ -13199,7 +25058,123 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
     }
   });
 
-  // 6. One-Way Firestore -> Google Sheets Backup Outbox Queue & Status
+  // 6. One-Way Firestore -> Google Sheets Backup Outbox Queue, Service Account Config & Status
+  app.get('/api/fees/backup/sheets-config', rateLimiter(60, 60000), async (req: Request, res: Response) => {
+    try {
+      const adminUser = await requireAdminAuth(req, res);
+      if (!adminUser) return;
+
+      const db = resolveServerDb();
+      const activeCfg = loadServerFirebaseConfig();
+      const sa = resolveGoogleSheetsServiceAccount();
+      const envSheetRaw = String(process.env.GOOGLE_BACKUP_SPREADSHEET_ID || '').trim();
+      const envFolderRaw = String(process.env.GOOGLE_BACKUP_DRIVE_FOLDER_ID || '').trim();
+
+      let savedSheetId = '';
+      let savedFolderId = '';
+      try {
+        const cfgSnap = await db.collection('settings').doc('fee_backup_sheets_config').get();
+        if (cfgSnap.exists) {
+          const d = cfgSnap.data() || {};
+          savedSheetId = String(d.targetSpreadsheetId || '').trim();
+          savedFolderId = String(d.targetFolderId || '').trim();
+        }
+      } catch {
+        // Non-fatal if settings doc not readable yet
+      }
+
+      const effectiveSheetId = envSheetRaw ? extractGoogleResourceId(envSheetRaw, 'spreadsheet') : savedSheetId;
+      const effectiveFolderId = envFolderRaw ? extractGoogleResourceId(envFolderRaw, 'folder') : savedFolderId;
+
+      return res.json({
+        configured: Boolean(sa),
+        serviceAccountEmail: sa?.clientEmail || null,
+        activeProjectId: activeCfg.projectId,
+        targetSpreadsheetId: effectiveSheetId,
+        targetSpreadsheetUrl: effectiveSheetId ? `https://docs.google.com/spreadsheets/d/${effectiveSheetId}` : null,
+        targetFolderId: effectiveFolderId,
+        hasEnvSpreadsheetOverride: Boolean(envSheetRaw),
+        hasEnvFolderOverride: Boolean(envFolderRaw)
+      });
+    } catch (err: any) {
+      console.error('[FEE_BACKUP] get sheets-config error:', err);
+      return res.status(500).json({ error: 'Failed to load Google Sheets backup configuration.' });
+    }
+  });
+
+  app.post('/api/fees/backup/sheets-config', rateLimiter(20, 60000), async (req: Request, res: Response) => {
+    try {
+      const adminUser = await requireAdminAuth(req, res);
+      if (!adminUser) return;
+      if (adminUser.adminTier !== 'primary') {
+        return res.status(403).json({ error: 'Forbidden: Only Primary Admin can update the Google Sheets backup target.' });
+      }
+
+      const rawSheetInput = String(req.body?.targetSpreadsheetInput ?? req.body?.targetSpreadsheetId ?? '').trim();
+      const rawFolderInput = String(req.body?.targetFolderInput ?? req.body?.targetFolderId ?? '').trim();
+      const targetSpreadsheetId = rawSheetInput ? extractGoogleResourceId(rawSheetInput, 'spreadsheet') : '';
+      const targetFolderId = rawFolderInput ? extractGoogleResourceId(rawFolderInput, 'folder') : '';
+
+      const db = resolveServerDb();
+      const activeCfg = loadServerFirebaseConfig();
+      const sa = resolveGoogleSheetsServiceAccount();
+      const nowIso = new Date().toISOString();
+
+      await db.collection('settings').doc('fee_backup_sheets_config').set(
+        {
+          targetSpreadsheetId,
+          targetFolderId,
+          updatedByUid: adminUser.uid,
+          updatedByEmail: adminUser.email,
+          updatedAtIso: nowIso,
+          updatedAt: FieldValue.serverTimestamp()
+        },
+        { merge: true }
+      );
+
+      await recordServerAuditLog({
+        actorUid: adminUser.uid,
+        actorEmail: adminUser.email,
+        actorName: adminUser.userData?.fullName || adminUser.email,
+        actorRole: adminUser.role,
+        adminTier: adminUser.adminTier,
+        targetType: 'settings',
+        targetId: 'fee_backup_sheets_config',
+        action: 'FEE_BACKUP_SHEETS_CONFIG_UPDATED',
+        category: 'fee_governance',
+        afterState: {
+          targetSpreadsheetId: targetSpreadsheetId || null,
+          targetFolderId: targetFolderId || null
+        },
+        result: 'SUCCESS',
+        reason: 'Updated server-side Service Account Google Sheets backup destination',
+        includeLedger: true
+      });
+
+      const envSheetRaw = String(process.env.GOOGLE_BACKUP_SPREADSHEET_ID || '').trim();
+      const envFolderRaw = String(process.env.GOOGLE_BACKUP_DRIVE_FOLDER_ID || '').trim();
+      const effectiveSheetId = envSheetRaw ? extractGoogleResourceId(envSheetRaw, 'spreadsheet') : targetSpreadsheetId;
+      const effectiveFolderId = envFolderRaw ? extractGoogleResourceId(envFolderRaw, 'folder') : targetFolderId;
+
+      return res.json({
+        configured: Boolean(sa),
+        serviceAccountEmail: sa?.clientEmail || null,
+        activeProjectId: activeCfg.projectId,
+        targetSpreadsheetId: effectiveSheetId,
+        targetSpreadsheetUrl: effectiveSheetId ? `https://docs.google.com/spreadsheets/d/${effectiveSheetId}` : null,
+        targetFolderId: effectiveFolderId,
+        hasEnvSpreadsheetOverride: Boolean(envSheetRaw),
+        hasEnvFolderOverride: Boolean(envFolderRaw)
+      });
+    } catch (err: any) {
+      if (err instanceof GoogleSheetsBackupError) {
+        return res.status(err.status).json({ error: err.message, errorCode: err.errorCode });
+      }
+      console.error('[FEE_BACKUP] save sheets-config error:', err);
+      return res.status(500).json({ error: 'Failed to save Google Sheets backup configuration.' });
+    }
+  });
+
   app.post('/api/fees/backup/sheets-export', rateLimiter(10, 60000), async (req: Request, res: Response) => {
     try {
       const adminUser = await requireAdminAuth(req, res);
@@ -13208,18 +25183,19 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
       const accessToken = String(req.body?.googleAccessToken || '').trim();
       const academicYear = String(req.body?.academicYear || '2083').trim();
       const mode = String(req.body?.mode || 'SNAPSHOT').toUpperCase();
-      const db = getAdminDb();
+      const db = resolveServerDb();
 
       const jobId = `BKP_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
       const nowIso = new Date().toISOString();
 
-      const collectionSpecs: Array<{ tab: string; collection: string; limit: number }> = [
+      const activeCfg = loadServerFirebaseConfig();
+      const collectionSpecs: Array<{ tab: string; collection: string; fallbackCollection?: string; limit: number }> = [
         { tab: 'students', collection: 'users', limit: 2000 },
-        { tab: 'fee_structures', collection: 'feeStructures', limit: 200 },
+        { tab: 'fee_structures', collection: 'feeStructures', fallbackCollection: 'fee_structures', limit: 200 },
         { tab: 'fee_structure_versions', collection: 'fee_structure_versions', limit: 500 },
         { tab: 'student_physical_registers', collection: 'student_physical_registers', limit: 3000 },
-        { tab: 'remit_bills', collection: 'remitBills', limit: 5000 },
-        { tab: 'student_fees', collection: 'studentFees', limit: 5000 },
+        { tab: 'remit_bills', collection: 'remitBills', fallbackCollection: 'remit_bills', limit: 5000 },
+        { tab: 'student_fees', collection: 'studentFees', fallbackCollection: 'student_fees', limit: 5000 },
         { tab: 'transactions', collection: 'transactions', limit: 5000 },
         { tab: 'student_advances', collection: 'student_advances', limit: 3000 },
         { tab: 'refund_records', collection: 'refund_records', limit: 2000 },
@@ -13235,9 +25211,25 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
       for (const spec of collectionSpecs) {
         try {
           const snap = await db.collection(spec.collection).limit(spec.limit).get();
-          let rows = snap.docs.map((d) => sanitizeRecordForBackup({ id: d.id, ...(d.data() || {}) }));
+          const byId = new Map<string, Record<string, any>>();
+          for (const d of snap.docs) {
+            byId.set(d.id, sanitizeRecordForBackup({ id: d.id, ...(d.data() || {}) }));
+          }
+          if (spec.fallbackCollection) {
+            try {
+              const fbSnap = await db.collection(spec.fallbackCollection).limit(spec.limit).get();
+              for (const d of fbSnap.docs) {
+                if (!byId.has(d.id)) {
+                  byId.set(d.id, sanitizeRecordForBackup({ id: d.id, ...(d.data() || {}) }));
+                }
+              }
+            } catch {
+              // Non-fatal fallback collection lookup
+            }
+          }
+          let rows = Array.from(byId.values());
           if (spec.tab === 'students') {
-            rows = rows.filter((r) => String(r.role || '').toLowerCase() === 'student');
+            rows = rows.filter((r: any) => String(r.role || '').toLowerCase() === 'student');
           }
           datasets[spec.tab] = rows;
           tabCounts[spec.tab] = rows.length;
@@ -13247,10 +25239,68 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
         }
       }
 
-      // Derive 14th tab: bill_items from remit_bills
+      // Enrich `fee_structures` from live `settings/fee_structure` document (or official 14-class schedule fallback)
+      try {
+        const OFFICIAL_ACADEMIC_FEE_SCHEDULE = [
+          { className: 'Play Group', admission: 2000, annual: 3000, tuition: 1500, exam: 300, computer: 0 },
+          { className: 'Nursery', admission: 3000, annual: 3000, tuition: 1600, exam: 300, computer: 0 },
+          { className: 'LKG', admission: 3000, annual: 3000, tuition: 1700, exam: 300, computer: 0 },
+          { className: 'UKG', admission: 3000, annual: 3000, tuition: 1800, exam: 400, computer: 0 },
+          { className: 'Class 1', admission: 3500, annual: 3500, tuition: 2000, exam: 400, computer: 250 },
+          { className: 'Class 2', admission: 3500, annual: 3500, tuition: 2200, exam: 450, computer: 300 },
+          { className: 'Class 3', admission: 3500, annual: 3500, tuition: 2400, exam: 450, computer: 300 },
+          { className: 'Class 4', admission: 4000, annual: 3800, tuition: 2600, exam: 500, computer: 400 },
+          { className: 'Class 5', admission: 4000, annual: 3800, tuition: 2800, exam: 500, computer: 400 },
+          { className: 'Class 6', admission: 4000, annual: 4000, tuition: 3000, exam: 500, computer: 450 },
+          { className: 'Class 7', admission: 4000, annual: 4000, tuition: 3300, exam: 600, computer: 450 },
+          { className: 'Class 8', admission: 4500, annual: 5000, tuition: 3600, exam: 600, computer: 500 },
+          { className: 'Class 9', admission: 4500, annual: 5000, tuition: 4000, exam: 700, computer: 500 },
+          { className: 'Class 10', admission: 4500, annual: 5000, tuition: 4300, exam: 700, computer: 500 }
+        ];
+        const liveStructSnap = await db.collection('settings').doc('fee_structure').get();
+        const liveData = liveStructSnap.exists ? (liveStructSnap.data() || {}) : {};
+        const academicRows =
+          Array.isArray(liveData.academic) && liveData.academic.length > 0
+            ? liveData.academic
+            : OFFICIAL_ACADEMIC_FEE_SCHEDULE;
+        const parseNprInt = (val: unknown): number =>
+          Math.max(0, Math.round(Number(String(val ?? 0).replace(/[^0-9.-]/g, '')) || 0));
+
+        const normalizedLive = academicRows.map((row: any, idx: number) => {
+          const clsName = String(row?.className || `Class ${idx}`);
+          const tuition = parseNprInt(row?.tuition ?? row?.tuitionFee ?? 0);
+          const admission = parseNprInt(row?.admission ?? row?.admissionFee ?? 0);
+          const annual = parseNprInt(row?.annual ?? row?.annualFee ?? 0);
+          const exam = parseNprInt(row?.exam ?? row?.examFee ?? 0);
+          const computer = parseNprInt(row?.computer ?? row?.computerFee ?? 0);
+          const totalFee = tuition + admission + annual + exam + computer;
+          return sanitizeRecordForBackup({
+            id: `FS_${String(liveData.academicYear || academicYear)}_${clsName.replace(/\s+/g, '_').toUpperCase()}`,
+            academicYear: String(liveData.academicYear || academicYear),
+            className: clsName,
+            tuition,
+            admission,
+            annual,
+            exam,
+            computer,
+            totalFee,
+            updatedAt: String(liveData.updatedAt || nowIso)
+          });
+        });
+
+        // Authoritatively export the 14 official class fee structure rows
+        datasets.fee_structures = normalizedLive;
+        tabCounts.fee_structures = datasets.fee_structures.length;
+      } catch {
+        // Non-fatal: retain feeStructures collection results
+      }
+
+      // Derive 14th tab: bill_items from remit_bills (supporting both `items` and `itemizedCharges`)
       const billItems: Array<Record<string, any>> = [];
       for (const bill of datasets.remit_bills || []) {
-        const items = Array.isArray(bill.items) ? bill.items : [];
+        const items = Array.isArray(bill.items) && bill.items.length > 0
+          ? bill.items
+          : (Array.isArray(bill.itemizedCharges) ? bill.itemizedCharges : []);
         items.forEach((it: any, idx: number) => {
           billItems.push({
             id: `${bill.id}_item_${idx}`,
@@ -13260,7 +25310,7 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
             academicYear: bill.academicYear || '',
             title: String(it?.title || it?.name || ''),
             category: String(it?.category || ''),
-            amount: Math.round(Number(it?.amount || 0))
+            amount: Math.round(Number(it?.amount ?? it?.total ?? 0))
           });
         });
       }
@@ -13270,16 +25320,39 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
       const totalRows = Object.values(tabCounts).reduce((a, b) => a + b, 0);
       const checksum = crypto.createHash('sha256').update(JSON.stringify(tabCounts)).digest('hex').slice(0, 16);
 
+      let lastSuccessfulBackupIso: string | null = null;
+      try {
+        const recentJobsSnap = await db.collection('backup_export_jobs').limit(25).get();
+        const completedJobs = recentJobsSnap.docs
+          .map((d: any) => d.data() || {})
+          .filter((j: any) => String(j.status || '').toUpperCase() === 'COMPLETED')
+          .sort((a: any, b: any) =>
+            String(b.completedAtIso || b.updatedAtIso || b.createdAtIso || '').localeCompare(
+              String(a.completedAtIso || a.updatedAtIso || a.createdAtIso || '')
+            )
+          );
+        if (completedJobs.length > 0) {
+          lastSuccessfulBackupIso =
+            completedJobs[0].completedAtIso || completedJobs[0].updatedAtIso || completedJobs[0].createdAtIso || null;
+        }
+      } catch {
+        // Non-fatal: proceed with null if no prior backup jobs exist
+      }
+
       const jobRecord: Record<string, any> = {
         id: jobId,
         direction: 'FIRESTORE_TO_SHEETS_ONE_WAY',
         mode,
+        authMethod: mode === 'SERVICE_ACCOUNT_PUSH' ? 'SERVER_SERVICE_ACCOUNT' : (accessToken ? 'CLIENT_OAUTH' : 'SNAPSHOT_ONLY'),
         academicYear,
-        status: accessToken ? 'PROCESSING' : 'READY_FOR_CLIENT_SYNC',
+        sourceProjectId: activeCfg.projectId,
+        sourceDatabaseId: activeCfg.firestoreDatabaseId || '(default)',
+        status: mode === 'SERVICE_ACCOUNT_PUSH' ? 'PROCESSING' : (accessToken ? 'PROCESSING' : 'READY_FOR_CLIENT_SYNC'),
         tabCount: Object.keys(datasets).length,
         tabCounts,
         totalRows,
         checksum,
+        lastSuccessfulBackupIso,
         retryCount: 0,
         initiatedByUid: adminUser.uid,
         initiatedByEmail: adminUser.email,
@@ -13301,19 +25374,225 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
         academicYear,
         action: 'FEE_BACKUP_SNAPSHOT_GENERATED',
         category: 'fee_governance',
-        afterState: { tabCount: Object.keys(datasets).length, totalRows, checksum },
+        afterState: {
+          sourceProjectId: activeCfg.projectId,
+          sourceDatabaseId: activeCfg.firestoreDatabaseId || '(default)',
+          authMethod: jobRecord.authMethod,
+          tabCount: Object.keys(datasets).length,
+          totalRows,
+          checksum
+        },
         result: 'SUCCESS',
-        reason: `One-way backup snapshot prepared (${Object.keys(datasets).length} tabs, ${totalRows} rows)`,
+        reason: `One-way backup snapshot prepared from ${activeCfg.projectId} (${Object.keys(datasets).length} tabs, ${totalRows} rows)`,
         includeLedger: true
       });
+
+      if (mode === 'SERVICE_ACCOUNT_PUSH') {
+        const actorName = adminUser.userData?.fullName || adminUser.email || 'Administrator';
+        const bundle = buildStructuredBackupBundle({
+          academicYear,
+          generatedBy: actorName,
+          rawDatasets: datasets as any,
+          backupId: jobId,
+          exportStatus: 'COMPLETED',
+          generatedAtIso: nowIso,
+          lastSuccessfulBackupIso
+        });
+
+        let savedSheetId = '';
+        let savedFolderId = '';
+        try {
+          const cfgSnap = await db.collection('settings').doc('fee_backup_sheets_config').get();
+          if (cfgSnap.exists) {
+            const cfgData = cfgSnap.data() || {};
+            savedSheetId = String(cfgData.targetSpreadsheetId || '').trim();
+            savedFolderId = String(cfgData.targetFolderId || '').trim();
+          }
+        } catch {
+          // Non-fatal
+        }
+
+        const reqSheetRaw = String(req.body?.targetSpreadsheetInput ?? req.body?.targetSpreadsheetId ?? '').trim();
+        const reqFolderRaw = String(req.body?.targetFolderInput ?? req.body?.targetFolderId ?? '').trim();
+        const envSheetRaw = String(process.env.GOOGLE_BACKUP_SPREADSHEET_ID || '').trim();
+        const envFolderRaw = String(process.env.GOOGLE_BACKUP_DRIVE_FOLDER_ID || '').trim();
+
+        const approvedSheetId = envSheetRaw ? extractGoogleResourceId(envSheetRaw, 'spreadsheet') : savedSheetId;
+        const approvedFolderId = envFolderRaw ? extractGoogleResourceId(envFolderRaw, 'folder') : savedFolderId;
+
+        if (adminUser.adminTier !== 'primary') {
+          let requestedSheetId = '';
+          let requestedFolderId = '';
+          try {
+            requestedSheetId = reqSheetRaw ? extractGoogleResourceId(reqSheetRaw, 'spreadsheet') : '';
+            requestedFolderId = reqFolderRaw ? extractGoogleResourceId(reqFolderRaw, 'folder') : '';
+          } catch (valErr: any) {
+            return res.status(400).json({ error: valErr?.message || 'Invalid Google Sheet or Folder ID.' });
+          }
+          if (
+            (requestedSheetId && requestedSheetId !== approvedSheetId) ||
+            (requestedFolderId && requestedFolderId !== approvedFolderId)
+          ) {
+            return res.status(403).json({
+              error: 'Forbidden: Only Primary Admin can specify a custom Google Sheet or Drive Folder target.'
+            });
+          }
+        }
+
+        const targetSpreadsheetId =
+          adminUser.adminTier === 'primary'
+            ? (reqSheetRaw || approvedSheetId)
+            : approvedSheetId;
+        const targetFolderId =
+          adminUser.adminTier === 'primary'
+            ? (reqFolderRaw || approvedFolderId)
+            : approvedFolderId;
+
+        try {
+          const pushed = await pushBackupSnapshotViaServiceAccount({
+            bundle,
+            targetSpreadsheetId,
+            targetFolderId,
+            shareWithEmails: [adminUser.email, BOOTSTRAP_OWNER_EMAIL],
+            maxRetries: 3
+          });
+
+          const completedIso = new Date().toISOString();
+          await db.collection('backup_export_jobs').doc(jobId).set(
+            {
+              status: 'COMPLETED',
+              authMethod: 'SERVER_SERVICE_ACCOUNT',
+              serviceAccountEmail: pushed.serviceAccountEmail,
+              writeStrategy: pushed.writeStrategy,
+              spreadsheetId: pushed.spreadsheetId,
+              spreadsheetUrl: pushed.spreadsheetUrl,
+              tabsWritten: Object.keys(datasets),
+              retryCount: pushed.retryCount,
+              formattingApplied: pushed.formattingApplied,
+              completedAtIso: completedIso,
+              updatedAtIso: completedIso,
+              updatedAt: FieldValue.serverTimestamp()
+            },
+            { merge: true }
+          );
+
+          await recordServerAuditLog({
+            actorUid: adminUser.uid,
+            actorEmail: adminUser.email,
+            actorName,
+            actorRole: adminUser.role,
+            adminTier: adminUser.adminTier,
+            targetType: 'backup_export_job',
+            targetId: jobId,
+            academicYear,
+            action: 'FEE_BACKUP_COMPLETED',
+            category: 'fee_governance',
+            afterState: {
+              status: 'COMPLETED',
+              authMethod: 'SERVER_SERVICE_ACCOUNT',
+              serviceAccountEmail: pushed.serviceAccountEmail,
+              writeStrategy: pushed.writeStrategy,
+              spreadsheetId: pushed.spreadsheetId,
+              sourceProjectId: activeCfg.projectId,
+              tabsCount: pushed.tabsWritten,
+              retryCount: pushed.retryCount
+            },
+            result: 'SUCCESS',
+            reason: `Server Service Account Sheets backup completed (${pushed.tabsWritten} tabs, ${totalRows} rows, strategy=${pushed.writeStrategy})`,
+            includeLedger: true
+          });
+
+          return res.json({
+            success: true,
+            jobId,
+            authMethod: 'SERVER_SERVICE_ACCOUNT',
+            serviceAccountEmail: pushed.serviceAccountEmail,
+            writeStrategy: pushed.writeStrategy,
+            spreadsheetId: pushed.spreadsheetId,
+            spreadsheetUrl: pushed.spreadsheetUrl,
+            tabsWritten: pushed.tabsWritten,
+            totalSheetsCreated: pushed.totalSheetsCreated,
+            formattingApplied: pushed.formattingApplied,
+            retryCount: pushed.retryCount,
+            sourceProjectId: activeCfg.projectId,
+            sourceDatabaseId: activeCfg.firestoreDatabaseId || '(default)',
+            checksum,
+            tabCounts,
+            totalRows,
+            generatedAtIso: nowIso,
+            completedAtIso: completedIso
+          });
+        } catch (pushErr: any) {
+          const failedIso = new Date().toISOString();
+          const errMessage = String(pushErr?.message || 'Service Account Google Sheets export failed').slice(0, 800);
+          const errorCode = pushErr instanceof GoogleSheetsBackupError ? pushErr.errorCode : 'GOOGLE_SHEETS_PUSH_FAILED';
+          const serviceAccountEmail =
+            pushErr instanceof GoogleSheetsBackupError
+              ? pushErr.serviceAccountEmail
+              : resolveGoogleSheetsServiceAccount()?.clientEmail || null;
+          const activationUrls = pushErr instanceof GoogleSheetsBackupError ? pushErr.activationUrls : [];
+          const retryCount = pushErr instanceof GoogleSheetsBackupError ? pushErr.retryCount : 0;
+
+          await db.collection('backup_export_jobs').doc(jobId).set(
+            {
+              status: 'FAILED',
+              authMethod: 'SERVER_SERVICE_ACCOUNT',
+              serviceAccountEmail,
+              errorCode,
+              errorMessage: errMessage,
+              retryCount,
+              failedAtIso: failedIso,
+              updatedAtIso: failedIso,
+              updatedAt: FieldValue.serverTimestamp()
+            },
+            { merge: true }
+          );
+
+          await recordServerAuditLog({
+            actorUid: adminUser.uid,
+            actorEmail: adminUser.email,
+            actorName,
+            actorRole: adminUser.role,
+            adminTier: adminUser.adminTier,
+            targetType: 'backup_export_job',
+            targetId: jobId,
+            academicYear,
+            action: 'FEE_BACKUP_FAILED',
+            category: 'fee_governance',
+            afterState: {
+              status: 'FAILED',
+              authMethod: 'SERVER_SERVICE_ACCOUNT',
+              serviceAccountEmail,
+              errorCode,
+              sourceProjectId: activeCfg.projectId,
+              retryCount
+            },
+            result: 'FAILED',
+            reason: errMessage,
+            includeLedger: true
+          });
+
+          return res.status(pushErr instanceof GoogleSheetsBackupError ? pushErr.status : 500).json({
+            success: false,
+            jobId,
+            error: errMessage,
+            errorCode,
+            serviceAccountEmail,
+            activationUrls
+          });
+        }
+      }
 
       return res.json({
         success: true,
         jobId,
+        sourceProjectId: activeCfg.projectId,
+        sourceDatabaseId: activeCfg.firestoreDatabaseId || '(default)',
         checksum,
         tabCounts,
         totalRows,
         generatedAtIso: nowIso,
+        lastSuccessfulBackupIso,
         datasets
       });
     } catch (err: any) {
@@ -13326,15 +25605,688 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
     try {
       const adminUser = await requireAdminAuth(req, res);
       if (!adminUser) return;
-      const db = getAdminDb();
+      const db = resolveServerDb();
       const snap = await db.collection('backup_export_jobs').limit(25).get();
       const jobs = snap.docs
-        .map((d) => ({ id: d.id, ...(d.data() || {}) }))
+        .map((d: any) => ({ id: d.id, ...(d.data() || {}) }))
         .sort((a: any, b: any) => String(b.createdAtIso || '').localeCompare(String(a.createdAtIso || '')));
       return res.json({ success: true, jobs });
     } catch (err: any) {
       console.error('[FEE_BACKUP] status error:', err);
       return res.status(500).json({ error: 'Failed to load backup job status.' });
+    }
+  });
+
+  app.post('/api/fees/backup/status', rateLimiter(30, 60000), async (req: Request, res: Response) => {
+    try {
+      const adminUser = await requireAdminAuth(req, res);
+      if (!adminUser) return;
+
+      const body = req.body || {};
+      const jobId = String(body.jobId || '').trim();
+      const status = String(body.status || '').trim().toUpperCase();
+      if (!jobId || !['COMPLETED', 'FAILED'].includes(status)) {
+        return res.status(400).json({ error: 'Valid jobId and status (COMPLETED or FAILED) are required.' });
+      }
+
+      const db = resolveServerDb();
+      const jobRef = db.collection('backup_export_jobs').doc(jobId);
+      const jobSnap = await jobRef.get();
+      if (!jobSnap.exists) {
+        return res.status(404).json({ error: 'Backup export job not found.' });
+      }
+
+      const nowIso = new Date().toISOString();
+      const retryCount = Math.max(0, Math.round(Number(body.retryCount || 0)));
+      const tabsWritten = Array.isArray(body.tabsWritten) ? body.tabsWritten.map((t: any) => String(t)) : undefined;
+      const updatePayload: Record<string, any> = {
+        status,
+        retryCount,
+        updatedAtIso: nowIso,
+        updatedAt: FieldValue.serverTimestamp()
+      };
+      if (status === 'COMPLETED') {
+        updatePayload.completedAtIso = nowIso;
+        if (body.spreadsheetId) updatePayload.spreadsheetId = String(body.spreadsheetId).trim();
+        if (body.spreadsheetUrl) updatePayload.spreadsheetUrl = String(body.spreadsheetUrl).trim();
+        if (tabsWritten) updatePayload.tabsWritten = tabsWritten;
+      } else {
+        updatePayload.failedAtIso = nowIso;
+        updatePayload.errorMessage = String(body.errorMessage || 'Google Sheets backup sync failed').trim().slice(0, 500);
+      }
+
+      await jobRef.set(updatePayload, { merge: true });
+
+      await recordServerAuditLog({
+        actorUid: adminUser.uid,
+        actorEmail: adminUser.email,
+        actorName: adminUser.userData?.fullName || adminUser.email,
+        actorRole: adminUser.role,
+        adminTier: adminUser.adminTier,
+        targetType: 'backup_export_job',
+        targetId: jobId,
+        action: status === 'COMPLETED' ? 'FEE_BACKUP_COMPLETED' : 'FEE_BACKUP_FAILED',
+        category: 'fee_governance',
+        afterState: {
+          status,
+          retryCount,
+          spreadsheetId: updatePayload.spreadsheetId || null,
+          tabsCount: tabsWritten ? tabsWritten.length : 0
+        },
+        result: status === 'COMPLETED' ? 'SUCCESS' : 'FAILED',
+        reason: status === 'COMPLETED'
+          ? `One-way Sheets backup completed (${tabsWritten?.length || 0} tabs, ${retryCount} retries)`
+          : updatePayload.errorMessage,
+        includeLedger: true
+      });
+
+      return res.json({ success: true, jobId, status, retryCount });
+    } catch (err: any) {
+      console.error('[FEE_BACKUP] update status error:', err);
+      return res.status(500).json({ error: 'Failed to update backup job status.' });
+    }
+  });
+
+  // 4c. Durable & Idempotent Restore Rehearsal Audit Persistence Endpoint (DEFECT-BKP-01 Remediation)
+  app.post('/api/fees/backup/restore-rehearsal-audit', rateLimiter(30, 60000), async (req: Request, res: Response) => {
+    try {
+      const adminUser = await requireAdminAuth(req, res);
+      if (!adminUser) return;
+
+      const body = req.body || {};
+
+      // Security safeguard #5: Reject if incoming audit payload contains any raw secrets/tokens/PINs
+      if (containsSensitiveKeyRecursive(body)) {
+        return res.status(400).json({
+          code: 'SENSITIVE_PAYLOAD_REJECTED',
+          error: 'Restore rehearsal audit payload must never contain access tokens, PINs, secrets, or sensitive credentials.'
+        });
+      }
+
+      const backupJobId = String(body.backupJobId || body.jobId || '').trim().slice(0, 128);
+      if (!backupJobId) {
+        return res.status(400).json({ error: 'backupJobId is required to persist a restore rehearsal audit event.' });
+      }
+
+      const rawPkgYear = String(body.academicYear || body.packageAcademicYear || '').trim();
+      const rawExpectedYear = String(body.expectedAcademicYear || rawPkgYear || '').trim();
+      const normPkgYear = rawPkgYear.replace(/\D/g, '').trim();
+      const normExpectedYear = rawExpectedYear.replace(/\D/g, '').trim();
+      const serverAcademicYearMatched =
+        Boolean(normPkgYear && normExpectedYear && normPkgYear === normExpectedYear) &&
+        body.academicYearMatched !== false;
+
+      const checksumMatched = body.checksumMatched === true;
+      const schemaComplete = body.schemaComplete === true;
+      const zeroSensitiveKeysDetected = body.zeroSensitiveKeysDetected === true;
+      const clientErrors = Array.isArray(body.errors)
+        ? body.errors.map((e: any) => String(e).slice(0, 300)).slice(0, 20)
+        : [];
+      if (!serverAcademicYearMatched && !clientErrors.some((e: string) => /academic year/i.test(e))) {
+        clientErrors.push(
+          `Academic year mismatch: backup package academicYear "${rawPkgYear || 'unspecified'}" does not match expected session "${rawExpectedYear || 'unspecified'}".`
+        );
+      }
+
+      // Fail-closed status derivation (Safeguard #6: a failed rehearsal can NEVER be recorded as PASSED)
+      const serverDerivedPassed =
+        checksumMatched &&
+        schemaComplete &&
+        zeroSensitiveKeysDetected &&
+        serverAcademicYearMatched &&
+        clientErrors.length === 0 &&
+        body.valid !== false;
+
+      const finalStatus: 'PASSED' | 'FAILED' = serverDerivedPassed ? 'PASSED' : 'FAILED';
+      const clientRequestedStatus = String(body.finalStatus || body.status || '').trim().toUpperCase();
+      const forcedPassRejected = clientRequestedStatus === 'PASSED' && !serverDerivedPassed;
+
+      const activeCfg = loadServerFirebaseConfig();
+      const sourceProjectId = String(body.sourceProjectId || activeCfg.projectId || '').trim();
+      const sourceDatabaseId = String(body.sourceDatabaseId || activeCfg.firestoreDatabaseId || '(default)').trim();
+      const checksumSha256 = String(body.checksumSha256 || '').trim().slice(0, 128);
+      const totalRestoredRecords = Math.max(0, Math.round(Number(body.totalRestoredRecords || 0)));
+
+      const rawTotals = body.financialTotals && typeof body.financialTotals === 'object' ? body.financialTotals : {};
+      const financialTotals = {
+        activeBillsTotal: Math.round(Number(rawTotals.activeBillsTotal || 0)),
+        successfulCollectionsTotal: Math.round(Number(rawTotals.successfulCollectionsTotal || 0)),
+        refundsTotal: Math.round(Number(rawTotals.refundsTotal || 0))
+      };
+
+      const rawCounts =
+        body.restoredCollectionCounts && typeof body.restoredCollectionCounts === 'object'
+          ? body.restoredCollectionCounts
+          : {};
+      const restoredCollectionCounts: Record<string, number> = {};
+      for (const [k, v] of Object.entries(rawCounts)) {
+        if (!BACKUP_SENSITIVE_KEY_REGEX.test(k)) {
+          restoredCollectionCounts[String(k).slice(0, 64)] = Math.max(0, Math.round(Number(v || 0)));
+        }
+      }
+
+      const rawRehearsalKey = String(body.rehearsalKey || body.rehearsalId || '').trim();
+      const deterministicKeyHash = crypto
+        .createHash('sha256')
+        .update(
+          rawRehearsalKey ||
+            `${backupJobId}::${checksumSha256}::${normPkgYear}::${normExpectedYear}::${finalStatus}::${totalRestoredRecords}`
+        )
+        .digest('hex')
+        .slice(0, 16);
+
+      const safeJobSlug = backupJobId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
+      const auditId = `RESTORE_AUDIT_${safeJobSlug}_${deterministicKeyHash}`;
+
+      const db = resolveServerDb();
+      const auditRef = db.collection('backup_restore_rehearsals').doc(auditId);
+      const jobRef = db.collection('backup_export_jobs').doc(backupJobId);
+      const nowIso = new Date().toISOString();
+      const actorName = String(adminUser.userData?.fullName || adminUser.email || 'Administrator');
+
+      const txOutcome = await db.runTransaction(async (tx: any) => {
+        const [existingAuditSnap, jobSnap] = await Promise.all([tx.get(auditRef), tx.get(jobRef)]);
+        if (existingAuditSnap.exists) {
+          const existingData = existingAuditSnap.data() || {};
+          return {
+            ok: true,
+            deduplicated: true,
+            record: existingData
+          };
+        }
+
+        const resolvedSourceProject =
+          sourceProjectId || (jobSnap.exists ? String(jobSnap.data()?.sourceProjectId || '') : '') || activeCfg.projectId;
+        const resolvedSourceDb =
+          sourceDatabaseId || (jobSnap.exists ? String(jobSnap.data()?.sourceDatabaseId || '') : '') || '(default)';
+
+        const auditRecord = sanitizeRecordForBackup({
+          id: auditId,
+          auditId,
+          rehearsalKey: rawRehearsalKey || deterministicKeyHash,
+          backupJobId,
+          actorUid: adminUser.uid,
+          actorEmail: adminUser.email,
+          actorName,
+          actorRole: adminUser.role,
+          adminTier: adminUser.adminTier,
+          timestamp: nowIso,
+          timestampIso: nowIso,
+          academicYear: rawPkgYear || rawExpectedYear,
+          expectedAcademicYear: rawExpectedYear,
+          academicYearMatched: serverAcademicYearMatched,
+          sourceProject: resolvedSourceProject,
+          sourceProjectId: resolvedSourceProject,
+          sourceDatabase: resolvedSourceDb,
+          sourceDatabaseId: resolvedSourceDb,
+          checksumSha256,
+          checksumMatched,
+          checksumVerificationResult: checksumMatched ? 'VERIFIED' : 'FAILED',
+          schemaComplete,
+          schemaVerificationResult: schemaComplete ? 'COMPLETE' : 'INCOMPLETE',
+          zeroSensitiveKeysDetected,
+          totalRestoredRecords,
+          restoredCollectionCounts,
+          financialTotals,
+          errors: clientErrors,
+          forcedPassRejected,
+          finalStatus,
+          mode: 'ISOLATED_IN_MEMORY_STAGING_DRY_RUN'
+        });
+
+        tx.set(auditRef, {
+          ...auditRecord,
+          createdAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp()
+        });
+
+        if (jobSnap.exists) {
+          tx.set(
+            jobRef,
+            {
+              lastRestoreRehearsalAuditId: auditId,
+              lastRestoreRehearsalStatus: finalStatus,
+              lastRestoreRehearsalAtIso: nowIso,
+              lastRestoreRehearsalActorUid: adminUser.uid,
+              lastRestoreRehearsalChecksumResult: checksumMatched ? 'VERIFIED' : 'FAILED',
+              lastRestoreRehearsalSchemaResult: schemaComplete ? 'COMPLETE' : 'INCOMPLETE',
+              lastRestoreRehearsalZeroLeaks: zeroSensitiveKeysDetected,
+              lastRestoreRehearsalAcademicYearMatched: serverAcademicYearMatched,
+              updatedAtIso: nowIso,
+              updatedAt: FieldValue.serverTimestamp()
+            },
+            { merge: true }
+          );
+        }
+
+        return {
+          ok: true,
+          deduplicated: false,
+          record: auditRecord
+        };
+      });
+
+      const savedRecord = (txOutcome as any).record;
+      const deduplicated = Boolean((txOutcome as any).deduplicated);
+
+      if (!deduplicated) {
+        await recordServerAuditLog({
+          actorUid: adminUser.uid,
+          actorEmail: adminUser.email,
+          actorName,
+          actorRole: adminUser.role,
+          adminTier: adminUser.adminTier,
+          targetType: 'backup_restore_rehearsal',
+          targetId: auditId,
+          academicYear: savedRecord.academicYear,
+          action: finalStatus === 'PASSED' ? 'FEE_RESTORE_REHEARSAL_PASSED' : 'FEE_RESTORE_REHEARSAL_FAILED',
+          category: 'fee_governance',
+          afterState: savedRecord,
+          result: finalStatus === 'PASSED' ? 'SUCCESS' : 'FAILED',
+          reason:
+            finalStatus === 'PASSED'
+              ? `Staging restore rehearsal PASSED for job ${backupJobId} (${totalRestoredRecords} records, checksum VERIFIED, schema COMPLETE, 0 secret leaks)`
+              : `Staging restore rehearsal FAILED for job ${backupJobId}: ${clientErrors.join('; ') || 'Integrity check failed'}`,
+          includeLedger: true
+        });
+      }
+
+      return res.status(deduplicated ? 200 : 201).json({
+        success: true,
+        auditId,
+        deduplicated,
+        finalStatus: savedRecord.finalStatus,
+        timestampIso: savedRecord.timestampIso,
+        sourceProjectId: savedRecord.sourceProjectId,
+        sourceDatabaseId: savedRecord.sourceDatabaseId,
+        forcedPassRejected: Boolean(savedRecord.forcedPassRejected),
+        record: savedRecord
+      });
+    } catch (err: any) {
+      console.error('[FEE_BACKUP] restore-rehearsal-audit error:', err);
+      return res.status(500).json({ error: 'Failed to persist durable restore rehearsal audit event.' });
+    }
+  });
+
+  // 5. Physical Register Posting Queue Status Update Endpoint (Step 8A Pre-Lockdown Migration)
+  app.post('/api/fees/physical-register/posting-status', rateLimiter(120, 60000), async (req: Request, res: Response) => {
+    try {
+      const adminUser = await requireAdminAuth(req, res);
+      if (!adminUser) return;
+
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+
+      // Reject any unauthorized financial, privilege, or immutable metadata fields in payload
+      const FORBIDDEN_FINANCIAL_KEYS = [
+        'amount',
+        'totalAmount',
+        'paidAmount',
+        'dueAmount',
+        'refundAmount',
+        'refundedAmount',
+        'cashTendered',
+        'cashCollection',
+        'cashReceived',
+        'variance',
+        'openingCashBalance',
+        'expectedClosingCash',
+        'closingBalance',
+        'isLocked',
+        'allocations',
+        'studentFees',
+        'financialStatus',
+        'approvalStatus',
+        'adminTier',
+        'balance',
+        'advanceBalance',
+        'paymentGroupId',
+        'receiptNo',
+        'receipt',
+        'billNo',
+        'transactionStatus',
+        'txStatus',
+        'paymentStatus',
+        'discount',
+        'concession',
+        'scholarship',
+        'fine',
+        'feeAmount',
+        'netPayable',
+        'role',
+        'uid',
+        'physicalPostedByUid',
+        'physicalPostedByName',
+        'physicalPostedAtIso',
+        'createdAt',
+        'updatedAt',
+        'createdAtIso',
+        'updatedAtIso'
+      ];
+      for (const forbiddenKey of FORBIDDEN_FINANCIAL_KEYS) {
+        if (Object.prototype.hasOwnProperty.call(body, forbiddenKey)) {
+          return res.status(400).json({
+            code: 'UNAUTHORIZED_FINANCIAL_FIELD',
+            error: `Forbidden field "${forbiddenKey}" cannot be supplied when updating physical posting status.`
+          });
+        }
+      }
+      if (containsSensitiveKeyRecursive(body)) {
+        return res.status(400).json({
+          code: 'SENSITIVE_PAYLOAD_REJECTED',
+          error: 'Physical posting status payload must never include secrets, tokens, or PINs.'
+        });
+      }
+
+      const ALLOWED_COLLECTIONS = new Set(['remitBills', 'transactions', 'refund_records', 'cash_ledger']);
+      const collectionName = String(body.collectionName || '').trim();
+      if (!ALLOWED_COLLECTIONS.has(collectionName)) {
+        return res.status(400).json({
+          code: 'INVALID_COLLECTION',
+          error: 'collectionName must be one of: remitBills, transactions, refund_records, cash_ledger.'
+        });
+      }
+
+      const docId = String(body.docId || '').trim();
+      if (!docId || docId.length > 128 || docId.includes('/') || docId.includes('..') || !/^[a-zA-Z0-9_.:-]+$/.test(docId)) {
+        return res.status(400).json({
+          code: 'INVALID_DOC_ID',
+          error: 'A valid target docId is required.'
+        });
+      }
+
+      const ALLOWED_POSTING_STATUSES = new Set(['Pending', 'Posted', 'Correction Required']);
+      const nextStatus = String(body.status || '').trim() as 'Pending' | 'Posted' | 'Correction Required';
+      if (!ALLOWED_POSTING_STATUSES.has(nextStatus)) {
+        return res.status(400).json({
+          code: 'INVALID_POSTING_STATUS',
+          error: 'status must be one of: Pending, Posted, Correction Required.'
+        });
+      }
+
+      const rawIdempotencyKey = String(body.idempotencyKey || req.headers['x-operation-id'] || '').trim();
+      const hasExplicitIdemKey = rawIdempotencyKey.length > 0;
+      const cleanIdempotencyKey = hasExplicitIdemKey
+        ? rawIdempotencyKey.replace(/[^a-zA-Z0-9_.:-]/g, '_').slice(0, 128)
+        : '';
+      if (hasExplicitIdemKey && !cleanIdempotencyKey) {
+        return res.status(400).json({
+          code: 'INVALID_IDEMPOTENCY_KEY',
+          error: 'idempotencyKey contains no valid identifier characters.'
+        });
+      }
+
+      const expectedStudentId = String(body.expectedStudentId || '').trim();
+      const expectedRefNo = String(body.expectedRefNo || '').trim();
+      const requestedRegisterRef =
+        typeof body.physicalRegisterRef === 'string'
+          ? body.physicalRegisterRef.trim().replace(/[\r\n\t]+/g, ' ').slice(0, 80)
+          : '';
+      const sanitizedNote =
+        typeof body.note === 'string'
+          ? body.note.trim().replace(/[\r\n\t]+/g, ' ').slice(0, 300)
+          : '';
+
+      const db = resolveServerDb();
+      const targetRef = db.collection(collectionName).doc(docId);
+      const idemLockRef = cleanIdempotencyKey
+        ? db.collection('physical_posting_locks').doc(cleanIdempotencyKey)
+        : null;
+      const actorName = String(adminUser.userData?.fullName || adminUser.email || 'Administrator').trim();
+      const nowIso = new Date().toISOString();
+
+      const ALLOWED_TRANSITIONS: Record<'Pending' | 'Posted' | 'Correction Required', string[]> = {
+        Pending: ['Posted', 'Correction Required'],
+        Posted: ['Correction Required'],
+        'Correction Required': ['Posted']
+      };
+
+      const txResult = await db.runTransaction(async (tx: any) => {
+        const reads: Promise<any>[] = [tx.get(targetRef)];
+        if (idemLockRef) {
+          reads.push(tx.get(idemLockRef));
+        }
+        const [targetSnap, idemSnap] = await Promise.all(reads);
+
+        if (idemSnap && idemSnap.exists) {
+          return {
+            ok: false,
+            status: 409,
+            code: 'DUPLICATE_POSTING_UPDATE',
+            error: 'Duplicate physical posting status update request detected (idempotency key already used).'
+          };
+        }
+
+        if (!targetSnap.exists) {
+          return {
+            ok: false,
+            status: 404,
+            code: 'RECORD_NOT_FOUND',
+            error: `Financial record ${collectionName}/${docId} was not found.`
+          };
+        }
+
+        const targetData = (targetSnap.data() || {}) as Record<string, any>;
+
+        // Validate authentic financial record shape for target collection
+        const hasValidShape =
+          collectionName === 'cash_ledger'
+            ? Boolean(
+                targetData.type !== undefined ||
+                  targetData.amount !== undefined ||
+                  targetData.category ||
+                  targetData.description ||
+                  targetData.dateBS ||
+                  targetData.date
+              )
+            : Boolean(
+                targetData.studentId ||
+                  targetData.billNo ||
+                  targetData.receiptNo ||
+                  targetData.receipt ||
+                  targetData.refundNo ||
+                  targetData.amount !== undefined ||
+                  targetData.totalAmount !== undefined ||
+                  targetData.refundAmount !== undefined
+              );
+
+        if (!hasValidShape) {
+          return {
+            ok: false,
+            status: 400,
+            code: 'INVALID_FINANCIAL_RECORD',
+            error: `Target document ${collectionName}/${docId} does not match expected financial record schema.`
+          };
+        }
+
+        // Validate record ownership & reference number if caller specified them
+        const authoritativeStudentId = String(targetData.studentId || '').trim();
+        if (expectedStudentId && authoritativeStudentId !== expectedStudentId) {
+          return {
+            ok: false,
+            status: 403,
+            code: 'RECORD_OWNERSHIP_MISMATCH',
+            error: 'Financial record student ownership mismatch.'
+          };
+        }
+
+        if (expectedRefNo) {
+          const validRefs = new Set(
+            [
+              targetSnap.id,
+              targetData.id,
+              targetData.billNo,
+              targetData.receiptNo,
+              targetData.receipt,
+              targetData.refundNo
+            ]
+              .map((v) => String(v || '').trim())
+              .filter(Boolean)
+          );
+          if (!validRefs.has(expectedRefNo)) {
+            return {
+              ok: false,
+              status: 403,
+              code: 'RECORD_OWNERSHIP_MISMATCH',
+              error: 'Financial record reference identifier mismatch.'
+            };
+          }
+        }
+
+        const rawCurrentStatus = String(targetData.physicalPostingStatus || 'Pending').trim();
+        const currentStatus = (
+          ALLOWED_POSTING_STATUSES.has(rawCurrentStatus) ? rawCurrentStatus : 'Pending'
+        ) as 'Pending' | 'Posted' | 'Correction Required';
+
+        const allowedNext = ALLOWED_TRANSITIONS[currentStatus] || [];
+        if (currentStatus === nextStatus || !allowedNext.includes(nextStatus)) {
+          return {
+            ok: false,
+            status: 409,
+            code: 'INVALID_STATUS_TRANSITION',
+            error: `Invalid physical posting status transition from "${currentStatus}" to "${nextStatus}".`
+          };
+        }
+
+        // Optional authoritative physical register mapping read BEFORE any writes in transaction
+        let authoritativeRegisterRef = String(targetData.physicalRegisterRef || '').trim();
+        if (authoritativeStudentId) {
+          const cleanYear =
+            String(targetData.academicYear || getBSYearMonthDate(new Date()).year || '2083').replace(/[^0-9]/g, '') ||
+            '2083';
+          const cleanStuSlug = authoritativeStudentId.replace(/[^a-zA-Z0-9_-]/g, '_');
+          const regDocId = `${cleanStuSlug}_${cleanYear}`;
+          const regSnap = await tx.get(db.collection('student_physical_registers').doc(regDocId));
+          if (regSnap.exists) {
+            const dbRegRef = String(regSnap.data()?.physicalRegisterRef || '').trim();
+            if (dbRegRef) {
+              authoritativeRegisterRef = dbRegRef;
+            }
+          }
+        }
+        const resolvedRegisterRef = authoritativeRegisterRef || requestedRegisterRef;
+
+        // Strict field whitelist update — never touches amounts, balances, or payment statuses
+        const updatePayload: Record<string, any> = {
+          physicalPostingStatus: nextStatus,
+          physicalPostedByUid: adminUser.uid,
+          physicalPostedByName: actorName,
+          physicalPostedAtIso: nowIso,
+          updatedAt: FieldValue.serverTimestamp()
+        };
+        if (resolvedRegisterRef) {
+          updatePayload.physicalRegisterRef = resolvedRegisterRef;
+        }
+        if (sanitizedNote) {
+          updatePayload.physicalPostingNote = sanitizedNote;
+        }
+
+        tx.update(targetRef, updatePayload);
+
+        if (idemLockRef) {
+          tx.set(idemLockRef, {
+            idempotencyKey: cleanIdempotencyKey,
+            collectionName,
+            docId,
+            previousStatus: currentStatus,
+            status: nextStatus,
+            actorUid: adminUser.uid,
+            actorEmail: adminUser.email,
+            createdAtIso: nowIso,
+            createdAt: FieldValue.serverTimestamp()
+          });
+        }
+
+        const refNo = String(
+          targetData.billNo || targetData.receiptNo || targetData.receipt || targetData.refundNo || docId
+        ).trim();
+        const studentName = String(targetData.studentName || 'Student').trim();
+        const academicYear = String(targetData.academicYear || '').trim();
+        const auditReason =
+          sanitizedNote ||
+          `Marked ${collectionName}/${docId} physical ledger posting as ${nextStatus} (from ${currentStatus})`;
+
+        const auditId = `POST_${collectionName}_${docId.replace(/[^a-zA-Z0-9_-]/g, '_')}_${Date.now()}_${crypto
+          .randomBytes(3)
+          .toString('hex')}`.slice(0, 128);
+
+        const auditPayload: Record<string, any> = {
+          actionType: 'PHYSICAL_POSTING_STATUS_UPDATED',
+          action: 'PHYSICAL_POSTING_STATUS_UPDATED',
+          category: 'physical_register',
+          actorUid: adminUser.uid,
+          adminUid: adminUser.uid,
+          actorEmail: adminUser.email || '',
+          adminEmail: adminUser.email || '',
+          actorName,
+          adminName: actorName,
+          actorRole: adminUser.role,
+          adminTier: adminUser.adminTier || '',
+          targetType: collectionName,
+          targetUid: authoritativeStudentId || '',
+          targetId: docId,
+          targetName: studentName,
+          studentUid: authoritativeStudentId || '',
+          studentId: authoritativeStudentId || '',
+          studentName,
+          studentClass: String(targetData.class || targetData.studentClass || '-'),
+          academicYear,
+          receipt: refNo,
+          previousValue: currentStatus,
+          newValue: nextStatus,
+          beforeState: {
+            physicalPostingStatus: currentStatus,
+            physicalRegisterRef: targetData.physicalRegisterRef || ''
+          },
+          afterState: {
+            physicalPostingStatus: nextStatus,
+            physicalRegisterRef: resolvedRegisterRef || '',
+            physicalPostedByUid: adminUser.uid,
+            physicalPostedByName: actorName,
+            physicalPostedAtIso: nowIso
+          },
+          result: 'SUCCESS',
+          reason: auditReason,
+          timestamp: FieldValue.serverTimestamp(),
+          createdAt: FieldValue.serverTimestamp(),
+          timestampStr: nowIso,
+          date: nowIso.split('T')[0]
+        };
+
+        tx.set(db.collection('audit_logs').doc(auditId), auditPayload);
+        tx.set(db.collection('ledger_audit_logs').doc(auditId), auditPayload);
+
+        return {
+          ok: true,
+          collectionName,
+          docId,
+          refNo,
+          previousStatus: currentStatus,
+          status: nextStatus,
+          physicalRegisterRef: resolvedRegisterRef || '',
+          physicalPostedByUid: adminUser.uid,
+          physicalPostedByName: actorName,
+          physicalPostedAtIso: nowIso,
+          auditId
+        };
+      });
+
+      if (!txResult.ok) {
+        return res.status(txResult.status || 400).json({
+          code: txResult.code,
+          error: txResult.error
+        });
+      }
+
+      return res.status(200).json({
+        success: true,
+        ...txResult
+      });
+    } catch (err: any) {
+      console.error('[PHYSICAL_REGISTER] posting-status update error:', err);
+      return res.status(500).json({
+        code: 'POSTING_STATUS_UPDATE_FAILED',
+        error: 'Failed to update physical posting status: ' + (err?.message || 'Unknown error')
+      });
     }
   });
 
@@ -13371,7 +26323,20 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
   app.post('/api/internal/process-outbox', rateLimiter(30, 60000), handleOutboxDrainRequest);
   app.get('/api/internal/process-outbox', rateLimiter(30, 60000), handleOutboxDrainRequest);
   app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({ ok: true, status: 'healthy' });
+    const activeCfg = loadServerFirebaseConfig();
+    const strictStaging = isStrictStagingAuthEnforced(activeCfg.projectId);
+    res.json({
+      ok: true,
+      status: 'healthy',
+      activeFirebaseProjectId: activeCfg.projectId,
+      activeFirestoreDatabaseId: activeCfg.firestoreDatabaseId || '(default)',
+      stagingIsolated: activeCfg.projectId !== PROTECTED_PRODUCTION_PROJECT_ID,
+      crossProjectTokenBridgeDisabled: strictStaging,
+      strictStagingTokenVerification: strictStaging,
+      expectedAuthDomain: activeCfg.projectId !== PROTECTED_PRODUCTION_PROJECT_ID
+        ? `${activeCfg.projectId}.firebaseapp.com`
+        : `${PROTECTED_PRODUCTION_PROJECT_ID}.firebaseapp.com`
+    });
   });
 
   if (!options?.skipOutboxWorker) {
@@ -13401,7 +26366,13 @@ export async function createApp(options?: { skipVite?: boolean; skipOutboxWorker
     } else {
       const viteModuleName = 'vite';
       const { createServer: createViteServer } = await import(viteModuleName);
+      const activeCfgForVite = loadServerFirebaseConfig();
+      const isViteStagingMode =
+        process.env.REQUIRE_ISOLATED_STAGING === 'true' ||
+        (activeCfgForVite.projectId !== PROTECTED_PRODUCTION_PROJECT_ID &&
+          process.env.USE_FIREBASE_EMULATOR !== 'true');
       const vite = await createViteServer({
+        ...(isViteStagingMode ? { mode: 'staging' } : {}),
         server: {
           middlewareMode: true,
           hmr: false,

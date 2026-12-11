@@ -5,7 +5,7 @@ import { Search, Printer, Edit2, CornerUpLeft, Download, Calendar, Filter, Chevr
 import QRCode from 'react-qr-code';
 import { db, auth } from '../../firebase';
 import { onAuthStateChanged } from 'firebase/auth';
-import { collection, doc, writeBatch, query, where, getDocs, deleteField, addDoc, serverTimestamp, onSnapshot, getDoc, increment, limit } from 'firebase/firestore';
+import { collection, doc, query, onSnapshot, getDoc, limit } from 'firebase/firestore';
 import { toPng } from 'html-to-image';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
@@ -14,10 +14,20 @@ import 'nepali-datepicker-reactjs/dist/index.css';
 import NepaliDate from 'nepali-date-converter';
 import { exportToPDF } from '../../lib/pdfExport';
 import { exportToExcel, exportMultiSheetExcel } from '../../lib/excelExport';
-import { recordLedgerAuditLog } from '../../lib/auditLogger';
-import { cancelPaymentTransaction } from '../../lib/paymentCancellationEngine';
-import { processPaymentRefund, deleteSystemTransactionSafe } from '../../lib/paymentRefundEngine';
+import { deleteSystemTransactionSafe } from '../../lib/paymentRefundEngine';
+import { computeTransactionNetCash } from '../../../api/_lib/feeReversalAllocator';
+import {
+  DEFAULT_FEE_POLICY,
+  fetchFeePolicy,
+  executeServerRefund,
+  executeServerCancellation,
+  executeServerCashLedgerSave,
+  executeServerCashLedgerUpdate,
+  executeServerCashLedgerCancel
+} from '../../lib/feePolicyEngine';
 import SecurityPasswordConfirmModal from './SecurityPasswordConfirmModal';
+import PrimaryAdminApprovalModal from './PrimaryAdminApprovalModal';
+import { useUnsavedWork } from '../../contexts/UnsavedWorkContext';
 const logoImage = "/logo.png";
 
 export default function TransactionHistoryTab({ transactionsData, studentsData = [], onRefresh, initialSearchTerm = '', onSearchTermChange }: { transactionsData: any[], studentsData?: any[], onRefresh: () => void, initialSearchTerm?: string, onSearchTermChange?: (val: string) => void }) {
@@ -57,7 +67,14 @@ export default function TransactionHistoryTab({ transactionsData, studentsData =
   const [cashRemarks, setCashRemarks] = useState('');
   const [cashSource, setCashSource] = useState('A/C');
   const [savingCash, setSavingCash] = useState(false);
-  const [activeAdminName, setActiveAdminName] = useState<string>('Rahul Sah');
+  const [activeAdminName, setActiveAdminName] = useState<string>('Administrator');
+  const [undoWindowHours, setUndoWindowHours] = useState<number>(DEFAULT_FEE_POLICY.undoWindowHours);
+
+  useEffect(() => {
+    fetchFeePolicy()
+      .then((pol) => setUndoWindowHours(Math.max(1, Math.round(Number(pol.undoWindowHours ?? 3)))))
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (user) => {
@@ -95,6 +112,33 @@ export default function TransactionHistoryTab({ transactionsData, studentsData =
   const [undoModalTx, setUndoModalTx] = useState<any>(null);
   const [deleteCashModalTarget, setDeleteCashModalTarget] = useState<any | null>(null);
   const [deleteTxModalTarget, setDeleteTxModalTarget] = useState<any | null>(null);
+  const [cashLedgerApprovalModal, setCashLedgerApprovalModal] = useState<{
+    action: 'save' | 'update' | 'cancel';
+    operationType: 'PETTY_CASH_ABOVE_THRESHOLD' | 'POST_CLOSING_PAYMENT';
+    targetId: string;
+    amount: number;
+    title: string;
+    subtitle: string;
+    payload: any;
+  } | null>(null);
+
+  const hasUnsavedTxWork =
+    savingCash ||
+    showAddCashModal ||
+    Boolean(cashAmount.trim()) ||
+    Boolean(cashCategory.trim()) ||
+    Boolean(cashRemarks.trim()) ||
+    Boolean(editModalTx) ||
+    Boolean(refundModalTx) ||
+    Boolean(undoModalTx) ||
+    Boolean(deleteCashModalTarget) ||
+    Boolean(deleteTxModalTarget);
+
+  useUnsavedWork(
+    'transaction-history-actions',
+    hasUnsavedTxWork,
+    'Daily Register & Undo Log'
+  );
 
   const receiptRef = useRef<HTMLDivElement>(null);
 
@@ -117,30 +161,51 @@ export default function TransactionHistoryTab({ transactionsData, studentsData =
   const handleSaveCashEntry = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!cashAmount || !cashCategory || !cashDate) return;
-    const parsedCashAmount = Number(cashAmount);
-    if (!Number.isFinite(parsedCashAmount) || parsedCashAmount <= 0) {
-      alert("Invalid Amount: Please enter a valid positive amount greater than zero.");
+    const rawAmountStr = String(cashAmount).trim();
+    const parsedCashAmount = Number(rawAmountStr);
+    if (!/^[0-9]+$/.test(rawAmountStr) || !Number.isFinite(parsedCashAmount) || !Number.isInteger(parsedCashAmount) || parsedCashAmount <= 0) {
+      alert("Invalid Amount: Please enter a strictly positive whole-integer NPR amount greater than zero (no decimals).");
       return;
     }
+    const normCategory = cashCategory.trim().toLowerCase();
+    if (normCategory === 'fee collection' || normCategory === 'fee refund' || normCategory === 'excess return to guardian') {
+      alert("Protected Category: Manual creation of Fee Collection, Fee Refund, or Excess Return to Guardian entries is prohibited.");
+      return;
+    }
+    const cleanAmount = parsedCashAmount;
+    const idempotencyKey = `CL_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const savePayload = {
+      type: cashType,
+      date: cashDate,
+      amount: cleanAmount,
+      method: 'Cash' as const,
+      category: cashCategory.trim(),
+      remarks: cashRemarks.trim(),
+      expenseSource: cashType === 'Expense' ? cashSource : null,
+      idempotencyKey,
+      targetId: cashDate
+    };
     setSavingCash(true);
     try {
-      const collector = activeAdminName || 'Rahul Sah';
-      const cleanRemarks = cashRemarks.trim();
-      const finalRemarks = cleanRemarks 
-        ? (cleanRemarks.toLowerCase().includes('collected by:') ? cleanRemarks : `${cleanRemarks} | Collected by: ${collector}`)
-        : `Recorded by: ${collector}`;
-
-      await addDoc(collection(db, 'cash_ledger'), {
-        type: cashType,
-        date: cashDate,
-        amount: Math.round(parsedCashAmount * 100) / 100,
-        category: cashCategory,
-        remarks: finalRemarks,
-        collectedBy: collector,
-        createdBy: collector,
-        expenseSource: cashType === 'Expense' ? cashSource : null,
-        timestamp: serverTimestamp()
-      });
+      const res = await executeServerCashLedgerSave(savePayload);
+      if (!res.success) {
+        if (res.code === 'PETTY_CASH_APPROVAL_REQUIRED' || res.code === 'DAILY_CASH_CLOSED') {
+          setCashLedgerApprovalModal({
+            action: 'save',
+            operationType: res.code === 'PETTY_CASH_APPROVAL_REQUIRED' ? 'PETTY_CASH_ABOVE_THRESHOLD' : 'POST_CLOSING_PAYMENT',
+            targetId: cashDate,
+            amount: cleanAmount,
+            title: res.code === 'PETTY_CASH_APPROVAL_REQUIRED' ? 'Petty Cash Threshold Approval Required' : 'Post-Closing Cash Register Override',
+            subtitle: res.error || 'Primary Admin approval token required for this cash register entry.',
+            payload: savePayload
+          });
+          setSavingCash(false);
+          return;
+        }
+        alert(res.error || "Failed to add ledger entry");
+        setSavingCash(false);
+        return;
+      }
       setShowAddCashModal(false);
       setCashAmount('');
       setCashCategory('');
@@ -163,41 +228,48 @@ export default function TransactionHistoryTab({ transactionsData, studentsData =
     }
   };
 
-  const handleExecuteDeleteCashEntry = async ({ adminName, adminEmail, reason }: { adminName: string; adminEmail: string; reason: string }) => {
+  const handleExecuteDeleteCashEntry = async ({ reason }: { adminName: string; adminEmail: string; reason: string }) => {
     if (!deleteCashModalTarget) return;
     const targetEntry = deleteCashModalTarget;
     try {
-      if (targetEntry.category === 'Fee Collection' || targetEntry.transactionId || targetEntry.sourceTransactionId || targetEntry.relatedTransactionId) {
+      const normDeleteCat = String(targetEntry.category || '').trim().toLowerCase();
+      if (
+        normDeleteCat === 'fee collection' ||
+        normDeleteCat === 'fee refund' ||
+        normDeleteCat === 'excess return to guardian' ||
+        String(targetEntry.entryKind || '').trim().toUpperCase() === 'REFUND_OUTFLOW' ||
+        targetEntry.transactionId ||
+        targetEntry.sourceTransactionId ||
+        targetEntry.relatedTransactionId ||
+        targetEntry.receiptNo ||
+        targetEntry.paymentGroupId
+      ) {
         alert("Financial Integrity Protection: This cash ledger entry is linked to an institutional fee transaction. It cannot be deleted directly. Please use the official Refund or Payment Cancellation workflow.");
         setDeleteCashModalTarget(null);
         return;
       }
 
-      const batch = writeBatch(db);
-      // Immutable cancellation instead of destructive physical delete (BUG-FEE-005)
-      batch.update(doc(db, 'cash_ledger', targetEntry.id), {
-        status: 'CANCELLED',
-        cancelledAt: serverTimestamp(),
-        cancelledBy: adminName,
-        cancelledByEmail: adminEmail,
-        cancellationReason: reason || 'Cash register entry cancelled with Primary Admin verification',
-        physicalPostingStatus: 'Correction Required',
-      });
-      await batch.commit();
-
-      await recordLedgerAuditLog({
-        transactionId: targetEntry.id,
-        receipt: targetEntry.receipt || targetEntry.id,
-        studentName: targetEntry.category || 'Cash Register Entry',
-        studentClass: '-',
-        actionType: 'TRANSACTION_CANCELLED',
-        previousValue: targetEntry ? `Type: ${targetEntry.type || 'Expense'} | Category: ${targetEntry.category} | Amount: NRs. ${Number(targetEntry.amount || 0).toLocaleString()} | Remarks: ${targetEntry.remarks || 'None'}` : `Cash Entry ID: ${targetEntry.id}`,
-        newValue: 'CASH REGISTER ENTRY MARKED CANCELLED (IMMUTABLE AUDIT PRESERVED)',
-        reason: reason || 'Cash register entry cancelled with authorization',
-        adminName,
-        adminEmail
-      });
-
+      const cancelPayload = {
+        targetId: targetEntry.id,
+        reason: reason || 'Cash register entry cancelled with authorization'
+      };
+      const res = await executeServerCashLedgerCancel(cancelPayload);
+      if (!res.success) {
+        if (res.code === 'DAILY_CASH_CLOSED' || res.code === 'PRIMARY_APPROVAL_REQUIRED') {
+          setDeleteCashModalTarget(null);
+          setCashLedgerApprovalModal({
+            action: 'cancel',
+            operationType: 'POST_CLOSING_PAYMENT',
+            targetId: String(targetEntry.id),
+            amount: Math.max(0, Math.round(Number(targetEntry.amount ?? targetEntry.expenseAmount ?? 0))),
+            title: 'Post-Closing Cash Entry Cancellation Override',
+            subtitle: res.error || 'Primary Admin approval token required to cancel a cash ledger entry on a closed BS date.',
+            payload: cancelPayload
+          });
+          return;
+        }
+        throw new Error(res.error || 'Failed to cancel cash ledger entry.');
+      }
       setDeleteCashModalTarget(null);
     } catch (err) {
       console.error("Failed to delete cash entry", err);
@@ -662,7 +734,7 @@ export default function TransactionHistoryTab({ transactionsData, studentsData =
         return match[1].trim();
       }
     }
-    return activeAdminName || 'Rahul Sah';
+    return activeAdminName || 'Administrator';
   };
 
   // Helper to resolve professional particular name
@@ -918,58 +990,69 @@ export default function TransactionHistoryTab({ transactionsData, studentsData =
     await exportMultiSheetExcel('Combined_Cash_Book', sheetsConfigs);
   };
 
+   const getGroupRefundAmount = (tx: any): number => {
+     if (!tx) return 0;
+     if (tx.paymentGroupId) {
+       const groupSiblings = (transactionsData || []).filter(
+         (t) =>
+           t &&
+           t.paymentGroupId === tx.paymentGroupId &&
+           t.status !== 'REFUNDED' &&
+           t.status !== 'CANCELLED'
+       );
+       if (groupSiblings.length > 0) {
+         return groupSiblings.reduce((sum, s) => sum + computeTransactionNetCash(s), 0);
+       }
+     }
+     return computeTransactionNetCash(tx);
+   };
+
    const handleEditSubmit = async () => {
      if (!editAmount || !editModalTx) return;
-     const isLinkedOrSystem = Boolean(editModalTx.isSystem || editModalTx.category === 'Fee Collection' || editModalTx.transactionId || editModalTx.sourceTransactionId);
-     const rawNewAmt = Number(editAmount);
-     if (!isLinkedOrSystem && (!Number.isFinite(rawNewAmt) || rawNewAmt <= 0)) {
-          alert("Invalid Amount: Please enter a valid positive amount greater than zero.");
+     const normEditCat = String(editModalTx.category || '').trim().toLowerCase();
+     const isLinkedOrSystem = Boolean(
+       editModalTx.isSystem ||
+       normEditCat === 'fee collection' ||
+       normEditCat === 'fee refund' ||
+       normEditCat === 'excess return to guardian' ||
+       String(editModalTx.entryKind || '').trim().toUpperCase() === 'REFUND_OUTFLOW' ||
+       editModalTx.transactionId ||
+       editModalTx.sourceTransactionId ||
+       editModalTx.relatedTransactionId ||
+       editModalTx.receiptNo ||
+       editModalTx.paymentGroupId
+     );
+     const rawAmtStr = String(editAmount).trim();
+     const rawNewAmt = Number(rawAmtStr);
+     if (!isLinkedOrSystem && (!/^[0-9]+$/.test(rawAmtStr) || !Number.isFinite(rawNewAmt) || !Number.isInteger(rawNewAmt) || rawNewAmt <= 0)) {
+          alert("Invalid Amount: Please enter a strictly positive whole-integer NPR amount greater than zero (no decimals).");
           return;
      }
+     const cleanAmt = isLinkedOrSystem ? Math.max(0, Math.round(Number(editModalTx.amount || 0))) : rawNewAmt;
+     const updatePayload = {
+          targetId: editModalTx.id,
+          isSystem: Boolean(editModalTx.isSystem),
+          amount: isLinkedOrSystem ? undefined : cleanAmt,
+          remarks: editRemarks
+     };
      try {
-          const batch = writeBatch(db);
-          const oldAmount = editModalTx.amount || 0;
-          const newAmt = Math.round(rawNewAmt * 100) / 100;
-          const oldRemarks = editModalTx.remarks || '';
-          
-          if (isLinkedOrSystem) {
-              // System transaction amounts and fee-linked collections are strictly immutable!
-              if (editModalTx.isSystem) {
-                  const txRef = doc(db, 'transactions', editModalTx.id);
-                  batch.update(txRef, {
-                      remarks: (oldRemarks ? oldRemarks + '\n' : '') + `Admin Note: ${editRemarks}`
+          const res = await executeServerCashLedgerUpdate(updatePayload);
+          if (!res.success) {
+              if (res.code === 'DAILY_CASH_CLOSED' || res.code === 'PETTY_CASH_APPROVAL_REQUIRED') {
+                  setCashLedgerApprovalModal({
+                      action: 'update',
+                      operationType: res.code === 'PETTY_CASH_APPROVAL_REQUIRED' ? 'PETTY_CASH_ABOVE_THRESHOLD' : 'POST_CLOSING_PAYMENT',
+                      targetId: String(editModalTx.id),
+                      amount: cleanAmt,
+                      title: res.code === 'PETTY_CASH_APPROVAL_REQUIRED' ? 'Petty Cash Threshold Approval Required' : 'Post-Closing Ledger Edit Override',
+                      subtitle: res.error || 'Primary Admin approval token required to update this ledger entry.',
+                      payload: updatePayload
                   });
-              } else {
-                  const txRef = doc(db, 'cash_ledger', editModalTx.id);
-                  batch.update(txRef, {
-                      remarks: (oldRemarks ? oldRemarks + '\n' : '') + `Admin Note: ${editRemarks}`
-                  });
+                  return;
               }
-          } else {
-              const txRef = doc(db, 'cash_ledger', editModalTx.id);
-              batch.update(txRef, {
-                  amount: newAmt,
-                  remarks: (oldRemarks ? oldRemarks + '\n' : '') + `Edited: ${editRemarks}`
-              });
+              alert(res.error || "Failed to edit transaction");
+              return;
           }
-          
-          await batch.commit();
-
-          await recordLedgerAuditLog({
-              transactionId: editModalTx.id,
-              receipt: editModalTx.receipt || editModalTx.id,
-              studentId: editModalTx.studentId || '',
-              studentName: editModalTx.studentName || editModalTx.category || 'General Ledger',
-              studentClass: editModalTx.class || '-',
-              actionType: isLinkedOrSystem ? 'REMARKS_MODIFIED' : 'AMOUNT_MODIFIED',
-              previousValue: `Amount: NRs. ${Number(oldAmount).toLocaleString()} | Particulars: ${editModalTx.isSystem ? (editModalTx.studentName + ' (' + (editModalTx.class || '-') + ')') : editModalTx.category} | Remarks: ${oldRemarks || 'None'}`,
-              newValue: isLinkedOrSystem 
-                ? `Amount: NRs. ${Number(oldAmount).toLocaleString()} (Protected Immutable) | Remarks: ${editRemarks || 'Modified by Admin'}`
-                : `Amount: NRs. ${newAmt.toLocaleString()} | Updated Remarks: ${editRemarks || 'Modified by Admin'}`,
-              reason: editRemarks.trim() || 'Particulars/remarks modified by administrator',
-              adminName: activeAdminName
-          });
-
           setEditModalTx(null);
           onRefresh();
      } catch (err) {
@@ -978,53 +1061,142 @@ export default function TransactionHistoryTab({ transactionsData, studentsData =
      }
   };
 
-  const handleExecuteRefund = async ({ adminName, adminEmail, reason }: { adminName: string; adminEmail: string; reason: string }) => {
-       if (!refundModalTx) return;
-       const tx = refundModalTx;
-       try {
-          await processPaymentRefund({
-              transactionId: tx.id,
-              paymentGroupId: tx.paymentGroupId,
-              adminName,
-              adminEmail,
-              reason: reason || 'Administrative refund & fee balance reversal'
-          });
+  const handleExecuteCashLedgerWithApproval = async ({
+    approvalRequestId,
+    approvalToken
+  }: {
+    approvalRequestId: string;
+    approvalToken: string;
+    reason: string;
+  }) => {
+    if (!cashLedgerApprovalModal) return;
+    const { action, payload } = cashLedgerApprovalModal;
+    if (action === 'save') {
+      const res = await executeServerCashLedgerSave({
+        ...payload,
+        approvalRequestId,
+        approvalToken
+      });
+      if (!res.success) {
+        throw new Error(res.error || 'Failed to save cash ledger entry with approval token.');
+      }
+      setCashLedgerApprovalModal(null);
+      setShowAddCashModal(false);
+      setCashAmount('');
+      setCashCategory('');
+      setCashRemarks('');
+      setCashType('Expense');
+      setCashSource('A/C');
+      return;
+    }
+    if (action === 'update') {
+      const res = await executeServerCashLedgerUpdate({
+        ...payload,
+        approvalRequestId,
+        approvalToken
+      });
+      if (!res.success) {
+        throw new Error(res.error || 'Failed to update cash ledger entry with approval token.');
+      }
+      setCashLedgerApprovalModal(null);
+      setEditModalTx(null);
+      onRefresh();
+      return;
+    }
+    if (action === 'cancel') {
+      const res = await executeServerCashLedgerCancel({
+        ...payload,
+        approvalRequestId,
+        approvalToken
+      });
+      if (!res.success) {
+        throw new Error(res.error || 'Failed to cancel cash ledger entry with approval token.');
+      }
+      setCashLedgerApprovalModal(null);
+      setDeleteCashModalTarget(null);
+      onRefresh();
+    }
+  };
 
-          setRefundModalTx(null);
-          onRefresh();
-       } catch(err: any) {
-          console.error("Refund failed", err);
-          alert(`Refund failed: ${err.message || 'An error occurred during refund processing.'}`);
-          throw err;
-       }
+  const handleExecuteRefund = async ({
+    approvalRequestId,
+    approvalToken,
+    reason
+  }: {
+    approvalRequestId: string;
+    approvalToken: string;
+    reason: string;
+  }) => {
+    if (!refundModalTx) return;
+    const tx = refundModalTx;
+    const authoritativeGroupAmount = getGroupRefundAmount(tx);
+    const res = await executeServerRefund({
+      transactionId: tx.id,
+      paymentGroupId: tx.paymentGroupId,
+      amount: authoritativeGroupAmount,
+      reason: reason || 'Administrative refund & fee balance reversal',
+      dateBS: formatBSDate(new Date()) || tx.date || '',
+      approvalRequestId,
+      approvalToken
+    });
+    if (!res.success) {
+      throw new Error(res.error || 'Refund authorization or execution failed.');
+    }
+    setRefundModalTx(null);
+    onRefresh();
   };
 
   const isUndoable = (tx: any) => {
-     if (!tx.isSystem) return false; // Only student payments are undoable in the 3h window
-     if (!tx.timestamp) return false;
-     const txTime = tx.timestamp.seconds ? tx.timestamp.seconds * 1000 : new Date(tx.timestamp).getTime();
-     const diffHours = (Date.now() - txTime) / (1000 * 60 * 60);
-     return diffHours <= 3; // Within 3 hours limit
+    if (!tx.isSystem) return false; // Only student payments are undoable in the operator window
+    if (!tx.timestamp && !tx.createdAtIso) return false;
+    const txTime = tx.createdAtIso
+      ? Date.parse(tx.createdAtIso)
+      : (tx.timestamp?.seconds ? tx.timestamp.seconds * 1000 : new Date(tx.timestamp).getTime());
+    if (!Number.isFinite(txTime) || txTime <= 0) return false;
+    const diffHours = (Date.now() - txTime) / (1000 * 60 * 60);
+    return diffHours <= undoWindowHours;
   };
 
-  const handleExecuteUndo = async ({ adminName, adminEmail, reason }: { adminName: string; adminEmail: string; reason: string }) => {
-     if (!undoModalTx) return;
-     const tx = undoModalTx;
-     try {
-        await cancelPaymentTransaction({
-            transactionId: tx.id,
-            paymentGroupId: tx.paymentGroupId,
-            adminName,
-            adminEmail,
-            reason: reason || 'Instant payment undo within 3-hour operator window with password verification'
-        });
+  const handleExecuteUndoWithinWindow = async ({ reason }: { adminName: string; adminEmail: string; reason: string }) => {
+    if (!undoModalTx) return;
+    const tx = undoModalTx;
+    const res = await executeServerCancellation({
+      transactionId: tx.id,
+      paymentGroupId: tx.paymentGroupId,
+      amount: getGroupRefundAmount(tx),
+      reason: reason || `Instant payment undo within ${undoWindowHours}-hour operator window`
+    });
+    if (!res.success) {
+      throw new Error(res.error || 'Payment cancellation failed.');
+    }
+    setUndoModalTx(null);
+    onRefresh();
+  };
 
-        setUndoModalTx(null);
-        onRefresh();
-     } catch(err) {
-        console.error("Undo failed", err);
-        throw err;
-     }
+  const handleExecuteUndoWithApproval = async ({
+    approvalRequestId,
+    approvalToken,
+    reason
+  }: {
+    approvalRequestId: string;
+    approvalToken: string;
+    reason: string;
+  }) => {
+    if (!undoModalTx) return;
+    const tx = undoModalTx;
+    const res = await executeServerCancellation({
+      transactionId: tx.id,
+      paymentGroupId: tx.paymentGroupId,
+      amount: getGroupRefundAmount(tx),
+      reason: reason || 'Out-of-window payment cancellation approved by Primary Admin',
+      approvalRequestId,
+      approvalToken
+    });
+    if (!res.success) {
+      throw new Error(res.error || 'Approved payment cancellation failed.');
+    }
+    setUndoModalTx(null);
+    onRefresh();
   };
 
   const handleDeleteSystemTransaction = (tx: any) => {
@@ -1696,47 +1868,92 @@ export default function TransactionHistoryTab({ transactionsData, studentsData =
           />
        )}
 
-       {/* Security Confirmation Modal for Administrative Refund */}
+       {/* Server-Verified Primary Admin Approval Modal for Payment Refund (FIX-06) */}
        {refundModalTx && (
-          <SecurityPasswordConfirmModal 
+          <PrimaryAdminApprovalModal
              isOpen={!!refundModalTx}
              onClose={() => setRefundModalTx(null)}
-             onConfirm={handleExecuteRefund}
-             title="Authorize Payment Refund / Cancellation"
-             confirmButtonText="Confirm & Process Refund"
-             confirmButtonVariant="warning"
+             title="Primary Admin Refund Authorization"
+             subtitle="Bound single-use approval token required for cash payment refunds"
+             operationType="PAYMENT_REFUND"
+             studentId={String(refundModalTx.studentId || '')}
+             studentName={String(refundModalTx.studentName || 'Student')}
+             targetId={String(refundModalTx.id)}
+             amount={getGroupRefundAmount(refundModalTx)}
              defaultReason="Administrative refund & fee balance reversal"
-             reasonLabel="Reason for Refund"
-             actionDescription="This will mark the payment status as REFUNDED, revert the student's associated fee months back to DUE, and remove duplicate entries from the cash register."
+             actionLabel="Approve & Process Refund"
+             summaryRows={[
+                { label: 'Receipt / Tx ID', value: String(refundModalTx.receipt || refundModalTx.id) },
+                { label: 'Student', value: `${refundModalTx.studentName || 'Student'} (Class ${refundModalTx.class || '-'})` },
+                { label: 'Date', value: String(refundModalTx.date || '-') },
+                { label: 'Months', value: (refundModalTx.months || []).join(', ') || 'N/A' }
+             ]}
+             onApproved={handleExecuteRefund}
+          />
+       )}
+
+       {/* Undo / Cancellation Modal: within-window uses server clock check; out-of-window enforces Primary Admin approval token */}
+       {undoModalTx && isUndoable(undoModalTx) && (
+          <SecurityPasswordConfirmModal 
+             isOpen={!!undoModalTx}
+             onClose={() => setUndoModalTx(null)}
+             onConfirm={handleExecuteUndoWithinWindow}
+             title={`Authorize Instant Payment Undo (${undoWindowHours}h Window)`}
+             confirmButtonText="Authorize Instant Undo"
+             confirmButtonVariant="warning"
+             defaultReason={`Payment cancellation within ${undoWindowHours}h operator window`}
+             reasonLabel="Reason for Instant Undo"
+             actionDescription="This transaction is within the same-day undo window. Server policy will verify timing, reverse dues, and record an immutable audit entry."
              targetDetails={{
-                receiptOrId: refundModalTx.receipt || refundModalTx.id,
-                particulars: `${refundModalTx.studentName || 'Student'} (Class ${refundModalTx.class || '-'})`,
-                amount: refundModalTx.amount,
-                date: refundModalTx.date,
-                additionalInfo: `Associated Months: ${(refundModalTx.months || []).join(', ') || 'N/A'}`
+                receiptOrId: undoModalTx.receipt || undoModalTx.id,
+                particulars: `${undoModalTx.studentName || 'Student'} (Class ${undoModalTx.class || '-'})`,
+                amount: getGroupRefundAmount(undoModalTx),
+                date: undoModalTx.date,
+                additionalInfo: `Receipt: ${undoModalTx.receipt || undoModalTx.id}`
              }}
           />
        )}
 
-       {/* Security Confirmation Modal for 3h Instant Undo */}
-       {undoModalTx && (
-          <SecurityPasswordConfirmModal 
+       {undoModalTx && !isUndoable(undoModalTx) && (
+          <PrimaryAdminApprovalModal
              isOpen={!!undoModalTx}
              onClose={() => setUndoModalTx(null)}
-             onConfirm={handleExecuteUndo}
-             title="Authorize Instant Payment Undo (3h Window)"
-             confirmButtonText="Authorize Instant Undo"
-             confirmButtonVariant="warning"
-             defaultReason="Payment cancellation within 3h operator window"
-             reasonLabel="Reason for Instant Undo"
-             actionDescription="This transaction was recorded recently. Confirm your administrator password to reverse this transaction, restore student dues, and update audit logs."
-             targetDetails={{
-                receiptOrId: undoModalTx.receipt || undoModalTx.id,
-                particulars: `${undoModalTx.studentName || 'Student'} (Class ${undoModalTx.class || '-'})`,
-                amount: undoModalTx.amount,
-                date: undoModalTx.date,
-                additionalInfo: `Receipt: ${undoModalTx.receipt || undoModalTx.id}`
-             }}
+             title="Out-of-Window Cancellation Authorization"
+             subtitle={`Exceeds ${undoWindowHours}h undo window — Primary Admin approval required`}
+             operationType="PAYMENT_CANCELLATION"
+             studentId={String(undoModalTx.studentId || '')}
+             studentName={String(undoModalTx.studentName || 'Student')}
+             targetId={String(undoModalTx.id)}
+             amount={getGroupRefundAmount(undoModalTx)}
+             defaultReason="Out-of-window payment cancellation"
+             actionLabel="Approve & Cancel Payment"
+             summaryRows={[
+                { label: 'Receipt / Tx ID', value: String(undoModalTx.receipt || undoModalTx.id) },
+                { label: 'Student', value: `${undoModalTx.studentName || 'Student'} (Class ${undoModalTx.class || '-'})` },
+                { label: 'Date', value: String(undoModalTx.date || '-') }
+             ]}
+             onApproved={handleExecuteUndoWithApproval}
+          />
+       )}
+
+       {/* Cash Ledger Petty Cash Threshold / Post-Closing Primary Admin Approval Modal */}
+       {cashLedgerApprovalModal && (
+          <PrimaryAdminApprovalModal
+             isOpen={Boolean(cashLedgerApprovalModal)}
+             onClose={() => setCashLedgerApprovalModal(null)}
+             title={cashLedgerApprovalModal.title}
+             subtitle={cashLedgerApprovalModal.subtitle}
+             operationType={cashLedgerApprovalModal.operationType}
+             studentId=""
+             targetId={cashLedgerApprovalModal.targetId}
+             amount={cashLedgerApprovalModal.amount}
+             defaultReason="Cash register policy threshold / post-closing authorization"
+             actionLabel="Approve & Execute Cash Register Action"
+             summaryRows={[
+                { label: 'Target / Date', value: cashLedgerApprovalModal.targetId },
+                { label: 'Amount', value: `NPR ${cashLedgerApprovalModal.amount.toLocaleString()}` }
+             ]}
+             onApproved={handleExecuteCashLedgerWithApproval}
           />
        )}
 

@@ -125,11 +125,23 @@ export async function runPartUTests(): Promise<void> {
   });
 
   // 3. 100 Families Grouping Audit
-  const familyGroups = groupStudentsByFamily(students as any);
+  const syntheticRemitBills = students.map((s) => ({
+    id: `BILL_${s.id}`,
+    billNo: `RMT-2082-${s.id}`,
+    studentId: s.id,
+    studentName: s.name,
+    class: s.class,
+    academicYear: '2082',
+    totalAmount: s.totalBilled,
+    paidAmount: s.totalPaid,
+    dueAmount: s.totalDue,
+    status: s.totalDue === 0 ? 'paid' : (s.totalPaid > 0 ? 'partial' : 'pending'),
+  }));
+  const familyGroups = groupStudentsByFamily(students as any, syntheticRemitBills, '2082');
   const familiesOk = familyGroups.length === 100;
   let sumFamilyDues = 0;
   familyGroups.forEach(fg => {
-    sumFamilyDues += fg.totalDue;
+    sumFamilyDues += fg.totalFamilyPayable;
   });
 
   const familyMathOk = familiesOk && sumFamilyDues === grandExpectedTotalDue;

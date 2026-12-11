@@ -1,12 +1,14 @@
 import React, { useState, useEffect } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { Helmet } from 'react-helmet-async';
-import { doc, getDoc, setDoc, onSnapshot, collection, query, where, getDocs, updateDoc, writeBatch } from 'firebase/firestore';
+import { doc, getDoc, setDoc, onSnapshot, collection, query, where, getDocs, writeBatch } from 'firebase/firestore';
 import { db, auth, handleFirestoreError, OperationType } from '../firebase';
 import { useAuth } from '../contexts/AuthContext';
+import { useUnsavedWork, useUnsavedWorkContext } from '../contexts/UnsavedWorkContext';
 import { Edit2, Save, X, Plus, Trash2, Search, Award, User as UserIcon, Users, CreditCard, FileText, Printer, Tv, PlusCircle, CheckCircle2, AlertCircle, Database, Calendar, ClipboardList, ChevronLeft, ChevronRight } from 'lucide-react';
 import FeeStructureWallChartModal from '../components/fee_management/FeeStructureWallChartModal';
 import ScholarshipTab from '../components/fee_management/ScholarshipTab';
+import PrimaryAdminApprovalModal from '../components/fee_management/PrimaryAdminApprovalModal';
 import ReactQuill from 'react-quill-new';
 import 'react-quill-new/dist/quill.snow.css';
 import DOMPurify from 'isomorphic-dompurify';
@@ -15,6 +17,7 @@ import autoTable from 'jspdf-autotable';
 import { getSchoolLogoBase64 } from '../lib/logoHelper';
 import { showAppConfirm } from '../lib/appDialog';
 import { publishFeeStructureVersion, listFeeStructureVersions, FeeStructureVersionRecord } from '../lib/feeStructureVersioningEngine';
+import { DEFAULT_FEE_POLICY, fetchFeePolicy, executeServerConcessionApply } from '../lib/feePolicyEngine';
 import { formatBSDate } from '../lib/nepaliDate';
 
 interface ColumnConfig {
@@ -211,14 +214,80 @@ const FeeStructure = ({ isGlobalView = false }: { isGlobalView?: boolean }) => {
   const [showSuggestions, setShowSuggestions] = useState(false);
   const [versionHistory, setVersionHistory] = useState<FeeStructureVersionRecord[]>([]);
   const [showVersionHistory, setShowVersionHistory] = useState(false);
+  const [concessionThreshold, setConcessionThreshold] = useState<number>(DEFAULT_FEE_POLICY.concessionApprovalThreshold);
+  const [pendingDiscountApproval, setPendingDiscountApproval] = useState<{
+    student: any;
+    discountType: string;
+    valueType: string;
+    value: number;
+    effectiveNPR: number;
+  } | null>(null);
+  const [pendingStructurePublishApproval, setPendingStructurePublishApproval] = useState<{
+    source: 'edit' | 'print_chart';
+    academicYear: string;
+    classes: Record<string, Record<string, any>>;
+    effectiveFromBS: string;
+    changeReason: string;
+    feeStructureSettings: Record<string, any>;
+    suggestedTargetId: string;
+    versionTag: string;
+    structurePayloadHash: string;
+    idempotencyKey: string;
+  } | null>(null);
+  const [pendingLevyApproval, setPendingLevyApproval] = useState<{
+    academicYear: string;
+    levyClass: string;
+    levyMonth: string;
+    levyLabel: string;
+    levyAmount: number;
+    suggestedTargetId: string;
+    levyPayloadHash: string;
+    idempotencyKey: string;
+  } | null>(null);
+  const [pendingPolicyApproval, setPendingPolicyApproval] = useState<{
+    scholarshipPolicy: string;
+    suggestedTargetId: string;
+    policyPayloadHash: string;
+    idempotencyKey: string;
+  } | null>(null);
 
   const { isAuthenticated, userRole } = useAuth();
+  const { confirmLeaveIfDirty } = useUnsavedWorkContext();
   const isAdmin = !isGlobalView && isAuthenticated && userRole === 'admin';
+
+  const hasUnsavedFeeStructureWork =
+    isAdmin &&
+    (editMode ||
+      policyEditMode ||
+      saving ||
+      savingPolicy ||
+      applyingLevy ||
+      applyingDiscount ||
+      generatingFees ||
+      showDocModal ||
+      Boolean(docCode.trim()) ||
+      Boolean(docTitle.trim()) ||
+      Boolean(levyLabel.trim()) ||
+      Boolean(selectedStudent) ||
+      Boolean(discountValue.trim()) ||
+      Boolean(pendingDiscountApproval) ||
+      Boolean(pendingStructurePublishApproval) ||
+      Boolean(pendingLevyApproval) ||
+      Boolean(pendingPolicyApproval));
+
+  useUnsavedWork(
+    'fee-structure-editor',
+    hasUnsavedFeeStructureWork,
+    activeTab === 'scholarships' ? 'Scholarship & Concession Management' : 'Fee Structure Editor'
+  );
 
   useEffect(() => {
     if (!isAdmin) return;
     const cleanYr = String(data?.academicYear || '2083').replace(/[^0-9]/g, '') || '2083';
     listFeeStructureVersions(cleanYr).then(setVersionHistory).catch(() => {});
+    fetchFeePolicy()
+      .then((pol) => setConcessionThreshold(Math.max(0, Math.round(Number(pol.concessionApprovalThreshold ?? DEFAULT_FEE_POLICY.concessionApprovalThreshold)))))
+      .catch(() => {});
   }, [isAdmin, data?.academicYear]);
 
   const mobileScrollContainerRef = React.useRef<HTMLDivElement>(null);
@@ -515,133 +584,95 @@ const FeeStructure = ({ isGlobalView = false }: { isGlobalView?: boolean }) => {
     }
   };
 
-  // Real Database integration: Apply Levy to Student Fee Ledgers
+  // Server-authoritative Bulk Levy posting via POST /api/fees/student-fees/levy
+  const executeBulkLevy = async (params: {
+    academicYear: string;
+    levyClass: string;
+    levyMonth: string;
+    levyLabel: string;
+    levyAmount: number;
+    idempotencyKey: string;
+    approvalRequestId?: string;
+    approvalToken?: string;
+  }) => {
+    const currentUser = auth.currentUser;
+    if (!currentUser) {
+      throw new Error('AUTH_REQUIRED: Active admin authentication is required to apply fee levies.');
+    }
+    const idToken = await currentUser.getIdToken();
+
+    const response = await fetch('/api/fees/student-fees/levy', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`
+      },
+      body: JSON.stringify({
+        mode: 'bulk_levy',
+        academicYear: params.academicYear,
+        levyClass: params.levyClass,
+        levyMonth: params.levyMonth,
+        levyLabel: params.levyLabel,
+        levyAmount: params.levyAmount,
+        idempotencyKey: params.idempotencyKey,
+        approvalRequestId: params.approvalRequestId,
+        approvalToken: params.approvalToken
+      })
+    });
+
+    const respData = await response.json().catch(() => ({}));
+    if (
+      response.status === 403 &&
+      (respData?.code === 'PRIMARY_APPROVAL_REQUIRED' || respData?.code === 'PRIMARY_ADMIN_REQUIRED') &&
+      respData?.suggestedTargetId &&
+      respData?.levyPayloadHash &&
+      !params.approvalToken
+    ) {
+      setPendingLevyApproval({
+        academicYear: params.academicYear,
+        levyClass: params.levyClass,
+        levyMonth: respData.levyMonth || params.levyMonth,
+        levyLabel: params.levyLabel,
+        levyAmount: params.levyAmount,
+        suggestedTargetId: respData.suggestedTargetId,
+        levyPayloadHash: respData.levyPayloadHash,
+        idempotencyKey: params.idempotencyKey
+      });
+      return { deferredToApproval: true };
+    }
+
+    if (!response.ok) {
+      throw new Error(respData?.error || respData?.code || `Failed to post levy surcharge (HTTP ${response.status}).`);
+    }
+
+    const updatedCount = Number(respData?.updatedCount || 0);
+    setLevyMessage({
+      type: 'success',
+      text: `Successfully posted "${params.levyLabel}" of NRs ${params.levyAmount} to ${updatedCount} student records for month ${respData?.levyMonth || params.levyMonth}!`
+    });
+    setLevyLabel('');
+    return { deferredToApproval: false, updatedCount };
+  };
+
   const handleApplyLevySurcharge = async () => {
-    if (!levyLabel.trim() || !levyAmount || Number(levyAmount) <= 0) {
-      setLevyMessage({ type: 'error', text: 'Please specify a valid Levy label and numeric amount.' });
+    const cleanLabel = levyLabel.trim();
+    const numericAmt = Number(levyAmount);
+    if (!cleanLabel || !levyAmount || !Number.isInteger(numericAmt) || numericAmt <= 0) {
+      setLevyMessage({ type: 'error', text: 'Please specify a valid Levy label and a strictly positive whole integer NPR amount.' });
       return;
     }
     setApplyingLevy(true);
     setLevyMessage({ type: '', text: '' });
     try {
-      // 1. Query target student users in the chosen class or all classes
-      let qTarget;
-      if (levyClass === 'All') {
-        qTarget = query(collection(db, 'users'), where('role', '==', 'student'));
-      } else {
-        qTarget = query(collection(db, 'users'), where('role', '==', 'student'), where('class', '==', levyClass));
-      }
-      const snap = await getDocs(qTarget);
-      const targetStudents = snap.docs.map(docSnap => ({ id: docSnap.id, ...(docSnap.data() as any) })) as any[];
-      
-      if (targetStudents.length === 0) {
-        setLevyMessage({ type: 'error', text: `No students found in the selected Class category "${levyClass}".` });
-        setApplyingLevy(false);
-        return;
-      }
-
-      // 2. Load fee structures configuration map
-      const structMap = new Map();
-      data.academic.forEach(s => structMap.set(s.className, s));
-
-      let count = 0;
-      let batch = writeBatch(db);
-      const amountToApply = Number(levyAmount);
-
       const cleanLevyYear = String((data as any)?.academicYear || '2083').replace(/[^0-9]/g, '') || '2083';
-      for (const student of targetStudents) {
-        // BUG-FEE-002 FIX: Year-scoped studentFees doc ID prevents cross-year overwrite
-        const fRef = doc(db, 'studentFees', `${student.id}_${cleanLevyYear}_${levyMonth}`);
-        const fSnap = await getDoc(fRef);
-
-        let finalBreakdown: any = {};
-        let finalTotalFee = amountToApply;
-        let finalPaid = 0;
-        let finalDue = amountToApply;
-
-        if (fSnap.exists()) {
-          const detail = fSnap.data();
-          const currentBreakdown = detail.breakdown || {};
-          
-          // Add/set levy item
-          finalBreakdown = { ...currentBreakdown };
-          finalBreakdown[levyLabel] = amountToApply;
-          
-          // Calculate new total
-          let tuitionVal = Math.round(Number(finalBreakdown.tuition || 0));
-          let otherSum = Object.keys(finalBreakdown)
-            .filter(key => key !== 'tuition' && key !== 'scholarship')
-            .reduce((sum, key) => sum + Math.round(Number(finalBreakdown[key] || 0)), 0);
-          
-          let subtotal = tuitionVal + otherSum;
-          if (finalBreakdown.scholarship) {
-            const cappedSch = Math.min(tuitionVal, Math.round(Number(finalBreakdown.scholarship || 0)));
-            subtotal = Math.max(0, subtotal - cappedSch);
-          }
-          finalTotalFee = subtotal;
-          finalPaid = Math.round(Number(detail.paidAmount || 0));
-          finalDue = Math.max(0, finalTotalFee - finalPaid);
-        } else {
-          // BUG-FEE-003 FIX: Never fabricate a hardcoded 1000 fallback tuition fee
-          const rawClass = student.class || '';
-          const formattedClass = ['PG', 'Play Group', 'Nursery', 'LKG', 'UKG'].includes(rawClass) ? rawClass : `Class ${rawClass}`;
-          const feeStruct = structMap.get(formattedClass) || structMap.get(rawClass);
-          let tuitionFee = feeStruct && feeStruct.tuition ? Math.round(Number(String(feeStruct.tuition).replace(/[^0-9.]/g, '')) || 0) : 0;
-          
-          finalBreakdown = { tuition: tuitionFee };
-          if (student.examFee) finalBreakdown.exam = Math.round(Number(student.examFee));
-          if (student.computerFee) finalBreakdown.computer = Math.round(Number(student.computerFee));
-          if (student.transportFee) finalBreakdown.transport = Math.round(Number(student.transportFee));
-          if (student.otherFee) finalBreakdown.other = Math.round(Number(student.otherFee));
-          
-          // Register the levy
-          finalBreakdown[levyLabel] = amountToApply;
-
-          let otherSum = Object.keys(finalBreakdown)
-            .filter(key => key !== 'tuition' && key !== 'scholarship')
-            .reduce((sum, key) => sum + Math.round(Number(finalBreakdown[key] || 0)), 0);
-          
-          let totalOverall = tuitionFee + otherSum;
-          if (student.scholarshipStatus === 'Provided' && student.scholarshipAmount) {
-            const cappedSch = Math.min(tuitionFee, Math.round(Number(student.scholarshipAmount || 0)));
-            finalBreakdown.scholarship = cappedSch;
-            totalOverall = Math.max(0, totalOverall - cappedSch);
-          }
-          finalTotalFee = totalOverall;
-          finalDue = totalOverall;
-        }
-
-        const isPaidStatus = finalDue <= 0 ? 'paid' : 'due';
-
-        batch.set(fRef, {
-          studentId: student.id,
-          academicYear: cleanLevyYear,
-          month: levyMonth,
-          totalFee: finalTotalFee,
-          breakdown: finalBreakdown,
-          paidAmount: finalPaid,
-          dueAmount: finalDue,
-          status: isPaidStatus,
-          createdAt: new Date().toISOString()
-        }, { merge: true });
-
-        count++;
-        if (count === 400) {
-          await batch.commit();
-          batch = writeBatch(db);
-          count = 0;
-        }
-      }
-
-      if (count > 0) {
-        await batch.commit();
-      }
-
-      setLevyMessage({
-        type: 'success',
-        text: `Successfully posted "${levyLabel}" of NRs ${levyAmount} to ${targetStudents.length} student records for month ${levyMonth}!`
+      await executeBulkLevy({
+        academicYear: cleanLevyYear,
+        levyClass,
+        levyMonth,
+        levyLabel: cleanLabel,
+        levyAmount: numericAmt,
+        idempotencyKey: `LEVY_${cleanLevyYear}_${levyMonth}_${Date.now()}`
       });
-      setLevyLabel('');
     } catch (err: any) {
       console.error(err);
       setLevyMessage({ type: 'error', text: `Failed to post levy surcharge: ${err.message || err}` });
@@ -820,43 +851,112 @@ const FeeStructure = ({ isGlobalView = false }: { isGlobalView?: boolean }) => {
     pdf.save(`Shikshantar_Academy_Fee_Structure_${sessionYear}.pdf`);
   };
 
-  const handleSave = async () => {
+  const buildClassSnapshots = (sourceData: FeeStructureData): Record<string, Record<string, any>> => {
+    const classSnapshots: Record<string, Record<string, any>> = {};
+    (sourceData.academic || []).forEach((row) => {
+      const parseIntVal = (v: any) => Math.round(Number(String(v || '0').replace(/[^0-9.]/g, '')) || 0);
+      classSnapshots[row.className] = {
+        className: row.className,
+        tuitionFee: parseIntVal(row.tuition),
+        admissionFee: parseIntVal(row.admission),
+        annualFee: parseIntVal(row.annual),
+        examFee: parseIntVal(row.exam),
+        computerFee: parseIntVal(row.computer)
+      };
+    });
+    return classSnapshots;
+  };
+
+  const executeStructurePublish = async (params: {
+    source: 'edit' | 'print_chart';
+    academicYear: string;
+    classes: Record<string, Record<string, any>>;
+    effectiveFromBS: string;
+    changeReason: string;
+    feeStructureSettings: Record<string, any>;
+    idempotencyKey: string;
+    approvalRequestId?: string;
+    approvalToken?: string;
+    targetId?: string;
+  }) => {
     setSaving(true);
     try {
-      await setDoc(doc(db, 'settings', 'fee_structure'), editedData);
-      // Publish immutable versioned snapshot so historical bills are never rewritten
-      try {
-        const cleanYr = String((editedData as any)?.academicYear || '2083').replace(/[^0-9]/g, '') || '2083';
-        const classSnapshots: Record<string, Record<string, any>> = {};
-        (editedData.academic || []).forEach((row) => {
-          const parseIntVal = (v: any) => Math.round(Number(String(v || '0').replace(/[^0-9.]/g, '')) || 0);
-          classSnapshots[row.className] = {
-            className: row.className,
-            tuitionFee: parseIntVal(row.tuition),
-            admissionFee: parseIntVal(row.admission),
-            annualFee: parseIntVal(row.annual),
-            examFee: parseIntVal(row.exam),
-            computerFee: parseIntVal(row.computer)
-          };
+      const published = await publishFeeStructureVersion({
+        academicYear: params.academicYear,
+        classes: params.classes,
+        effectiveFromBS: params.effectiveFromBS,
+        changeReason: params.changeReason,
+        approvedByName: auth.currentUser?.displayName || auth.currentUser?.email || 'Administrator',
+        approvedByEmail: auth.currentUser?.email || '',
+        approvalRequestId: params.approvalRequestId,
+        approvalToken: params.approvalToken,
+        targetId: params.targetId,
+        idempotencyKey: params.idempotencyKey,
+        feeStructureSettings: params.feeStructureSettings
+      });
+      await listFeeStructureVersions(params.academicYear).then(setVersionHistory).catch(() => {});
+      if (params.source === 'edit') {
+        setEditMode(false);
+        setToastMessage({
+          type: 'success',
+          text: `Fee structure updated and immutable snapshot ${published.versionTag} published!`
         });
-        await publishFeeStructureVersion({
-          academicYear: cleanYr,
-          classes: classSnapshots,
-          effectiveFromBS: formatBSDate(new Date()),
-          changeReason: 'Fee structure rates updated via Fee Structure management page',
-          approvedByName: auth.currentUser?.displayName || auth.currentUser?.email || 'Administrator',
-          approvedByEmail: auth.currentUser?.email || ''
+      } else {
+        setToastMessage({
+          type: 'success',
+          text: `Live Database successfully updated and versioned (${published.versionTag}) with the 2083 print chart!`
         });
-        listFeeStructureVersions(cleanYr).then(setVersionHistory).catch(() => {});
-      } catch (verErr) {
-        console.warn('Non-fatal: could not publish fee structure version snapshot:', verErr);
       }
-      setEditMode(false);
-    } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, 'settings');
+      setTimeout(() => setToastMessage({ type: '', text: '' }), 5000);
+      return true;
+    } catch (error: any) {
+      if (
+        !params.approvalToken &&
+        error?.code === 'PRIMARY_APPROVAL_REQUIRED' &&
+        error?.suggestedTargetId &&
+        error?.structurePayloadHash
+      ) {
+        setPendingStructurePublishApproval({
+          source: params.source,
+          academicYear: error.academicYear || params.academicYear,
+          classes: params.classes,
+          effectiveFromBS: error.effectiveFromBS || params.effectiveFromBS,
+          changeReason: params.changeReason,
+          feeStructureSettings: params.feeStructureSettings,
+          suggestedTargetId: error.suggestedTargetId,
+          versionTag: error.versionTag || error.suggestedTargetId,
+          structurePayloadHash: error.structurePayloadHash,
+          idempotencyKey: params.idempotencyKey
+        });
+        return false;
+      }
+      console.error('Failed to publish fee structure update:', error);
+      setToastMessage({
+        type: 'error',
+        text: error?.message || 'Failed to publish fee structure version. Live settings were not modified.'
+      });
+      setTimeout(() => setToastMessage({ type: '', text: '' }), 6000);
+      if (params.approvalToken) {
+        throw error;
+      }
+      return false;
     } finally {
       setSaving(false);
     }
+  };
+
+  const handleSave = async () => {
+    const cleanYr = String((editedData as any)?.academicYear || '2083').replace(/[^0-9]/g, '') || '2083';
+    const classSnapshots = buildClassSnapshots(editedData);
+    await executeStructurePublish({
+      source: 'edit',
+      academicYear: cleanYr,
+      classes: classSnapshots,
+      effectiveFromBS: formatBSDate(new Date()),
+      changeReason: 'Fee structure rates updated via Fee Structure management page',
+      feeStructureSettings: editedData as Record<string, any>,
+      idempotencyKey: `FS_EDIT_${cleanYr}_${Date.now()}`
+    });
   };
 
   const cancelEdit = () => {
@@ -870,14 +970,70 @@ const FeeStructure = ({ isGlobalView = false }: { isGlobalView?: boolean }) => {
 
   const generateId = () => `id_${Date.now().toString(36)}_${Math.floor(performance.now()).toString(36)}`;
   
+  const executePolicySave = async (params: {
+    scholarshipPolicy: string;
+    idempotencyKey: string;
+    approvalRequestId?: string;
+    approvalToken?: string;
+  }) => {
+    const currentUser = auth.currentUser;
+    if (!currentUser) {
+      throw new Error('AUTH_REQUIRED: Active admin authentication is required to update scholarship policy.');
+    }
+    const idToken = await currentUser.getIdToken();
+
+    const response = await fetch('/api/fees/structure-policy/save', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`
+      },
+      body: JSON.stringify({
+        scholarshipPolicy: params.scholarshipPolicy,
+        idempotencyKey: params.idempotencyKey,
+        approvalRequestId: params.approvalRequestId,
+        approvalToken: params.approvalToken
+      })
+    });
+
+    const respData = await response.json().catch(() => ({}));
+    if (
+      response.status === 403 &&
+      (respData?.code === 'PRIMARY_ADMIN_REQUIRED' || respData?.code === 'PRIMARY_APPROVAL_REQUIRED') &&
+      respData?.suggestedTargetId &&
+      respData?.policyPayloadHash &&
+      !params.approvalToken
+    ) {
+      setPendingPolicyApproval({
+        scholarshipPolicy: params.scholarshipPolicy,
+        suggestedTargetId: respData.suggestedTargetId,
+        policyPayloadHash: respData.policyPayloadHash,
+        idempotencyKey: params.idempotencyKey
+      });
+      return { deferredToApproval: true };
+    }
+
+    if (!response.ok) {
+      throw new Error(respData?.error || respData?.code || `Failed to save scholarship policy (HTTP ${response.status}).`);
+    }
+
+    setPolicyEditMode(false);
+    setToastMessage({ type: 'success', text: 'Scholarship policy updated and logged.' });
+    setTimeout(() => setToastMessage({ type: '', text: '' }), 5000);
+    return { deferredToApproval: false };
+  };
+
   const handleSavePolicy = async () => {
     setSavingPolicy(true);
     try {
-      const updatedData = { ...data, scholarshipPolicy: tempPolicy };
-      await setDoc(doc(db, 'settings', 'fee_structure'), updatedData, { merge: true });
-      setPolicyEditMode(false);
-    } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, 'settings');
+      await executePolicySave({
+        scholarshipPolicy: tempPolicy,
+        idempotencyKey: `POLICY_${Date.now()}`
+      });
+    } catch (error: any) {
+      console.error('Failed to save scholarship policy:', error);
+      setToastMessage({ type: 'error', text: error?.message || 'Failed to save scholarship policy.' });
+      setTimeout(() => setToastMessage({ type: '', text: '' }), 6000);
     } finally {
       setSavingPolicy(false);
     }
@@ -1103,28 +1259,97 @@ const FeeStructure = ({ isGlobalView = false }: { isGlobalView?: boolean }) => {
      // Triggered manually if needed, but handled by effect now
   };
 
+  const resolveStudentMonthlyFee = (student: any): number => {
+    const directFee = Math.round(Number(student?.monthlyFee || 0));
+    if (directFee > 0) return directFee;
+    const rawClass = String(student?.class || student?.studentClass || '').trim();
+    const formattedClass = ['PG', 'Play Group', 'Nursery', 'LKG', 'UKG'].includes(rawClass) ? rawClass : `Class ${rawClass}`;
+    const struct = (data.academic || []).find((s: any) => s.className === formattedClass || s.className === rawClass);
+    return Math.round(Number(String(struct?.tuition || '0').replace(/[^0-9.]/g, '')) || 0);
+  };
+
+  const executeDiscountViaServer = async (params: {
+    student: any;
+    discountType: string;
+    valueType: string;
+    value: number;
+    effectiveNPR: number;
+    approvalRequestId?: string;
+    approvalToken?: string;
+    reason?: string;
+  }) => {
+    const res = await executeServerConcessionApply({
+      studentUid: params.student.id,
+      scholarshipStatus: params.effectiveNPR > 0 ? 'Provided' : 'Not Provided',
+      scholarshipAmount: params.effectiveNPR,
+      scholarshipReason: params.reason || `${params.discountType} (${params.value}${params.valueType === 'Percentage' ? '%' : ' NRs.'})`,
+      discount: {
+        type: params.discountType,
+        valueType: params.valueType,
+        value: params.value
+      },
+      approvalRequestId: params.approvalRequestId,
+      approvalToken: params.approvalToken
+    });
+    if (!res.success) {
+      if (res.code === 'PRIMARY_APPROVAL_REQUIRED') {
+        setPendingDiscountApproval({
+          student: params.student,
+          discountType: params.discountType,
+          valueType: params.valueType,
+          value: params.value,
+          effectiveNPR: params.effectiveNPR
+        });
+        return { deferredToApproval: true };
+      }
+      throw new Error(res.error || 'Failed to apply discount through server concession policy.');
+    }
+    const studentName = params.student.fullName || `${params.student.firstName || ''} ${params.student.lastName || ''}`.trim() || params.student.email;
+    setDiscountMessage({ type: 'success', text: `Successfully applied ${params.discountType} discount (NRs. ${params.effectiveNPR.toLocaleString()}) to ${studentName}` });
+    setSelectedStudent(null);
+    setDiscountValue('');
+    setSearchTerm('');
+    setSearchResults([]);
+    return { deferredToApproval: false };
+  };
+
   const handleApplyDiscount = async () => {
     if (!selectedStudent || !discountValue) return;
+    const rawNum = Math.round(Number(discountValue));
+    if (!Number.isFinite(rawNum) || rawNum < 0 || (valueType === 'Percentage' && rawNum > 100)) {
+      setDiscountMessage({ type: 'error', text: valueType === 'Percentage' ? 'Percentage must be between 0 and 100.' : 'Discount amount must be a valid non-negative integer.' });
+      return;
+    }
+
+    const baseTuition = resolveStudentMonthlyFee(selectedStudent);
+    const effectiveNPR = valueType === 'Percentage'
+      ? Math.round((baseTuition * rawNum) / 100)
+      : rawNum;
+
+    if (effectiveNPR > concessionThreshold) {
+      setPendingDiscountApproval({
+        student: selectedStudent,
+        discountType,
+        valueType,
+        value: rawNum,
+        effectiveNPR
+      });
+      return;
+    }
+
     setApplyingDiscount(true);
     setDiscountMessage({ type: '', text: '' });
-    
     try {
-      await updateDoc(doc(db, 'users', selectedStudent.id), {
-        discount: {
-          type: discountType,
-          valueType: valueType,
-          value: Number(discountValue),
-          updatedAt: new Date().toISOString()
-        }
+      await executeDiscountViaServer({
+        student: selectedStudent,
+        discountType,
+        valueType,
+        value: rawNum,
+        effectiveNPR
       });
-      setDiscountMessage({ type: 'success', text: `Successfully applied ${discountType} discount to ${selectedStudent.firstName} ${selectedStudent.lastName || ''}` });
-      setSelectedStudent(null);
-      setDiscountValue('');
-      setSearchTerm('');
-      setSearchResults([]);
-    } catch (error) {
+    } catch (error: any) {
       console.error("Error applying discount", error);
-      setDiscountMessage({ type: 'error', text: 'Error applying discount. Please try again.' });
+      setDiscountMessage({ type: 'error', text: error?.message || 'Error applying discount. Please try again.' });
     } finally {
       setApplyingDiscount(false);
     }
@@ -1140,7 +1365,23 @@ const FeeStructure = ({ isGlobalView = false }: { isGlobalView?: boolean }) => {
       Loading fee structure...</div>;
   }
 
-  const handleTabChange = (tab: 'fees' | 'scholarships') => {
+  const handleTabChange = async (tab: 'fees' | 'scholarships') => {
+    if (tab === activeTab) return;
+    if (hasUnsavedFeeStructureWork) {
+      const allowed = await confirmLeaveIfDirty(
+        activeTab === 'scholarships' ? 'Scholarship & Concession Management' : 'Fee Structure Editor'
+      );
+      if (!allowed) return;
+      setEditMode(false);
+      setPolicyEditMode(false);
+      setShowDocModal(false);
+      setDocCode('');
+      setDocTitle('');
+      setLevyLabel('');
+      setSelectedStudent(null);
+      setDiscountValue('');
+      setPendingDiscountApproval(null);
+    }
     setActiveTab(tab);
     const newParams = new URLSearchParams(searchParams);
     newParams.set('tab', tab);
@@ -1321,17 +1562,17 @@ const FeeStructure = ({ isGlobalView = false }: { isGlobalView?: boolean }) => {
               </div>
               <button
                 onClick={async () => {
-                  setSaving(true);
-                  try {
-                    await setDoc(doc(db, 'settings', 'fee_structure'), defaultData);
-                    setToastMessage({ type: 'success', text: 'Live Database successfully updated with the 2083 print chart!' });
-                    setTimeout(() => setToastMessage({ type: '', text: '' }), 5000);
-                  } catch (err) {
-                    console.error(err);
-                    setToastMessage({ type: 'error', text: 'Could not sync print chart to database.' });
-                  } finally {
-                    setSaving(false);
-                  }
+                  const cleanYr = String(defaultData.academicYear || '2083').replace(/[^0-9]/g, '') || '2083';
+                  const classSnapshots = buildClassSnapshots(defaultData);
+                  await executeStructurePublish({
+                    source: 'print_chart',
+                    academicYear: cleanYr,
+                    classes: classSnapshots,
+                    effectiveFromBS: formatBSDate(new Date()),
+                    changeReason: 'Synced official 2083 print chart to live catalog',
+                    feeStructureSettings: defaultData as Record<string, any>,
+                    idempotencyKey: `FS_PRINT_${cleanYr}_${Date.now()}`
+                  });
                 }}
                 disabled={saving}
                 className="bg-white text-indigo-700 hover:bg-slate-50 font-black px-5 py-2.5 rounded-xl text-sm transition-all shadow shrink-0 active:scale-95 disabled:opacity-50"
@@ -2289,6 +2530,170 @@ const FeeStructure = ({ isGlobalView = false }: { isGlobalView?: boolean }) => {
         onClose={() => setShowWallChartModal(false)}
         data={currentData}
       />
+
+      {pendingDiscountApproval && (
+        <PrimaryAdminApprovalModal
+          isOpen={!!pendingDiscountApproval}
+          onClose={() => setPendingDiscountApproval(null)}
+          title="Above-Threshold Concession Approval"
+          subtitle={`Effective discount NRs. ${pendingDiscountApproval.effectiveNPR.toLocaleString()} exceeds threshold (NRs. ${concessionThreshold.toLocaleString()})`}
+          operationType="CONCESSION_ABOVE_THRESHOLD"
+          studentId={String(pendingDiscountApproval.student.id)}
+          studentName={pendingDiscountApproval.student.fullName || `${pendingDiscountApproval.student.firstName || ''} ${pendingDiscountApproval.student.lastName || ''}`.trim() || pendingDiscountApproval.student.email}
+          targetId={String(pendingDiscountApproval.student.id)}
+          amount={pendingDiscountApproval.effectiveNPR}
+          defaultReason={`${pendingDiscountApproval.discountType} (${pendingDiscountApproval.value}${pendingDiscountApproval.valueType === 'Percentage' ? '%' : ' NRs.'})`}
+          actionLabel="Approve & Apply Concession"
+          summaryRows={[
+            { label: 'Discount Type', value: pendingDiscountApproval.discountType },
+            { label: 'Input Value', value: `${pendingDiscountApproval.value}${pendingDiscountApproval.valueType === 'Percentage' ? '%' : ' NRs.'}` },
+            { label: 'Effective NPR', value: `NRs. ${pendingDiscountApproval.effectiveNPR.toLocaleString()}` }
+          ]}
+          onApproved={async ({ approvalRequestId, approvalToken, reason }) => {
+            setApplyingDiscount(true);
+            try {
+              await executeDiscountViaServer({
+                student: pendingDiscountApproval.student,
+                discountType: pendingDiscountApproval.discountType,
+                valueType: pendingDiscountApproval.valueType,
+                value: pendingDiscountApproval.value,
+                effectiveNPR: pendingDiscountApproval.effectiveNPR,
+                approvalRequestId,
+                approvalToken,
+                reason
+              });
+              setPendingDiscountApproval(null);
+            } finally {
+              setApplyingDiscount(false);
+            }
+          }}
+        />
+      )}
+
+      {pendingStructurePublishApproval && (
+        <PrimaryAdminApprovalModal
+          isOpen={!!pendingStructurePublishApproval}
+          onClose={() => setPendingStructurePublishApproval(null)}
+          title="Primary Admin Approval Required — Fee Structure Publish"
+          subtitle={`Publishing immutable fee structure version ${pendingStructurePublishApproval.versionTag} requires a bound FEE_STRUCTURE_UPDATE approval token.`}
+          operationType="FEE_STRUCTURE_UPDATE"
+          studentId=""
+          targetId={pendingStructurePublishApproval.suggestedTargetId}
+          amount={0}
+          extra={{
+            academicYear: pendingStructurePublishApproval.academicYear,
+            versionTag: pendingStructurePublishApproval.versionTag,
+            effectiveFromBS: pendingStructurePublishApproval.effectiveFromBS,
+            structurePayloadHash: pendingStructurePublishApproval.structurePayloadHash
+          }}
+          defaultReason={pendingStructurePublishApproval.changeReason}
+          actionLabel="Approve & Publish Version"
+          summaryRows={[
+            { label: 'Target Version', value: pendingStructurePublishApproval.versionTag },
+            { label: 'Academic Year', value: `${pendingStructurePublishApproval.academicYear} B.S.` },
+            { label: 'Effective Date (BS)', value: pendingStructurePublishApproval.effectiveFromBS },
+            { label: 'Classes Snapshotted', value: `${Object.keys(pendingStructurePublishApproval.classes || {}).length} classes` }
+          ]}
+          onApproved={async ({ approvalRequestId, approvalToken, reason }) => {
+            await executeStructurePublish({
+              source: pendingStructurePublishApproval.source,
+              academicYear: pendingStructurePublishApproval.academicYear,
+              classes: pendingStructurePublishApproval.classes,
+              effectiveFromBS: pendingStructurePublishApproval.effectiveFromBS,
+              changeReason: reason || pendingStructurePublishApproval.changeReason,
+              feeStructureSettings: pendingStructurePublishApproval.feeStructureSettings,
+              idempotencyKey: pendingStructurePublishApproval.idempotencyKey,
+              approvalRequestId,
+              approvalToken,
+              targetId: pendingStructurePublishApproval.suggestedTargetId
+            });
+            setPendingStructurePublishApproval(null);
+          }}
+        />
+      )}
+
+      {pendingLevyApproval && (
+        <PrimaryAdminApprovalModal
+          isOpen={!!pendingLevyApproval}
+          onClose={() => setPendingLevyApproval(null)}
+          title="Primary Admin Approval Required — Bulk Fee Levy"
+          subtitle={`Applying "${pendingLevyApproval.levyLabel}" (NRs. ${pendingLevyApproval.levyAmount.toLocaleString()}) to ${pendingLevyApproval.levyClass} for ${pendingLevyApproval.levyMonth} requires a bound FEE_STRUCTURE_UPDATE approval token.`}
+          operationType="FEE_STRUCTURE_UPDATE"
+          studentId=""
+          targetId={pendingLevyApproval.suggestedTargetId}
+          amount={pendingLevyApproval.levyAmount}
+          extra={{
+            academicYear: pendingLevyApproval.academicYear,
+            levyClass: pendingLevyApproval.levyClass,
+            levyMonth: pendingLevyApproval.levyMonth,
+            levyLabel: pendingLevyApproval.levyLabel,
+            levyAmount: pendingLevyApproval.levyAmount,
+            levyPayloadHash: pendingLevyApproval.levyPayloadHash
+          }}
+          defaultReason={`Bulk fee levy: ${pendingLevyApproval.levyLabel} (${pendingLevyApproval.levyClass}, ${pendingLevyApproval.levyMonth})`}
+          actionLabel="Approve & Post Bulk Levy"
+          summaryRows={[
+            { label: 'Levy Description', value: pendingLevyApproval.levyLabel },
+            { label: 'Amount', value: `NRs. ${pendingLevyApproval.levyAmount.toLocaleString()}` },
+            { label: 'Target Class', value: pendingLevyApproval.levyClass },
+            { label: 'Billing Month', value: `${pendingLevyApproval.levyMonth} (${pendingLevyApproval.academicYear} B.S.)` }
+          ]}
+          onApproved={async ({ approvalRequestId, approvalToken }) => {
+            setApplyingLevy(true);
+            try {
+              await executeBulkLevy({
+                academicYear: pendingLevyApproval.academicYear,
+                levyClass: pendingLevyApproval.levyClass,
+                levyMonth: pendingLevyApproval.levyMonth,
+                levyLabel: pendingLevyApproval.levyLabel,
+                levyAmount: pendingLevyApproval.levyAmount,
+                idempotencyKey: pendingLevyApproval.idempotencyKey,
+                approvalRequestId,
+                approvalToken
+              });
+              setPendingLevyApproval(null);
+            } finally {
+              setApplyingLevy(false);
+            }
+          }}
+        />
+      )}
+
+      {pendingPolicyApproval && (
+        <PrimaryAdminApprovalModal
+          isOpen={!!pendingPolicyApproval}
+          onClose={() => setPendingPolicyApproval(null)}
+          title="Primary Admin Approval Required — Scholarship Policy Update"
+          subtitle="Updating the institutional scholarship & fee policy requires a bound FEE_STRUCTURE_UPDATE approval token."
+          operationType="FEE_STRUCTURE_UPDATE"
+          studentId=""
+          targetId={pendingPolicyApproval.suggestedTargetId}
+          amount={0}
+          extra={{
+            policyPayloadHash: pendingPolicyApproval.policyPayloadHash
+          }}
+          defaultReason="Authorized update to institutional scholarship & fee policy"
+          actionLabel="Approve & Save Policy"
+          summaryRows={[
+            { label: 'Target Document', value: 'settings/fee_structure (scholarshipPolicy)' },
+            { label: 'Bound Target ID', value: pendingPolicyApproval.suggestedTargetId }
+          ]}
+          onApproved={async ({ approvalRequestId, approvalToken }) => {
+            setSavingPolicy(true);
+            try {
+              await executePolicySave({
+                scholarshipPolicy: pendingPolicyApproval.scholarshipPolicy,
+                idempotencyKey: pendingPolicyApproval.idempotencyKey,
+                approvalRequestId,
+                approvalToken
+              });
+              setPendingPolicyApproval(null);
+            } finally {
+              setSavingPolicy(false);
+            }
+          }}
+        />
+      )}
 
     </div>
   );

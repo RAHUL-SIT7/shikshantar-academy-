@@ -299,111 +299,19 @@ export async function auditStudentFinancials(
 }
 
 /**
- * Auto-Reconciles & Repairs Student Financial Data in Firestore.
- * Performs:
- * 1. Safe archival/cleanup of duplicate legacy fee documents (e.g. `studentId_Jestha`).
- * 2. Capping of any overpaid fee head to 100% (ensuring paid <= billed).
- * 3. Synchronization of Remit Bill due amounts with actual outstanding bill items.
- * 4. Verification and updating of student's advanceBalance.
- * 5. Generates an immutable entry in ledger_audit_logs.
+ * Direct auto-repair mutations are disabled by institutional financial integrity policy (FIX-04).
+ * Reconciliation is strictly read-only diagnostic; ledger corrections MUST go through
+ * approved reversal, cancellation, or Primary Admin adjustment workflows with immutable audit logs.
  */
 export async function repairStudentFinancialRecords(
-  db: Firestore,
+  _db: Firestore,
   studentId: string,
-  operatorName: string
+  _operatorName: string
 ): Promise<{ success: boolean; repairedCount: number; message: string; auditLogId?: string }> {
-  // First audit to know what needs repair
-  const audit = await auditStudentFinancials(db, studentId);
-  if (audit.isHealthy) {
-    return {
-      success: true,
-      repairedCount: 0,
-      message: 'Student financial records are already healthy and 100% reconciled.'
-    };
-  }
-
-  let repairedCount = 0;
-  const actionsTaken: string[] = [];
-
-  // Run in a transaction or sequential operations
-  for (const disc of audit.discrepancies) {
-    if (disc.type === 'DUPLICATE_FEE_RECORD' && disc.affectedDocId) {
-      // Archive or delete duplicate legacy fee doc
-      const docRef = doc(db, 'studentFees', disc.affectedDocId);
-      const snap = await getDoc(docRef);
-      if (snap.exists()) {
-        const data = snap.data();
-        // Archive it to archived_student_fees so audit trail is completely retained
-        const archiveRef = doc(db, 'archived_student_fees', `${disc.affectedDocId}_archived_${Date.now()}`);
-        await setDoc(archiveRef, {
-          ...data,
-          archivedReason: 'Reconciled duplicate legacy record merged with granular fee doc',
-          archivedAt: serverTimestamp(),
-          archivedBy: operatorName
-        });
-        // Remove duplicate active document
-        await deleteDoc(docRef);
-        repairedCount++;
-        actionsTaken.push(`Archived and removed duplicate fee document ${disc.affectedDocId}`);
-      }
-    }
-
-    if (disc.type === 'OVERPAID_FEE' && disc.affectedDocId) {
-      // Cap paidAmount to totalFee
-      const docRef = doc(db, 'studentFees', disc.affectedDocId);
-      const snap = await getDoc(docRef);
-      if (snap.exists()) {
-        const data = snap.data();
-        const totalFee = Number(data.totalFee || data.amount || 0);
-        await updateDoc(docRef, {
-          paidAmount: totalFee,
-          dueAmount: 0,
-          status: 'paid',
-          updatedAt: serverTimestamp()
-        });
-        repairedCount++;
-        actionsTaken.push(`Capped overpayment on ${disc.affectedDocId} to exact total fee of NRs. ${totalFee}`);
-      }
-    }
-  }
-
-  // Also verify and sync remit bills dueAmount
-  const remitSnap = await getDocs(query(collection(db, 'remitBills'), where('studentId', '==', studentId)));
-  for (const bDoc of remitSnap.docs) {
-    const b = bDoc.data();
-    const total = Number(b.totalAmount || 0);
-    const paid = Number(b.paidAmount || 0);
-    const expectedDue = Math.max(0, total - paid);
-    if (b.dueAmount === undefined || b.dueAmount !== expectedDue) {
-      await updateDoc(doc(db, 'remitBills', bDoc.id), {
-        dueAmount: expectedDue,
-        status: expectedDue === 0 && paid > 0 ? 'paid' : (paid > 0 ? 'partial' : 'due'),
-        updatedAt: serverTimestamp()
-      });
-      repairedCount++;
-      actionsTaken.push(`Synchronized Remit Bill ${b.billNo || bDoc.id} due amount to NRs. ${expectedDue}`);
-    }
-  }
-
-  // Record audit log
-  const auditLogId = await recordLedgerAuditLog({
-    transactionId: `RECON_${Date.now()}`,
-    receipt: 'AUTO-RECONCILE',
-    studentId: studentId,
-    studentName: audit.studentName,
-    studentClass: audit.studentClass,
-    actionType: 'LEDGER_RECONCILIATION_REPAIR',
-    previousValue: `${audit.discrepancies.length} discrepancies detected`,
-    newValue: `Repaired ${repairedCount} records: ${actionsTaken.join('; ')}`,
-    reason: 'Production Financial Logic Safety Layer Reconcile & Data Repair',
-    adminName: operatorName
-  });
-
   return {
-    success: true,
-    repairedCount,
-    message: `Reconciliation complete: Repaired ${repairedCount} item(s). ${actionsTaken.join('. ')}`,
-    auditLogId
+    success: false,
+    repairedCount: 0,
+    message: `READ_ONLY_RECONCILIATION: Direct ledger repair/deletion is permanently disabled for student ${studentId}. Resolve discrepancies using approved Reversal, Refund, or Adjustment workflows.`
   };
 }
 

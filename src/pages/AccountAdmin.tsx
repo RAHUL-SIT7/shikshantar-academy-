@@ -5,6 +5,7 @@ import { db } from '../firebase';
 import { collection, query, where, onSnapshot, doc, limit } from 'firebase/firestore';
 import { formatBSDate, formatBSDateYMD } from '../lib/nepaliDate';
 import { useAuth } from '../contexts/AuthContext';
+import { useUnsavedWorkContext } from '../contexts/UnsavedWorkContext';
 
 import SimpleStudentLedgerTab from '../components/fee_management/SimpleStudentLedgerTab';
 import FeeStructure from './FeeStructure';
@@ -17,7 +18,8 @@ import FamilyConsolidatedBillingTab from '../components/fee_management/FamilyCon
 import FeeControlCenterTab from '../components/fee_management/FeeControlCenterTab';
 
 export default function AccountAdmin() {
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const { confirmLeaveIfDirty } = useUnsavedWorkContext();
   const [activeTab, setActiveTab] = useState(() => {
     return searchParams.get('tab') || 'fee_structure';
   });
@@ -28,17 +30,84 @@ export default function AccountAdmin() {
     return searchParams.get('studentId') || undefined;
   });
   const [prefillPayment, setPrefillPayment] = useState<any>(null);
+  const internalTabNavRef = React.useRef(false);
+  const revertingTabRef = React.useRef(false);
 
   useEffect(() => {
-    const tabParam = searchParams.get('tab');
+    const tabParam = searchParams.get('tab') || 'fee_structure';
     const studentIdParam = searchParams.get('studentId');
-    if (tabParam) {
-      setActiveTab(tabParam);
+
+    if (revertingTabRef.current) {
+      revertingTabRef.current = false;
+      return;
     }
-    if (studentIdParam) {
-      setTargetStudentId(studentIdParam);
+
+    if (internalTabNavRef.current) {
+      internalTabNavRef.current = false;
+      if (tabParam !== activeTab) {
+        setActiveTab(tabParam);
+      }
+      if (studentIdParam !== null) {
+        setTargetStudentId(studentIdParam || undefined);
+      }
+      return;
+    }
+
+    if (tabParam !== activeTab) {
+      void confirmLeaveIfDirty().then((allowed) => {
+        if (allowed) {
+          setActiveTab(tabParam);
+          if (studentIdParam !== null) {
+            setTargetStudentId(studentIdParam || undefined);
+          } else if (tabParam !== 'student_laser') {
+            setTargetStudentId(undefined);
+          }
+        } else {
+          revertingTabRef.current = true;
+          const revertParams = new URLSearchParams(searchParams);
+          revertParams.set('tab', activeTab);
+          if (targetStudentId && activeTab === 'student_laser') {
+            revertParams.set('studentId', targetStudentId);
+          }
+          setSearchParams(revertParams, { replace: true });
+        }
+      });
+      return;
+    }
+
+    if (studentIdParam !== null) {
+      setTargetStudentId(studentIdParam || undefined);
     }
   }, [searchParams]);
+
+  const handleTabSwitch = async (
+    nextTab: string,
+    options?: { studentId?: string; skipGuard?: boolean }
+  ) => {
+    const studentChanged =
+      options?.studentId !== undefined && options.studentId !== targetStudentId;
+    if (nextTab === activeTab && !studentChanged) return;
+
+    if (!options?.skipGuard) {
+      const allowed = await confirmLeaveIfDirty();
+      if (!allowed) return;
+    }
+
+    if (options?.studentId !== undefined) {
+      setTargetStudentId(options.studentId);
+    }
+    setActiveTab(nextTab);
+
+    const nextParams = new URLSearchParams(searchParams);
+    nextParams.set('tab', nextTab);
+    if (options?.studentId) {
+      nextParams.set('studentId', options.studentId);
+    } else if (nextTab !== 'student_laser') {
+      nextParams.delete('studentId');
+    }
+    internalTabNavRef.current = true;
+    setSearchParams(nextParams);
+  };
 
   
   const [loading, setLoading] = useState(true);
@@ -428,7 +497,7 @@ export default function AccountAdmin() {
             
             <div 
                className="bg-orange-50 rounded-[2rem] p-7 flex-1 flex items-center justify-between border border-orange-100 cursor-pointer hover:bg-orange-100/80 transition-colors shadow-sm relative overflow-hidden group"
-               onClick={() => setActiveTab('simple_ledger')}
+               onClick={() => void handleTabSwitch('simple_ledger')}
             >
                <div className="absolute -right-4 -bottom-4 w-24 h-24 bg-orange-200/50 rounded-full group-hover:scale-110 transition-transform duration-500"></div>
                <div className="relative z-10">
@@ -464,7 +533,7 @@ export default function AccountAdmin() {
                <button 
                   type="button"
                   key={tab.id}
-                  onClick={() => setActiveTab(tab.id)}
+                  onClick={() => void handleTabSwitch(tab.id)}
                   className={`erp-btn erp-tab-btn px-5 py-3 text-xs md:text-sm font-black uppercase tracking-wider rounded-xl flex-1 text-center whitespace-nowrap shrink-0 ${ 
                       activeTab === tab.id 
                         ? 'erp-btn-primary shadow-sm' 
@@ -509,9 +578,9 @@ export default function AccountAdmin() {
                        prefillPayment={prefillPayment}
                        onPrefillClear={() => setPrefillPayment(null)}
                        onViewStudentLedger={(studentId) => {
-                         setTargetStudentId(studentId);
-                         setActiveTab("student_laser");
+                         void handleTabSwitch('student_laser', { studentId });
                        }}
+                       isActive={activeTab === 'simple_ledger'}
                      />
                  </div>
 
@@ -572,8 +641,7 @@ export default function AccountAdmin() {
                             academicYear={academicYear}
                             onRefresh={fetchFeeData}
                             onViewStudentLedger={(studentId) => {
-                              setTargetStudentId(studentId);
-                              setActiveTab("student_laser");
+                              void handleTabSwitch('student_laser', { studentId });
                             }}
                          />
                      </div>
@@ -585,7 +653,7 @@ export default function AccountAdmin() {
                         onRefresh={fetchFeeData} 
                         onCollectGuardianCash={(prefill) => {
                           setPrefillPayment(prefill);
-                          setActiveTab('simple_ledger');
+                          void handleTabSwitch('simple_ledger', { skipGuard: true });
                         }}
                       />
                  )}

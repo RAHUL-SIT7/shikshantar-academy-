@@ -19,6 +19,7 @@ import {
 } from 'firebase/firestore';
 import { getStorage } from 'firebase/storage';
 import firebaseConfigImport from '../firebase-applet-config.json';
+import stagingFirebaseConfigImport from '../firebase-applet-config.staging.json';
 
 const isBrowser = typeof window !== 'undefined';
 const isLocalhost = isBrowser && (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
@@ -34,18 +35,101 @@ const emulatorAuthHost = (isNodeEnv || isLocalhost)
 const emulatorProject = (isNodeEnv && typeof process !== 'undefined' ? process.env?.GCLOUD_PROJECT : undefined)
   || (isLocalhost ? viteEnv.VITE_FIREBASE_EMULATOR_PROJECT_ID : undefined);
 
+const PROTECTED_PRODUCTION_PROJECT_ID = 'project-4b410c97-a152-49e7-940';
+const PROTECTED_PRODUCTION_DATABASE_ID = 'ai-studio-2507c181-4e37-4730-b71a-25b639c27e22';
+
+const explicitStagingProjectId = String(
+  (isNodeEnv && typeof process !== 'undefined'
+    ? (process.env?.FIREBASE_PROJECT_ID || process.env?.STAGING_FIREBASE_PROJECT_ID || process.env?.VITE_FIREBASE_PROJECT_ID)
+    : undefined) ||
+  viteEnv.VITE_FIREBASE_PROJECT_ID ||
+  viteEnv.VITE_STAGING_FIREBASE_PROJECT_ID ||
+  ''
+).trim();
+
+const explicitStagingDatabaseId = String(
+  (isNodeEnv && typeof process !== 'undefined'
+    ? (process.env?.FIREBASE_DATABASE_ID || process.env?.STAGING_FIREBASE_DATABASE_ID || process.env?.VITE_FIREBASE_DATABASE_ID)
+    : undefined) ||
+  viteEnv.VITE_FIREBASE_DATABASE_ID ||
+  viteEnv.VITE_STAGING_FIREBASE_DATABASE_ID ||
+  ''
+).trim();
+
+const requireIsolatedStaging =
+  (isNodeEnv && typeof process !== 'undefined' && process.env?.REQUIRE_ISOLATED_STAGING === 'true') ||
+  viteEnv.VITE_REQUIRE_ISOLATED_STAGING === 'true';
+
 const isEmulator = Boolean(emulatorFirestoreHost || emulatorAuthHost);
-const effectiveProjectId = isEmulator ? (emulatorProject || 'demo-shikshantar-test') : firebaseConfigImport.projectId;
-const effectiveDatabaseId = isEmulator ? '(default)' : firebaseConfigImport.firestoreDatabaseId;
+const isExplicitStagingMode =
+  !isEmulator &&
+  (requireIsolatedStaging ||
+    (Boolean(explicitStagingProjectId) && explicitStagingProjectId !== PROTECTED_PRODUCTION_PROJECT_ID));
+
+if (isExplicitStagingMode) {
+  const candidateProjectId = explicitStagingProjectId || stagingFirebaseConfigImport.projectId;
+  if (!candidateProjectId) {
+    throw new Error('FATAL_STAGING_GUARD: Explicit staging mode enabled in src/firebase.ts but staging projectId is not set. Refusing to fall back to production.');
+  }
+  if (candidateProjectId === PROTECTED_PRODUCTION_PROJECT_ID) {
+    throw new Error(`FATAL_STAGING_GUARD: Client FIREBASE_PROJECT_ID (${candidateProjectId}) matches protected production project!`);
+  }
+  if (explicitStagingDatabaseId === PROTECTED_PRODUCTION_DATABASE_ID) {
+    throw new Error(`FATAL_STAGING_GUARD: Client FIREBASE_DATABASE_ID (${explicitStagingDatabaseId}) matches protected production database!`);
+  }
+}
+
+const effectiveProjectId = isEmulator
+  ? (emulatorProject || 'demo-shikshantar-test')
+  : isExplicitStagingMode
+    ? (explicitStagingProjectId || stagingFirebaseConfigImport.projectId)
+    : firebaseConfigImport.projectId;
+
+const effectiveDatabaseId = isEmulator
+  ? '(default)'
+  : isExplicitStagingMode
+    ? (explicitStagingDatabaseId || stagingFirebaseConfigImport.firestoreDatabaseId || '(default)')
+    : ((firebaseConfigImport as { firestoreDatabaseId?: string }).firestoreDatabaseId || PROTECTED_PRODUCTION_DATABASE_ID);
+
+const effectiveAuthDomain = isExplicitStagingMode
+  ? (String(viteEnv.VITE_FIREBASE_AUTH_DOMAIN || stagingFirebaseConfigImport.authDomain || `${effectiveProjectId}.firebaseapp.com`).trim())
+  : firebaseConfigImport.authDomain;
+
+const effectiveApiKey = isExplicitStagingMode
+  ? (String(viteEnv.VITE_FIREBASE_API_KEY || stagingFirebaseConfigImport.apiKey).trim())
+  : firebaseConfigImport.apiKey;
+
+const effectiveStorageBucket = isExplicitStagingMode
+  ? (String(viteEnv.VITE_FIREBASE_STORAGE_BUCKET || stagingFirebaseConfigImport.storageBucket).trim())
+  : firebaseConfigImport.storageBucket;
+
+const effectiveMessagingSenderId = isExplicitStagingMode
+  ? (String(viteEnv.VITE_FIREBASE_MESSAGING_SENDER_ID || stagingFirebaseConfigImport.messagingSenderId).trim())
+  : firebaseConfigImport.messagingSenderId;
+
+const effectiveAppId = isExplicitStagingMode
+  ? (String(viteEnv.VITE_FIREBASE_APP_ID || stagingFirebaseConfigImport.appId).trim())
+  : firebaseConfigImport.appId;
+
+if (isExplicitStagingMode) {
+  if (effectiveAuthDomain === firebaseConfigImport.authDomain || effectiveAuthDomain.includes(PROTECTED_PRODUCTION_PROJECT_ID)) {
+    throw new Error(`FATAL_STAGING_GUARD: Client authDomain (${effectiveAuthDomain}) points to production!`);
+  }
+  if (effectiveAppId === firebaseConfigImport.appId) {
+    throw new Error(`FATAL_STAGING_GUARD: Client appId (${effectiveAppId}) matches production!`);
+  }
+}
 
 export const firebaseConfig = {
-  apiKey: firebaseConfigImport.apiKey,
-  authDomain: firebaseConfigImport.authDomain,
+  apiKey: effectiveApiKey,
+  authDomain: effectiveAuthDomain,
   projectId: effectiveProjectId,
-  storageBucket: firebaseConfigImport.storageBucket,
-  messagingSenderId: firebaseConfigImport.messagingSenderId,
-  appId: firebaseConfigImport.appId,
-  measurementId: firebaseConfigImport.measurementId || '',
+  storageBucket: effectiveStorageBucket,
+  messagingSenderId: effectiveMessagingSenderId,
+  appId: effectiveAppId,
+  measurementId: isExplicitStagingMode
+    ? (stagingFirebaseConfigImport.measurementId || '')
+    : (firebaseConfigImport.measurementId || ''),
   firestoreDatabaseId: effectiveDatabaseId
 };
 
@@ -84,7 +168,7 @@ function createFirestoreInstance(): Firestore {
     try {
       return initializeFirestore(
         app,
-        { experimentalForceLongPolling: true },
+        { experimentalAutoDetectLongPolling: true },
         firebaseConfig.firestoreDatabaseId
       );
     } catch {
@@ -97,7 +181,7 @@ function createFirestoreInstance(): Firestore {
 export const db = createFirestoreInstance();
 export const storage = getStorage(app);
 
-if (isBrowser && !isEmulator) {
+if (isBrowser && !isEmulator && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
   getDocFromServer(doc(db, 'settings', 'global')).catch((err) => {
     if (err instanceof Error && err.message.includes('the client is offline')) {
       console.warn('Firestore connection check: client appears offline or network is restricted.');

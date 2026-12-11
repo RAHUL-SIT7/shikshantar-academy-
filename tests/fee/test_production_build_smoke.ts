@@ -76,10 +76,11 @@ async function runProductionBuildSmoke() {
     console.log('----------------------------------------------------------------------');
   }
 
-  // 1. Fetch index.html over HTTP from the production server
+  // 0. Fetch index.html over HTTP from the production server
   const indexRes = await fetch(`http://127.0.0.1:${PORT}/`);
   const indexHtml = await indexRes.text();
   const indexOk = indexRes.status === 200 && indexHtml.includes('<title>') && indexHtml.includes('assets/');
+  record('SMOKE-00', 'Production dist/index.html served cleanly over HTTP', 'status=200 with title and built assets/', `status=${indexRes.status}, ok=${indexOk}`, indexOk);
   
   // Parse HTML in JSDOM
   const dom = new JSDOM(indexHtml, {

@@ -273,7 +273,7 @@ export default function SecurityPasswordConfirmModal({
               </button>
             </div>
             <p className="text-[10px] text-slate-500 font-medium">
-              You must enter the password for your currently logged-in account (<strong>{adminProfile?.displayName || 'Rahul Sah'}</strong> / {adminProfile?.email}) to authenticate this destructive deletion.
+              You must enter the password for your currently logged-in account (<strong>{adminProfile?.displayName || 'Administrator'}</strong> / {adminProfile?.email}) to authenticate this destructive deletion.
             </p>
           </div>
 

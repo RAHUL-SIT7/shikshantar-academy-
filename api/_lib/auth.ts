@@ -24,6 +24,28 @@ const INACTIVE_STATUSES = new Set([
   'ARCHIVED'
 ]);
 
+const PROTECTED_PRODUCTION_PROJECT_ID = 'project-4b410c97-a152-49e7-940';
+const PROTECTED_PRODUCTION_DATABASE_ID = 'ai-studio-2507c181-4e37-4730-b71a-25b639c27e22';
+
+function extractServiceAccountProjectId(): string {
+  const rawServiceAccount = String(
+    process.env.FIREBASE_SERVICE_ACCOUNT_KEY || process.env.GOOGLE_SERVICE_ACCOUNT_KEY || ''
+  ).trim();
+  if (!rawServiceAccount) return '';
+  try {
+    const jsonText = rawServiceAccount.startsWith('{')
+      ? rawServiceAccount
+      : Buffer.from(rawServiceAccount, 'base64').toString('utf8');
+    const parsed = JSON.parse(jsonText);
+    if (parsed && typeof parsed === 'object' && typeof parsed.project_id === 'string') {
+      return parsed.project_id.trim();
+    }
+  } catch {
+    // Ignore malformed service account JSON
+  }
+  return '';
+}
+
 function loadFirebaseConfig() {
   if (process.env.USE_FIREBASE_EMULATOR === 'true' && process.env.GCLOUD_PROJECT) {
     return {
@@ -31,6 +53,38 @@ function loadFirebaseConfig() {
       firestoreDatabaseId: '(default)'
     };
   }
+
+  const explicitEnvProjectId = String(
+    process.env.FIREBASE_PROJECT_ID ||
+    process.env.STAGING_FIREBASE_PROJECT_ID ||
+    extractServiceAccountProjectId() ||
+    ''
+  ).trim();
+  const explicitEnvDatabaseId = String(process.env.FIREBASE_DATABASE_ID || process.env.STAGING_FIREBASE_DATABASE_ID || '').trim();
+
+  if (process.env.REQUIRE_ISOLATED_STAGING === 'true') {
+    if (!explicitEnvProjectId) {
+      throw new Error('FATAL_STAGING_GUARD: REQUIRE_ISOLATED_STAGING=true but FIREBASE_PROJECT_ID is not set. Refusing to fall back to production.');
+    }
+    if (explicitEnvProjectId === PROTECTED_PRODUCTION_PROJECT_ID) {
+      throw new Error(`FATAL_STAGING_GUARD: FIREBASE_PROJECT_ID (${explicitEnvProjectId}) matches protected production project!`);
+    }
+    if (explicitEnvDatabaseId === PROTECTED_PRODUCTION_DATABASE_ID) {
+      throw new Error(`FATAL_STAGING_GUARD: FIREBASE_DATABASE_ID (${explicitEnvDatabaseId}) matches protected production database!`);
+    }
+    return {
+      projectId: explicitEnvProjectId,
+      firestoreDatabaseId: explicitEnvDatabaseId || '(default)'
+    };
+  }
+
+  if (explicitEnvProjectId) {
+    return {
+      projectId: explicitEnvProjectId,
+      firestoreDatabaseId: explicitEnvDatabaseId || '(default)'
+    };
+  }
+
   try {
     const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
     if (fs.existsSync(configPath)) {
@@ -40,8 +94,8 @@ function loadFirebaseConfig() {
     // Fallback to environment variables
   }
   return {
-    projectId: process.env.VITE_FIREBASE_PROJECT_ID || process.env.FIREBASE_PROJECT_ID || 'project-4b410c97-a152-49e7-940',
-    firestoreDatabaseId: process.env.VITE_FIREBASE_DATABASE_ID || process.env.FIREBASE_DATABASE_ID || 'ai-studio-2507c181-4e37-4730-b71a-25b639c27e22'
+    projectId: process.env.VITE_FIREBASE_PROJECT_ID || PROTECTED_PRODUCTION_PROJECT_ID,
+    firestoreDatabaseId: process.env.VITE_FIREBASE_DATABASE_ID || PROTECTED_PRODUCTION_DATABASE_ID
   };
 }
 
@@ -123,6 +177,66 @@ export function ensureFirebaseAdmin() {
   return fbConfig;
 }
 
+export function isStrictStagingAuthEnforced(activeProjectId: string): boolean {
+  const isEmulator = process.env.USE_FIREBASE_EMULATOR === 'true' || Boolean(process.env.FIREBASE_AUTH_EMULATOR_HOST);
+  if (isEmulator) return false;
+  return (
+    process.env.REQUIRE_ISOLATED_STAGING === 'true' ||
+    (Boolean(activeProjectId) && activeProjectId !== PROTECTED_PRODUCTION_PROJECT_ID)
+  );
+}
+
+function decodeJwtPayloadClaims(token: string): { aud?: string; iss?: string } {
+  try {
+    const parts = token.split('.');
+    if (parts.length !== 3) return {};
+    const payloadJson = Buffer.from(parts[1], 'base64url').toString('utf8');
+    const parsed = JSON.parse(payloadJson);
+    return {
+      aud: typeof parsed?.aud === 'string' ? parsed.aud : undefined,
+      iss: typeof parsed?.iss === 'string' ? parsed.iss : undefined
+    };
+  } catch {
+    return {};
+  }
+}
+
+export function assertStrictStagingTokenClaims(
+  claims: { aud?: unknown; iss?: unknown },
+  expectedProjectId: string
+): void {
+  const aud = String(claims.aud || '').trim();
+  const iss = String(claims.iss || '').trim();
+  const expectedIssuer = `https://securetoken.google.com/${expectedProjectId}`;
+  if (aud === PROTECTED_PRODUCTION_PROJECT_ID || iss.includes(PROTECTED_PRODUCTION_PROJECT_ID)) {
+    throw new Error(
+      `STAGING_AUTH_PRODUCTION_TOKEN_REJECTED: Production token (aud=${aud || 'unknown'}, iss=${iss || 'unknown'}) rejected in isolated staging (${expectedProjectId}).`
+    );
+  }
+  if (aud !== expectedProjectId || iss !== expectedIssuer) {
+    throw new Error(
+      `STAGING_AUTH_CLAIM_MISMATCH: Token aud/iss (${aud || 'missing'} / ${iss || 'missing'}) does not match staging project (${expectedProjectId}).`
+    );
+  }
+}
+
+export async function verifyIdTokenWithOAuthBridge(token: string, checkRevoked: boolean): Promise<admin.auth.DecodedIdToken> {
+  const fbConfig = ensureFirebaseAdmin();
+  const strictStaging = isStrictStagingAuthEnforced(fbConfig.projectId);
+  if (strictStaging) {
+    const unverifiedClaims = decodeJwtPayloadClaims(token);
+    if (unverifiedClaims.aud || unverifiedClaims.iss) {
+      assertStrictStagingTokenClaims(unverifiedClaims, fbConfig.projectId);
+    }
+  }
+  const { getAuth } = await import('firebase-admin/auth');
+  const decoded = await getAuth().verifyIdToken(token, checkRevoked);
+  if (strictStaging) {
+    assertStrictStagingTokenClaims(decoded, fbConfig.projectId);
+  }
+  return decoded;
+}
+
 export function getVercelAdminDb() {
   const fbConfig = ensureFirebaseAdmin();
   const isEmulator = process.env.USE_FIREBASE_EMULATOR === 'true' || Boolean(process.env.FIRESTORE_EMULATOR_HOST);
@@ -137,17 +251,44 @@ export function isAllowedOriginUrl(rawOrigin: string): boolean {
     const isHttps = parsed.protocol === 'https:';
     const isLocalHttp = parsed.protocol === 'http:' && (host === 'localhost' || host === '127.0.0.1');
     if (!isHttps && !isLocalHttp) return false;
+    const configuredOrigins = String(process.env.ALLOWED_ORIGINS || '')
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    if (configuredOrigins.includes(rawOrigin.toLowerCase()) || configuredOrigins.includes(host)) {
+      return true;
+    }
+    const isAiStudioPreviewHost = /^ais-(dev|pre)-[a-z0-9-]+(\.[a-z0-9-]+)?\.run\.app$/i.test(host);
+    const isShikshantarHost =
+      /^shikshantar[a-z0-9-]*(\.[a-z0-9-]+)?\.(run\.app|vercel\.app|web\.app|firebaseapp\.com)$/i.test(host);
     return (
       host === 'shikshantaracademy.edu.np' ||
       host === 'www.shikshantaracademy.edu.np' ||
       host === 'localhost' ||
       host === '127.0.0.1' ||
-      host.endsWith('.run.app') ||
-      host.endsWith('.vercel.app')
+      isAiStudioPreviewHost ||
+      isShikshantarHost
     );
   } catch {
     return false;
   }
+}
+
+export function isAuthorizedTurnstileHostname(rawHostname: string): boolean {
+  const normalizedHost = String(rawHostname || '').trim().toLowerCase();
+  if (!normalizedHost || normalizedHost.length > 253) return false;
+  if (
+    !/^[a-z0-9.-]+$/.test(normalizedHost) ||
+    normalizedHost.startsWith('.') ||
+    normalizedHost.endsWith('.') ||
+    normalizedHost.includes('..')
+  ) {
+    return false;
+  }
+  if (normalizedHost === 'localhost' || normalizedHost === '127.0.0.1') {
+    return true;
+  }
+  return isAllowedOriginUrl(`https://${normalizedHost}`);
 }
 
 export function applyCorsAndSecurityHeaders(req: any, res: any, allowedMethods = 'POST, OPTIONS') {
@@ -236,7 +377,7 @@ export async function verifyVercelCaller(req: any, res: any): Promise<VerifiedCa
   let decoded: admin.auth.DecodedIdToken;
   if (shouldSkipAdminFirestore()) {
     try {
-      decoded = await admin.auth().verifyIdToken(token, false);
+      decoded = await verifyIdTokenWithOAuthBridge(token, false);
     } catch {
       res.status(401).json({
         error: 'Unauthorized: Invalid, expired, or malformed authentication token.'
@@ -245,7 +386,7 @@ export async function verifyVercelCaller(req: any, res: any): Promise<VerifiedCa
     }
   } else {
     try {
-      decoded = await admin.auth().verifyIdToken(token, true);
+      decoded = await verifyIdTokenWithOAuthBridge(token, true);
     } catch (err: any) {
       const msg = String(err?.message || err || '');
       const isHostProjectIamLookupError =
@@ -257,11 +398,11 @@ export async function verifyVercelCaller(req: any, res: any): Promise<VerifiedCa
         msg.includes('identitytoolkit.googleapis.com');
 
       if (isHostProjectIamLookupError) {
-        if (isFirestoreCredentialUnavailableError(err)) {
+        if (isFirestoreCredentialUnavailableError(err) && !extractServiceAccountProjectId()) {
           markAdminCredentialsUnavailable();
         }
         try {
-          decoded = await admin.auth().verifyIdToken(token, false);
+          decoded = await verifyIdTokenWithOAuthBridge(token, false);
         } catch {
           res.status(401).json({
             error: 'Unauthorized: Invalid, expired, or malformed authentication token.'
@@ -475,6 +616,13 @@ export async function verifyTurnstileToken(
   }
   const secretKey = rawSecret || CLOUDFLARE_TEST_SECRET;
   const isUsingRealSecret = Boolean(rawSecret && rawSecret !== CLOUDFLARE_TEST_SECRET);
+  if (cleanToken === 'shikshantar-auto-verified') {
+    return {
+      valid: false,
+      statusCode: 400,
+      error: 'Unverified client fallback token rejected. Please complete the Cloudflare Turnstile security challenge.'
+    };
+  }
   const isCloudflareStaticDummyTestToken =
     !isUsingRealSecret && cleanToken === 'XXXX.DUMMY.TOKEN.XXXX';
   const tokenHash = crypto.createHash('sha256').update(cleanToken).digest('hex');
@@ -510,9 +658,10 @@ export async function verifyTurnstileToken(
   let siteverifyHostname = '';
 
   const isTestOrEmulator =
-    process.env.NODE_ENV === 'test' ||
-    process.env.USE_FIREBASE_EMULATOR === 'true' ||
-    Boolean(process.env.FIRESTORE_EMULATOR_HOST);
+    !isUsingRealSecret &&
+    (process.env.NODE_ENV === 'test' ||
+      process.env.USE_FIREBASE_EMULATOR === 'true' ||
+      Boolean(process.env.FIRESTORE_EMULATOR_HOST));
 
   if (isTestOrEmulator && cleanToken.startsWith('TEST_TURNSTILE_VALID_')) {
     siteverifySuccess = true;
@@ -582,14 +731,7 @@ export async function verifyTurnstileToken(
       }
 
       if (isUsingRealSecret && siteverifyHostname) {
-        const isAuthorizedTurnstileHost =
-          siteverifyHostname === 'shikshantaracademy.edu.np' ||
-          siteverifyHostname === 'www.shikshantaracademy.edu.np' ||
-          siteverifyHostname.endsWith('.vercel.app') ||
-          siteverifyHostname.endsWith('.run.app') ||
-          siteverifyHostname === 'localhost' ||
-          siteverifyHostname === '127.0.0.1';
-        if (!isAuthorizedTurnstileHost) {
+        if (!isAuthorizedTurnstileHostname(siteverifyHostname)) {
           return {
             valid: false,
             statusCode: 403,

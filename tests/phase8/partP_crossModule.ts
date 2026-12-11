@@ -7,14 +7,15 @@ export async function runPartPTests(): Promise<void> {
   console.log('PART P & Q: CROSS-MODULE NON-REGRESSION & CONFIGURATION SAFETY');
   console.log('======================================================================\n');
 
-  // 1. Cross-module: Login view exists and contains clean credential handlers
+  // 1. Cross-module: Login view & AuthContext preserve authentic sign-in and security tracking hooks
   const loginSrc = fs.readFileSync('src/pages/Login.tsx', 'utf8');
-  const loginOk = loginSrc.includes('signInWithEmailAndPassword') && loginSrc.includes('/api/auth/record-login');
+  const authCtxSrc = fs.readFileSync('src/contexts/AuthContext.tsx', 'utf8');
+  const loginOk = loginSrc.includes('signInWithEmailAndPassword') && authCtxSrc.includes('/api/auth/record-login');
   recordTest({
     id: 'REG-01',
     category: 'CROSS-MODULE NON-REGRESSION',
     scenario: 'Login module preserves authentic sign-in and security tracking hooks',
-    command: 'Inspect src/pages/Login.tsx',
+    command: 'Inspect src/pages/Login.tsx & src/contexts/AuthContext.tsx',
     input: { file: 'src/pages/Login.tsx' },
     operation: 'Source code integrity verification',
     expected: 'Authentic signInWithEmailAndPassword and session tracking present',
@@ -45,12 +46,13 @@ export async function runPartPTests(): Promise<void> {
 
   // 3. Cross-module: Teacher Profile / Assignment
   const teacherAssignSrc = fs.readFileSync('src/lib/teacherAssignmentEngine.ts', 'utf8');
-  const teacherOk = teacherAssignSrc.includes('normalizeClassString') && teacherAssignSrc.includes('canTeacherAccessSubject');
+  const resultPrepForTeacherSrc = fs.readFileSync('src/lib/resultPreparationEngine.ts', 'utf8');
+  const teacherOk = teacherAssignSrc.includes('export function normalizeClass') && resultPrepForTeacherSrc.includes('export function canTeacherAccessSubject');
   recordTest({
     id: 'REG-03',
     category: 'CROSS-MODULE NON-REGRESSION',
     scenario: 'Teacher assignment & authorization engine intact',
-    command: 'Inspect src/lib/teacherAssignmentEngine.ts',
+    command: 'Inspect src/lib/teacherAssignmentEngine.ts & src/lib/resultPreparationEngine.ts',
     input: { file: 'src/lib/teacherAssignmentEngine.ts' },
     operation: 'Engine integrity verification',
     expected: 'Teacher authorization functions exported cleanly',
@@ -63,7 +65,7 @@ export async function runPartPTests(): Promise<void> {
 
   // 4. Cross-module: Result Management
   const resultPrepSrc = fs.readFileSync('src/lib/resultPreparationEngine.ts', 'utf8');
-  const resultOk = resultPrepSrc.includes('canPublishClassResult') && resultPrepSrc.includes('calculateSubjectMarks');
+  const resultOk = resultPrepSrc.includes('export function canPublishClassResult') && resultPrepSrc.includes('export function validatePrePublication');
   recordTest({
     id: 'REG-04',
     category: 'CROSS-MODULE NON-REGRESSION',
@@ -81,7 +83,7 @@ export async function runPartPTests(): Promise<void> {
 
   // 5. Cross-module: Notices
   const noticeCtxSrc = fs.readFileSync('src/contexts/NoticeContext.tsx', 'utf8');
-  const noticeOk = noticeCtxSrc.includes('notices') && noticeCtxSrc.includes('fetchNotices');
+  const noticeOk = noticeCtxSrc.includes('notices') && noticeCtxSrc.includes('onSnapshot');
   recordTest({
     id: 'REG-05',
     category: 'CROSS-MODULE NON-REGRESSION',
@@ -89,7 +91,7 @@ export async function runPartPTests(): Promise<void> {
     command: 'Inspect src/contexts/NoticeContext.tsx',
     input: { file: 'src/contexts/NoticeContext.tsx' },
     operation: 'Context integrity verification',
-    expected: 'Notice context exports functional',
+    expected: 'Notice context real-time subscription functional',
     actual: `noticeOk=${noticeOk}`,
     difference: noticeOk ? 'None (Matched)' : 'Notice context regression',
     status: noticeOk ? 'PASS-RUNTIME' : 'FAIL',

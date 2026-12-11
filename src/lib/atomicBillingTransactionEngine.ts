@@ -6,6 +6,7 @@ import {
   runTransaction,
   serverTimestamp
 } from 'firebase/firestore';
+import { auth } from '../firebase';
 import { sanitizeForFirestore, validateRemitBillPayload } from './firestoreSanitize';
 import { formatBSDate } from './nepaliDate';
 import { getAuthoritativeActor, recordLedgerAuditLog } from './auditLogger';
@@ -44,11 +45,13 @@ export interface AtomicBillingStudentRequest {
 
 export interface AtomicBillingExecutionOptions {
   db: Firestore;
+  customDb?: Firestore;
   academicYear: string;
   creatorName: string;
   reissueContext?: { fromBillNo?: string };
   feeStructureVersion?: string;
   feeStructureSnapshotId?: string;
+  idempotencyKey?: string;
 }
 
 export interface AtomicBillingResult {
@@ -77,12 +80,85 @@ export async function generateSingleStudentBillTransactionally(
   options: AtomicBillingExecutionOptions,
   req: AtomicBillingStudentRequest
 ): Promise<AtomicBillingResult> {
-  const { db, academicYear, creatorName, reissueContext } = options;
+  const { academicYear, creatorName, reissueContext } = options;
+  const db = options.customDb || options.db;
   const { student, unbilledForStudent, mappedNepaliMonthIds, itemizedCharges } = req;
 
   const studentId = student.id;
   const studentName = student.name || student.fullName || 'Student';
   const cleanYear = (academicYear || '').replace(/\D/g, '') || '2083';
+
+  // Phase 10 Step 7 (NEW-05): In browser context, route ALL remit bill generation through
+  // the trusted server-authoritative endpoint POST /api/fees/remit-bills/generate.
+  // The Client-SDK Firestore path below is strictly retained for Node/Firestore-Emulator harnesses
+  // (when typeof window === 'undefined' or explicit options.customDb is injected).
+  if (typeof window !== 'undefined' && !options.customDb) {
+    const currentUser = auth.currentUser;
+    if (!currentUser) {
+      throw new Error('AUTH_REQUIRED: Active admin authentication is required to generate remit bills.');
+    }
+    const idToken = await currentUser.getIdToken();
+    const { fees: _ignoreFees, ...safeStudentMeta } = student as any;
+
+    const response = await fetch('/api/fees/remit-bills/generate', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`
+      },
+      body: JSON.stringify({
+        studentId,
+        student: safeStudentMeta,
+        academicYear: cleanYear,
+        unbilledForStudent,
+        itemizedCharges: itemizedCharges.map((it: any) => ({
+          name: it.name,
+          rate: Math.round(Number(it.rate || 0)),
+          multiplier: Math.round(Number(it.multiplier ?? it.months ?? 1)),
+          discount: Math.round(Number(it.discount || 0)),
+          total: Math.round(Number(it.total || 0)),
+          month: it.month,
+          frequency: it.frequency
+        })),
+        reissueContext,
+        feeStructureVersion: options.feeStructureVersion,
+        feeStructureSnapshotId: options.feeStructureSnapshotId,
+        idempotencyKey: options.idempotencyKey
+      })
+    });
+
+    const data = await response.json().catch(() => ({}));
+    if (response.status === 409 && data?.skipped === true) {
+      return {
+        success: true,
+        skipped: true,
+        studentId,
+        studentName,
+        totalAmount: 0,
+        itemizedCharges: [],
+        coveredMonths: [],
+        message: data?.error || `Student ${studentName} was skipped because all requested charges/months are already claimed.`
+      };
+    }
+
+    if (!response.ok) {
+      throw new Error(data?.error || data?.code || `Failed to generate remit bill (HTTP ${response.status}).`);
+    }
+
+    return {
+      success: true,
+      skipped: Boolean(data?.skipped),
+      billId: data?.billId,
+      billNo: data?.billNo,
+      studentId: data?.studentId || studentId,
+      studentName: data?.studentName || studentName,
+      totalAmount: Math.round(Number(data?.totalAmount || 0)),
+      itemizedCharges: Array.isArray(data?.itemizedCharges) ? data.itemizedCharges : [],
+      coveredMonths: Array.isArray(data?.coveredMonths) ? data.coveredMonths : [],
+      reissuedFromBillNo: data?.reissuedFromBillNo,
+      message: data?.message
+    };
+  }
 
   // Determine explicit admission event identity:
   // Defaults to student.admissionEventId -> student.admissionNumber -> student.admissionNo -> student.id
@@ -537,6 +613,9 @@ export async function releaseBillUniquenessLocks(
     admissionEventId?: string;
   }
 ): Promise<void> {
+  if (typeof window !== 'undefined') {
+    throw new Error('CLIENT_WRITE_BLOCKED: releaseBillUniquenessLocks is restricted to server-side voiding via POST /api/fees/remit-bills/void.');
+  }
   const cleanYear = (bill.academicYear || '').replace(/\D/g, '') || '2083';
   const studentId = bill.studentId;
 

@@ -295,8 +295,8 @@ async function createIsolatedContext(
 
 async function loginThroughUI(page: Page, email: string, password = PASSWORD) {
   await page.goto(`${BASE_URL}/login`, { waitUntil: 'domcontentloaded' });
-  await page.waitForSelector('input[placeholder="Enter Username"]', { timeout: 20000 });
-  await page.fill('input[placeholder="Enter Username"]', email);
+  await page.waitForSelector('input[placeholder="Enter User ID (e.g. STU000001) or Email"]', { timeout: 20000 });
+  await page.fill('input[placeholder="Enter User ID (e.g. STU000001) or Email"]', email);
   await page.fill('input[placeholder="••••••••"]', password);
   await page.waitForSelector('text=Turnstile E2E Emulator Verified', { timeout: 15000 });
   await page.waitForTimeout(200);

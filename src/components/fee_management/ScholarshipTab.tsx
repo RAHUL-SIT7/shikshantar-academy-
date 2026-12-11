@@ -1,15 +1,36 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { Search, Edit2, Trash2, Plus, Info, ChevronLeft, ChevronRight } from 'lucide-react';
-import { doc, updateDoc, serverTimestamp } from 'firebase/firestore';
-import { db } from '../../firebase';
 import { showAppConfirm } from '../../lib/appDialog';
-import { recordLedgerAuditLog } from '../../lib/auditLogger';
 import { NEPALI_MONTHS_ORDERED } from '../../lib/feeApplicabilityEngine';
+import {
+  DEFAULT_FEE_POLICY,
+  fetchFeePolicy,
+  executeServerConcessionApply
+} from '../../lib/feePolicyEngine';
+import PrimaryAdminApprovalModal from './PrimaryAdminApprovalModal';
+import { useUnsavedWork } from '../../contexts/UnsavedWorkContext';
 
 export default function ScholarshipTab({ studentsData, onRefresh }: { studentsData: any[], onRefresh?: () => void }) {
   const [search, setSearch] = useState('');
   const [filterClass, setFilterClass] = useState('All');
   const [feedbackMsg, setFeedbackMsg] = useState<{ type: 'error' | 'success'; text: string } | null>(null);
+  const [concessionThreshold, setConcessionThreshold] = useState<number>(DEFAULT_FEE_POLICY.concessionApprovalThreshold);
+  const [pendingApprovalPayload, setPendingApprovalPayload] = useState<{
+    mode: 'add' | 'edit';
+    studentUid: string;
+    studentName: string;
+    scholarshipAmount: number;
+    scholarshipReason: string;
+    scholarshipStartMonth: string;
+    scholarshipEndMonth: string;
+    wasCapped?: boolean;
+  } | null>(null);
+
+  useEffect(() => {
+    fetchFeePolicy()
+      .then((pol) => setConcessionThreshold(Math.max(0, Math.round(Number(pol.concessionApprovalThreshold ?? 500)))))
+      .catch(() => {});
+  }, []);
   
   const scrollTableById = (id: string, direction: 'left' | 'right') => {
     const el = document.getElementById(id);
@@ -38,6 +59,12 @@ export default function ScholarshipTab({ studentsData, onRefresh }: { studentsDa
   const [addDescription, setAddDescription] = useState('');
   const [addStartMonth, setAddStartMonth] = useState('');
   const [addEndMonth, setAddEndMonth] = useState('');
+
+  useUnsavedWork(
+    'scholarship-editor',
+    Boolean(editModalStudent) || (isAddModalOpen && Boolean(addStudentId || addDiscount || addDescription.trim())),
+    'Scholarship Assignment'
+  );
 
   // Filter only scholarship students
   const scholarshipStudents = studentsData.filter(s => s.scholarshipStatus === 'Provided');
@@ -74,159 +101,162 @@ export default function ScholarshipTab({ studentsData, onRefresh }: { studentsDa
     return String(a || '').localeCompare(String(b || ''));
   });
 
+  const executeConcessionCommit = async (payload: {
+    mode: 'add' | 'edit';
+    studentUid: string;
+    studentName: string;
+    scholarshipStatus: 'Provided' | 'Not Provided';
+    scholarshipAmount: number;
+    scholarshipReason: string;
+    scholarshipStartMonth: string;
+    scholarshipEndMonth: string;
+    wasCapped?: boolean;
+    approvalRequestId?: string;
+    approvalToken?: string;
+  }) => {
+    const res = await executeServerConcessionApply({
+      studentUid: payload.studentUid,
+      scholarshipStatus: payload.scholarshipStatus,
+      scholarshipAmount: payload.scholarshipAmount,
+      scholarshipReason: payload.scholarshipReason,
+      scholarshipStartMonth: payload.scholarshipStartMonth,
+      scholarshipEndMonth: payload.scholarshipEndMonth,
+      approvalRequestId: payload.approvalRequestId,
+      approvalToken: payload.approvalToken
+    });
+    if (!res.success) {
+      throw new Error(res.error || 'Failed to save scholarship.');
+    }
+
+    if (payload.mode === 'edit') {
+      setFeedbackMsg({
+        type: 'success',
+        text: payload.wasCapped
+          ? `Scholarship capped at monthly tuition (NRs. ${payload.scholarshipAmount.toLocaleString()}). Applies to future bills only; historical bills preserved.`
+          : `Scholarship saved (NRs. ${payload.scholarshipAmount.toLocaleString()}/month). Applies prospectively without altering issued bills.`
+      });
+      setEditModalStudent(null);
+    } else {
+      setFeedbackMsg({
+        type: 'success',
+        text: `Assigned NRs. ${payload.scholarshipAmount.toLocaleString()}/month tuition scholarship. Applies prospectively to future bills.`
+      });
+      setIsAddModalOpen(false);
+      setAddClass('');
+      setAddSection('');
+      setAddStudentId('');
+      setAddDiscount('');
+      setAddDescription('');
+      setAddStartMonth('');
+      setAddEndMonth('');
+    }
+    if (onRefresh) onRefresh();
+  };
+
   const handleUpdateScholarship = async () => {
-     if (!editModalStudent) return;
-     try {
-        const studentRef = doc(db, 'users', editModalStudent.id);
-        const rawAmount = Math.max(0, Math.round(Number(editDiscount || 0)));
-        const maxTuition = Math.max(0, Math.round(Number(editModalStudent.monthlyFee || 0)));
-        const cappedAmount = maxTuition > 0 ? Math.min(rawAmount, maxTuition) : rawAmount;
-        
-        let updateData: any;
-        if (cappedAmount <= 0) {
-           updateData = {
-              scholarshipStatus: 'None',
-              scholarshipAmount: 0,
-              tuitionScholarshipNPR: 0,
-              scholarshipDescription: '',
-              scholarshipStartMonth: '',
-              scholarshipEndMonth: '',
-              updatedAt: serverTimestamp()
-           };
-        } else {
-           updateData = {
-              scholarshipStatus: 'Provided',
-              scholarshipAmount: cappedAmount,
-              tuitionScholarshipNPR: cappedAmount,
-              scholarshipDescription: editDescription.trim(),
-              scholarshipStartMonth: editStartMonth,
-              scholarshipEndMonth: editEndMonth,
-              updatedAt: serverTimestamp()
-           };
-        }
+    if (!editModalStudent) return;
+    try {
+      const rawAmount = Math.max(0, Math.round(Number(editDiscount || 0)));
+      const maxTuition = Math.max(0, Math.round(Number(editModalStudent.monthlyFee || 0)));
+      const cappedAmount = maxTuition > 0 ? Math.min(rawAmount, maxTuition) : rawAmount;
+      const status: 'Provided' | 'Not Provided' = cappedAmount <= 0 ? 'Not Provided' : 'Provided';
 
-        // BUG-FEE-003 FIX: Never silently mutate historical/already-issued bills.
-        // Scholarship changes apply forward to newly generated bills only; existing bills require explicit Void & Reissue.
-        await updateDoc(studentRef, updateData);
-        await recordLedgerAuditLog({
-          actionType: cappedAmount <= 0 ? 'SCHOLARSHIP_REVOKED' : 'SCHOLARSHIP_UPDATED',
-          category: 'scholarship',
-          targetType: 'student',
-          targetId: editModalStudent.id,
-          studentId: editModalStudent.id,
-          studentName: editModalStudent.fullName || editModalStudent.name || '',
-          studentClass: editModalStudent.class || '-',
-          previousValue: `NPR ${Math.round(Number(editModalStudent.scholarshipAmount || 0))}`,
-          newValue: `NPR ${cappedAmount} (${editStartMonth || 'Start'} - ${editEndMonth || 'End'})`,
-          reason: editDescription.trim() || 'Updated fixed-NPR tuition scholarship (prospective only)'
+      if (status === 'Provided' && cappedAmount > concessionThreshold) {
+        setPendingApprovalPayload({
+          mode: 'edit',
+          studentUid: editModalStudent.id,
+          studentName: editModalStudent.fullName || editModalStudent.name || 'Student',
+          scholarshipAmount: cappedAmount,
+          scholarshipReason: editDescription.trim(),
+          scholarshipStartMonth: editStartMonth,
+          scholarshipEndMonth: editEndMonth,
+          wasCapped: rawAmount > cappedAmount && maxTuition > 0
         });
+        return;
+      }
 
-        setFeedbackMsg({
-          type: 'success',
-          text:
-            rawAmount > cappedAmount && maxTuition > 0
-              ? `Scholarship capped at monthly tuition (NRs. ${cappedAmount.toLocaleString()}). Applies to future bills only; historical bills preserved.`
-              : `Scholarship saved (NRs. ${cappedAmount.toLocaleString()}/month). Applies prospectively without altering issued bills.`
-        });
-        setEditModalStudent(null);
-        if (onRefresh) onRefresh();
-     } catch (err) {
-        console.error("Failed to update scholarship", err);
-        setFeedbackMsg({ type: 'error', text: 'Failed to update scholarship. Please try again.' });
-     }
+      await executeConcessionCommit({
+        mode: 'edit',
+        studentUid: editModalStudent.id,
+        studentName: editModalStudent.fullName || editModalStudent.name || 'Student',
+        scholarshipStatus: status,
+        scholarshipAmount: cappedAmount,
+        scholarshipReason: editDescription.trim(),
+        scholarshipStartMonth: editStartMonth,
+        scholarshipEndMonth: editEndMonth,
+        wasCapped: rawAmount > cappedAmount && maxTuition > 0
+      });
+    } catch (err: any) {
+      console.error('Failed to update scholarship', err);
+      setFeedbackMsg({ type: 'error', text: err?.message || 'Failed to update scholarship. Please try again.' });
+    }
   };
 
   const handleAddScholarship = async () => {
-     if (!addStudentId) {
-       setFeedbackMsg({ type: 'error', text: 'Please select a student first.' });
-       return;
-     }
-     try {
-        const targetStudent = studentsData.find(s => s.id === addStudentId);
-        const studentRef = doc(db, 'users', addStudentId);
-        const rawAmount = Math.max(0, Math.round(Number(addDiscount || 0)));
-        if (rawAmount <= 0) {
-           setFeedbackMsg({ type: 'error', text: 'Fixed NPR tuition scholarship must be a whole integer greater than 0.' });
-           return;
-        }
-        const maxTuition = Math.max(0, Math.round(Number(targetStudent?.monthlyFee || 0)));
-        const cappedAmount = maxTuition > 0 ? Math.min(rawAmount, maxTuition) : rawAmount;
-        
-        const updateData = {
-          scholarshipStatus: 'Provided',
+    if (!addStudentId) {
+      setFeedbackMsg({ type: 'error', text: 'Please select a student first.' });
+      return;
+    }
+    try {
+      const targetStudent = studentsData.find(s => s.id === addStudentId);
+      const rawAmount = Math.max(0, Math.round(Number(addDiscount || 0)));
+      if (rawAmount <= 0) {
+        setFeedbackMsg({ type: 'error', text: 'Fixed NPR tuition scholarship must be a whole integer greater than 0.' });
+        return;
+      }
+      const maxTuition = Math.max(0, Math.round(Number(targetStudent?.monthlyFee || 0)));
+      const cappedAmount = maxTuition > 0 ? Math.min(rawAmount, maxTuition) : rawAmount;
+
+      if (cappedAmount > concessionThreshold) {
+        setPendingApprovalPayload({
+          mode: 'add',
+          studentUid: addStudentId,
+          studentName: targetStudent?.fullName || targetStudent?.name || 'Student',
           scholarshipAmount: cappedAmount,
-          tuitionScholarshipNPR: cappedAmount,
-          scholarshipDescription: addDescription.trim(),
+          scholarshipReason: addDescription.trim(),
           scholarshipStartMonth: addStartMonth,
-          scholarshipEndMonth: addEndMonth,
-          updatedAt: serverTimestamp()
-        };
-
-        await updateDoc(studentRef, updateData);
-        await recordLedgerAuditLog({
-          actionType: 'SCHOLARSHIP_GRANTED',
-          category: 'scholarship',
-          targetType: 'student',
-          targetId: addStudentId,
-          studentId: addStudentId,
-          studentName: targetStudent?.fullName || targetStudent?.name || '',
-          studentClass: targetStudent?.class || '-',
-          previousValue: 'NPR 0',
-          newValue: `NPR ${cappedAmount} (${addStartMonth || 'Start'} - ${addEndMonth || 'End'})`,
-          reason: addDescription.trim() || 'Assigned fixed-NPR tuition scholarship (prospective only)'
+          scholarshipEndMonth: addEndMonth
         });
+        return;
+      }
 
-        setFeedbackMsg({
-          type: 'success',
-          text: `Assigned NRs. ${cappedAmount.toLocaleString()}/month tuition scholarship. Applies prospectively to future bills.`
-        });
-        setIsAddModalOpen(false);
-        setAddClass('');
-        setAddSection('');
-        setAddStudentId('');
-        setAddDiscount('');
-        setAddDescription('');
-        setAddStartMonth('');
-        setAddEndMonth('');
-        if (onRefresh) onRefresh();
-     } catch (err) {
-        console.error("Failed to add scholarship", err);
-        setFeedbackMsg({ type: 'error', text: 'Failed to assign scholarship. Please try again.' });
-     }
+      await executeConcessionCommit({
+        mode: 'add',
+        studentUid: addStudentId,
+        studentName: targetStudent?.fullName || targetStudent?.name || 'Student',
+        scholarshipStatus: 'Provided',
+        scholarshipAmount: cappedAmount,
+        scholarshipReason: addDescription.trim(),
+        scholarshipStartMonth: addStartMonth,
+        scholarshipEndMonth: addEndMonth
+      });
+    } catch (err: any) {
+      console.error('Failed to add scholarship', err);
+      setFeedbackMsg({ type: 'error', text: err?.message || 'Failed to assign scholarship. Please try again.' });
+    }
   };
 
   const handleRemoveScholarship = async (student: any) => {
-     if (await showAppConfirm(`Are you sure you want to revoke the future tuition scholarship for ${student.name || student.fullName}? Existing historical bills will remain unchanged.`)) {
-        try {
-           const studentRef = doc(db, 'users', student.id);
-           await updateDoc(studentRef, {
-               scholarshipStatus: 'None',
-               scholarshipAmount: 0,
-               tuitionScholarshipNPR: 0,
-               scholarshipDescription: '',
-               scholarshipStartMonth: '',
-               scholarshipEndMonth: '',
-               updatedAt: serverTimestamp()
-           });
-           await recordLedgerAuditLog({
-             actionType: 'SCHOLARSHIP_REVOKED',
-             category: 'scholarship',
-             targetType: 'student',
-             targetId: student.id,
-             studentId: student.id,
-             studentName: student.fullName || student.name || '',
-             studentClass: student.class || '-',
-             previousValue: `NPR ${Math.round(Number(student.scholarshipAmount || 0))}`,
-             newValue: 'NPR 0',
-             reason: 'Revoked prospective tuition scholarship (historical bills preserved)'
-           });
-           setFeedbackMsg({ type: 'success', text: `Revoked scholarship for ${student.name || student.fullName}. Historical bills were preserved.` });
-           if (onRefresh) onRefresh();
-        } catch (err) {
-           console.error("Failed to remove scholarship", err);
-           setFeedbackMsg({ type: 'error', text: 'Failed to revoke scholarship.' });
+    if (await showAppConfirm(`Are you sure you want to revoke the future tuition scholarship for ${student.name || student.fullName}? Existing historical bills will remain unchanged.`)) {
+      try {
+        const res = await executeServerConcessionApply({
+          studentUid: student.id,
+          scholarshipStatus: 'Not Provided',
+          scholarshipAmount: 0,
+          scholarshipReason: 'Revoked prospective tuition scholarship (historical bills preserved)',
+          scholarshipStartMonth: '',
+          scholarshipEndMonth: ''
+        });
+        if (!res.success) {
+          throw new Error(res.error || 'Failed to revoke scholarship.');
         }
-     }
+        setFeedbackMsg({ type: 'success', text: `Revoked scholarship for ${student.name || student.fullName}. Historical bills were preserved.` });
+        if (onRefresh) onRefresh();
+      } catch (err: any) {
+        console.error('Failed to remove scholarship', err);
+        setFeedbackMsg({ type: 'error', text: err?.message || 'Failed to revoke scholarship.' });
+      }
+    }
   };
 
   // Eligible students for "Add Scholarship" modal
@@ -537,6 +567,42 @@ export default function ScholarshipTab({ studentsData, onRefresh }: { studentsDa
                </div>
             </div>
          </div>
+       )}
+
+       {pendingApprovalPayload && (
+         <PrimaryAdminApprovalModal
+           isOpen={true}
+           onClose={() => setPendingApprovalPayload(null)}
+           title="Primary Admin Approval — Tuition Concession"
+           subtitle={`Monthly tuition scholarship of NRs. ${pendingApprovalPayload.scholarshipAmount.toLocaleString()} exceeds the configured threshold of NRs. ${concessionThreshold.toLocaleString()}.`}
+           operationType="CONCESSION_ABOVE_THRESHOLD"
+           studentId={pendingApprovalPayload.studentUid}
+           studentName={pendingApprovalPayload.studentName}
+           targetId={pendingApprovalPayload.studentUid}
+           amount={pendingApprovalPayload.scholarshipAmount}
+           defaultReason={pendingApprovalPayload.scholarshipReason || 'Approved tuition concession'}
+           actionLabel="Verify & Apply Concession"
+           summaryRows={[
+             { label: 'Student', value: `${pendingApprovalPayload.studentName} (${pendingApprovalPayload.studentUid})` },
+             { label: 'Monthly Scholarship', value: `NRs. ${pendingApprovalPayload.scholarshipAmount.toLocaleString()}` },
+             { label: 'Policy Threshold', value: `NRs. ${concessionThreshold.toLocaleString()}` },
+             {
+               label: 'Effective Window',
+               value: `${pendingApprovalPayload.scholarshipStartMonth || 'Baisakh'} to ${pendingApprovalPayload.scholarshipEndMonth || 'Chaitra'}`
+             }
+           ]}
+           onApproved={async ({ approvalRequestId, approvalToken, reason }) => {
+             const payload = pendingApprovalPayload;
+             await executeConcessionCommit({
+               ...payload,
+               scholarshipStatus: 'Provided',
+               scholarshipReason: reason || payload.scholarshipReason,
+               approvalRequestId,
+               approvalToken
+             });
+             setPendingApprovalPayload(null);
+           }}
+         />
        )}
     </div>
   );

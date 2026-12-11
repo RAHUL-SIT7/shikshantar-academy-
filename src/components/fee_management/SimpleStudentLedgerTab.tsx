@@ -1,15 +1,16 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { db, auth, handleFirestoreError, OperationType } from '../../firebase';
-import { collection, doc, writeBatch, serverTimestamp, query, where, getDocs, setDoc, getDoc } from 'firebase/firestore';
+import { useUnsavedWork, useUnsavedWorkContext } from '../../contexts/UnsavedWorkContext';
+import { collection, doc, query, where, getDocs, getDoc } from 'firebase/firestore';
 import { onAuthStateChanged } from 'firebase/auth';
 import { Search, Loader2, Download, Printer, Plus, X, Receipt, Zap, BookOpen, Banknote, Bell, FileText, Table, AlertCircle, Layers, ShieldCheck, CheckCircle2, ChevronDown, ChevronRight, ChevronsUpDown, Info, History } from 'lucide-react';
 import { formatBSDate, getBSYearMonthDate } from '../../lib/nepaliDate';
 import CashReceiptModal, { CashReceiptData } from './CashReceiptModal';
+import PrimaryAdminApprovalModal from './PrimaryAdminApprovalModal';
 import BillingCoverageReconciliationModal from './BillingCoverageReconciliationModal';
 import { FinancialAuditRepairModal } from './FinancialAuditRepairModal';
 import { getStudentBillingCoverage, getStudentYearCoverage } from '../../lib/nepaliBillingCoverage';
-import { recordLedgerAuditLog, buildAuthoritativeAuditPayload } from '../../lib/auditLogger';
 import { NumericInput } from '../common/NumericInput';
 import {
     executeCashFeePayment,
@@ -87,7 +88,8 @@ export default function SimpleStudentLedgerTab({
     onRefresh,
     prefillPayment,
     onPrefillClear,
-    onViewStudentLedger
+    onViewStudentLedger,
+    isActive = true
 }: { 
     students: any[]; 
     transactions?: any[]; 
@@ -97,7 +99,9 @@ export default function SimpleStudentLedgerTab({
     prefillPayment?: any;
     onPrefillClear?: () => void;
     onViewStudentLedger?: (studentId: string) => void;
+    isActive?: boolean;
 }) {
+    const { confirmLeaveIfDirty } = useUnsavedWorkContext();
     const [viewMode, setViewMode] = useState<'quick'|'advanced'|'cash'>('quick');
     const [selectedClass, setSelectedClass] = useState('');
     const [searchTerm, setSearchTerm] = useState('');
@@ -114,7 +118,7 @@ export default function SimpleStudentLedgerTab({
     const [cashReceived, setCashReceived] = useState<string>('');
     const [cashReceiptData, setCashReceiptData] = useState<CashReceiptData | null>(null);
     const [excessDecision, setExcessDecision] = useState<'ADVANCE' | 'RETURN' | null>(null);
-    const [accountantRemarks, setAccountantRemarks] = useState<string>('');
+    const [adminDecisionRemarks, setAdminDecisionRemarks] = useState<string>('');
     const [showReceiptModal, setShowReceiptModal] = useState<boolean>(false);
     const [additionalCharge, setAdditionalCharge] = useState<string>('');
     const [discount, setDiscount] = useState<string>('');
@@ -152,6 +156,71 @@ export default function SimpleStudentLedgerTab({
     const [overrideReason, setOverrideReason] = useState<string>('');
     const [overrideSaving, setOverrideSaving] = useState(false);
     const [processing, setProcessing] = useState(false);
+    const [prefilledBillData, setPrefilledBillData] = useState<{ id: string; billId: string; amount: number; billingPeriod?: string; coveredMonths?: string[]; itemizedCharges?: any[] } | null>(null);
+
+    const hasUnsavedPaymentDraft =
+        isActive &&
+        (processing ||
+            overrideSaving ||
+            Boolean(editingLedgerRow) ||
+            Boolean(
+                selectedStudent && (
+                    cashReceived.trim() !== '' ||
+                    remarks.trim() !== '' ||
+                    additionalCharge.trim() !== '' ||
+                    discount.trim() !== '' ||
+                    additionalChargesList.length > 0 ||
+                    discountsList.length > 0 ||
+                    handwrittenLedgerNo.trim() !== '' ||
+                    handwrittenReceiptSerial.trim() !== '' ||
+                    handwrittenRegisteredAmt.trim() !== '' ||
+                    isHandwrittenMode ||
+                    paymentCategory !== 'full_due' ||
+                    excessDecision !== null ||
+                    adminDecisionRemarks.trim() !== '' ||
+                    Boolean(prefilledBillData)
+                )
+            ));
+
+    useUnsavedWork(
+        'simple-student-ledger-payment',
+        hasUnsavedPaymentDraft,
+        'Cash Fee Collection'
+    );
+
+    const resetPaymentDraft = () => {
+        setSelectedStudent(null);
+        setPrefilledBillData(null);
+        setCashReceived('');
+        setAdditionalCharge('');
+        setDiscount('');
+        setRemarks('');
+        setHandwrittenLedgerNo('');
+        setIsHandwrittenMode(false);
+        setHandwrittenReceiptSerial('');
+        setHandwrittenRegisteredAmt('');
+        setHandwrittenSignVerified(false);
+        setExcessDecision(null);
+        setAdminDecisionRemarks('');
+        setAdditionalChargesList([]);
+        setDiscountsList([]);
+        setPaymentCategory('full_due');
+    };
+
+    useEffect(() => {
+        if (!isActive && (selectedStudent || editingLedgerRow)) {
+            resetPaymentDraft();
+            setEditingLedgerRow(null);
+        }
+    }, [isActive]);
+
+    const handleClosePaymentDesk = async () => {
+        if (hasUnsavedPaymentDraft) {
+            const allowed = await confirmLeaveIfDirty('Cash Fee Collection');
+            if (!allowed) return;
+        }
+        resetPaymentDraft();
+    };
     const [errorMessage, setErrorMessage] = useState('');
     const [errorModalMessage, setErrorModalMessage] = useState<string | null>(null);
     const [successMessage, setSuccessMessage] = useState('');
@@ -175,36 +244,44 @@ export default function SimpleStudentLedgerTab({
         setExpandedLedgerMonths(newState);
     };
 
-    const [prefilledBillData, setPrefilledBillData] = useState<{ id: string; billId: string; amount: number; billingPeriod?: string; coveredMonths?: string[]; itemizedCharges?: any[] } | null>(null);
-
     // Operator & Cashier Dynamic Identity
     const [activeAdminName, setActiveAdminName] = useState<string>('Administrator');
+    const [isPrimaryAdmin, setIsPrimaryAdmin] = useState<boolean>(false);
+    const [postClosingPaymentApproval, setPostClosingPaymentApproval] = useState<{
+        receiptNo: string;
+        studentId: string;
+        studentName: string;
+        amount: number;
+    } | null>(null);
 
     useEffect(() => {
         const unsubscribe = onAuthStateChanged(auth, async (user) => {
             if (!user) {
                 setActiveAdminName('Administrator');
+                setIsPrimaryAdmin(false);
                 return;
+            }
+
+            try {
+                const userDoc = await getDoc(doc(db, 'users', user.uid));
+                if (userDoc.exists()) {
+                    const uData = userDoc.data();
+                    setIsPrimaryAdmin(String(uData.adminTier || '').toLowerCase() === 'primary');
+                    if (uData.fullName && uData.fullName.trim() && uData.fullName !== 'User') {
+                        setActiveAdminName(uData.fullName.trim());
+                        return;
+                    }
+                } else {
+                    setIsPrimaryAdmin(false);
+                }
+            } catch (e) {
+                console.warn('Could not read user profile for operator name:', e);
             }
 
             // Priority 1: Direct display name from Google / Firebase Auth
             if (user.displayName && user.displayName.trim()) {
                 setActiveAdminName(user.displayName.trim());
                 return;
-            }
-
-            // Priority 2: Firestore users collection record
-            try {
-                const userDoc = await getDoc(doc(db, 'users', user.uid));
-                if (userDoc.exists()) {
-                    const uData = userDoc.data();
-                    if (uData.fullName && uData.fullName.trim() && uData.fullName !== 'User') {
-                        setActiveAdminName(uData.fullName.trim());
-                        return;
-                    }
-                }
-            } catch (e) {
-                console.warn('Could not read user profile for operator name:', e);
             }
 
             // Priority 3: Formatted username / email
@@ -834,7 +911,11 @@ export default function SimpleStudentLedgerTab({
         return matchClass && matchSearch;
     }).sort((a, b) => Number(a.rollNumber || 0) - Number(b.rollNumber || 0));
 
-    const handlePayClick = (student: any) => {
+    const handlePayClick = async (student: any) => {
+        if (selectedStudent && selectedStudent.id !== student?.id && hasUnsavedPaymentDraft) {
+            const allowed = await confirmLeaveIfDirty('Cash Fee Collection');
+            if (!allowed) return;
+        }
         setErrorMessage('');
         setSuccessMessage('');
         setSelectedStudent(student);
@@ -855,7 +936,7 @@ export default function SimpleStudentLedgerTab({
         setHandwrittenReceiptSerial('');
         setHandwrittenSignVerified(false);
         setExcessDecision(null);
-        setAccountantRemarks('');
+        setAdminDecisionRemarks('');
 
         // Reset dynamic custom items
         setReceiptTitle('Cash Receipt');
@@ -1346,18 +1427,20 @@ export default function SimpleStudentLedgerTab({
 
         const breakdown = calculatePaymentBreakdown(totalPayable, cashNum);
         if (breakdown.isExcess && !excessDecision) {
-            const err = "Cash collection exceeds Net Payable. Please select an Accountant Decision (Apply Excess as Advance or Return Excess to Guardian) before finalizing payment.";
+            const err = "Cash collection exceeds Net Payable. Please select an Admin Decision (Apply Excess as Advance or Return Excess to Guardian) before finalizing payment.";
             setErrorMessage(err);
             setErrorModalMessage(err);
             return;
         }
 
         setProcessing(true);
+        let allocatedReceiptForAttempt = '';
 
         try {
             const operatorName = getOperatorName();
             const operatorUid = auth.currentUser?.uid || 'system';
             const receiptNo = await allocateNextDocumentNumber('RCP', academicYear || '2083');
+            allocatedReceiptForAttempt = receiptNo;
             const bsDate = formatBSDate(new Date());
 
             const executionResult = await executeCashFeePayment({
@@ -1380,10 +1463,9 @@ export default function SimpleStudentLedgerTab({
                 handwrittenReceiptSerial,
                 handwrittenSignVerified,
                 prefilledBillData,
+                academicYear: academicYear || '2083',
                 excessDecision: breakdown.isExcess ? excessDecision : null,
-                accountantRemarks: accountantRemarks || '',
-                accountantName: operatorName,
-                accountantUid: operatorUid
+                adminRemarks: adminDecisionRemarks || ''
             });
 
             setSuccessMessage(`Fee collected successfully in Cash and recorded in ledger! Receipt #${receiptNo}`);
@@ -1416,14 +1498,14 @@ export default function SimpleStudentLedgerTab({
                 discounts: discountsList
                     .filter(x => Number(x.amount) > 0)
                     .map(x => ({ purpose: x.purpose || 'Concession', amount: parseIntegerAmount(x.amount) })),
-                totalPayable: totalPayable,
-                netPayable: totalPayable,
-                cashReceived: cashNum,
+                totalPayable: executionResult.breakdown.netPayable,
+                netPayable: executionResult.breakdown.netPayable,
+                cashReceived: executionResult.breakdown.cashTendered,
                 amountApplied: executionResult.breakdown.amountApplied,
                 remainingOutstanding: executionResult.breakdown.remainingOutstanding,
                 excessAmount: executionResult.breakdown.excessAmount,
-                advanceCreated: executionResult.breakdown.excessAmount && excessDecision === 'ADVANCE' ? executionResult.breakdown.excessAmount : 0,
-                excessReturned: executionResult.breakdown.excessAmount && excessDecision === 'RETURN' ? executionResult.breakdown.excessAmount : 0,
+                advanceCreated: executionResult.breakdown.advanceCreated || 0,
+                excessReturned: executionResult.breakdown.changeReturned || 0,
                 cashierName: operatorName,
                 remarks: remarks ? `${remarks} | Collected by: ${operatorName}` : `Collected by: ${operatorName}`,
                 handwrittenLedgerNo: isHandwrittenMode ? handwrittenLedgerNo : undefined
@@ -1434,21 +1516,135 @@ export default function SimpleStudentLedgerTab({
             setSelectedStudent(null);
             setPrefilledBillData(null);
             setExcessDecision(null);
-            setAccountantRemarks('');
+            setAdminDecisionRemarks('');
+            setCashReceived('');
+            setRemarks('');
+            setAdditionalCharge('');
+            setDiscount('');
+            setAdditionalChargesList([]);
+            setDiscountsList([]);
+            setHandwrittenLedgerNo('');
+            setHandwrittenReceiptSerial('');
+            setHandwrittenSignVerified(false);
+            setIsHandwrittenMode(false);
+            setHandwrittenRegisteredAmt('');
+            setCustomBaseAmount('0');
+            setCustomNumberOfMonths('1');
+            setReceiptTitle('Cash Receipt');
             if (onRefresh) onRefresh();
 
         } catch (err: any) {
             console.error('Payment Error:', err);
+            const rawErrMsg = String(err?.message || '');
+            if (rawErrMsg.includes('DAILY_CASH_CLOSED') || rawErrMsg.includes('already CLOSED') || rawErrMsg.includes('POST_CLOSING_PAYMENT')) {
+                setPostClosingPaymentApproval({
+                    receiptNo: allocatedReceiptForAttempt || `RCP-${academicYear || '2083'}-${Date.now()}`,
+                    studentId: String(selectedStudent?.id || selectedStudent?.studentId || ''),
+                    studentName: String(selectedStudent?.fullName || selectedStudent?.name || 'Student'),
+                    amount: cashNum
+                });
+                return;
+            }
             handleFirestoreError(err, OperationType.WRITE, 'transactions');
             let errMsg = err.message || 'Failed to process payment. Please try again.';
             if (errMsg.includes('Missing or insufficient permissions') || errMsg.includes('PERMISSION_DENIED')) {
-                errMsg = 'Permission Alert: Missing or insufficient permissions to record payment transactions in Firestore. Please ensure your account has staff/accountant/admin role or refresh your session.';
+                errMsg = 'Permission Alert: Missing or insufficient permissions to record payment transactions in Firestore. Please ensure your account has Admin role or refresh your session.';
             }
             setErrorMessage(errMsg);
             setErrorModalMessage(errMsg);
         } finally {
             setProcessing(false);
         }
+    };
+
+    const handleCompletePostClosingPaymentWithApproval = async ({
+        approvalRequestId,
+        approvalToken
+    }: {
+        approvalRequestId: string;
+        approvalToken: string;
+        reason: string;
+    }) => {
+        if (!selectedStudent || !postClosingPaymentApproval) return;
+        const cashNum = postClosingPaymentApproval.amount;
+        const receiptNo = postClosingPaymentApproval.receiptNo;
+        const operatorName = getOperatorName();
+        const operatorUid = auth.currentUser?.uid || 'system';
+        const bsDate = formatBSDate(new Date());
+        const breakdown = calculatePaymentBreakdown(totalPayable, cashNum);
+
+        const executionResult = await executeCashFeePayment({
+            receiptNo,
+            student: selectedStudent,
+            cashTendered: cashNum,
+            cashCollection: cashNum,
+            netPayable: totalPayable,
+            baseAmount: baseAmount,
+            additionalCharges: additionalChargesList.filter(x => Number(x.amount) > 0).map(x => ({ purpose: x.purpose || 'Additional Charge', amount: parseIntegerAmount(x.amount) })),
+            discounts: discountsList.filter(x => Number(x.amount) > 0).map(x => ({ purpose: x.purpose || 'Concession', amount: parseIntegerAmount(x.amount) })),
+            paymentCategory,
+            customNumberOfMonths: paymentCategory === 'custom' ? customNumberOfMonths : undefined,
+            selectedMonth,
+            remarks,
+            operatorName,
+            operatorUid,
+            handwrittenLedgerNo: isHandwrittenMode ? handwrittenLedgerNo : '',
+            isHandwrittenMode,
+            handwrittenReceiptSerial,
+            handwrittenSignVerified,
+            prefilledBillData,
+            academicYear: academicYear || '2083',
+            excessDecision: breakdown.isExcess ? excessDecision : null,
+            adminRemarks: adminDecisionRemarks || '',
+            primaryApprovalRequestId: approvalRequestId,
+            primaryApprovalToken: approvalToken
+        });
+
+        setPostClosingPaymentApproval(null);
+        setSuccessMessage(`Fee collected on closed day with Primary Admin authorization! Receipt #${receiptNo}`);
+        const currentNepaliYear = getBSYearMonthDate().year || 2081;
+        const customMonthsNum = parseIntegerAmount(customNumberOfMonths);
+        const billingPeriodDisplay = prefilledBillData?.billingPeriod || (paymentCategory === '1_month'
+            ? selectedMonth
+            : (paymentCategory === 'custom'
+                ? `Custom (${customMonthsNum || 1} Month${(customMonthsNum || 1) > 1 ? 's' : ''})`
+                : paymentCategory.replace(/_/g, ' ')));
+
+        const structuredReceiptData: CashReceiptData = {
+            receiptNo: receiptNo,
+            date: bsDate,
+            englishDate: new Date().toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }),
+            academicYear: `${currentNepaliYear}-${currentNepaliYear + 1} BS`,
+            studentName: selectedStudent.fullName || selectedStudent.name,
+            studentId: selectedStudent.id || selectedStudent.studentId || receiptNo,
+            className: selectedStudent.class || selectedStudent.studentClass || '-',
+            rollNo: selectedStudent.rollNumber || selectedStudent.roll || '-',
+            guardianName: selectedStudent.fatherName || selectedStudent.parentName || '-',
+            billingPeriod: billingPeriodDisplay,
+            coveredMonths: prefilledBillData?.coveredMonths || (paymentCategory === '1_month' ? [selectedMonth] : undefined),
+            baseTuition: baseAmount,
+            additionalCharges: additionalChargesList
+                .filter(x => Number(x.amount) > 0)
+                .map(x => ({ purpose: x.purpose || 'Additional Charge', amount: parseIntegerAmount(x.amount) })),
+            discounts: discountsList
+                .filter(x => Number(x.amount) > 0)
+                .map(x => ({ purpose: x.purpose || 'Concession', amount: parseIntegerAmount(x.amount) })),
+            totalPayable: executionResult.breakdown.netPayable,
+            netPayable: executionResult.breakdown.netPayable,
+            cashReceived: executionResult.breakdown.cashTendered,
+            amountApplied: executionResult.breakdown.amountApplied,
+            remainingOutstanding: executionResult.breakdown.remainingOutstanding,
+            excessAmount: executionResult.breakdown.excessAmount,
+            advanceCreated: executionResult.breakdown.advanceCreated || 0,
+            excessReturned: executionResult.breakdown.changeReturned || 0,
+            cashierName: operatorName,
+            remarks: remarks ? `${remarks} | Collected by: ${operatorName}` : `Collected by: ${operatorName}`,
+            handwrittenLedgerNo: isHandwrittenMode ? handwrittenLedgerNo : undefined
+        };
+        setCashReceiptData(structuredReceiptData);
+        setShowReceiptModal(true);
+        resetPaymentDraft();
+        if (onRefresh) onRefresh();
     };
 
     const handleSubmitExcessForReview = async () => {
@@ -1460,10 +1656,9 @@ export default function SimpleStudentLedgerTab({
         try {
             const operatorName = getOperatorName();
             const operatorUid = auth.currentUser?.uid || 'system';
-            const receiptNo = await allocateNextDocumentNumber('RCP', academicYear || '2083');
 
             await createExcessPaymentRequest({
-                receiptNo,
+                receiptNo: '',
                 student: selectedStudent,
                 cashTendered: cashNum,
                 cashCollection: cashNum,
@@ -1483,11 +1678,11 @@ export default function SimpleStudentLedgerTab({
                 prefilledBillData
             });
 
-            setSuccessMessage(`Excess cash collection (NRs. ${cashNum.toLocaleString()}) submitted for Accountant Review! Status: PENDING_ACCOUNTANT_DECISION`);
+            setSuccessMessage(`Excess cash collection (NRs. ${cashNum.toLocaleString()}) submitted for Admin Review! Status: PENDING_ADMIN_DECISION`);
             setSelectedStudent(null);
             setPrefilledBillData(null);
             setExcessDecision(null);
-            setAccountantRemarks('');
+            setAdminDecisionRemarks('');
         } catch (err: any) {
             console.error('Error submitting excess payment request:', err);
             const errMsg = err.message || 'Failed to submit excess payment request.';
@@ -1694,7 +1889,7 @@ export default function SimpleStudentLedgerTab({
 
                 <div style="margin-top: 40px; padding-top: 15px; border-top: 1px dashed #cbd5e1; display: flex; justify-content: space-between; font-size: 11px;">
                     <div>
-                        <p style="margin: 0; font-weight: bold;">Accountant Verification:</p>
+                        <p style="margin: 0; font-weight: bold;">Admin Verification:</p>
                         <p style="margin: 2px 0 0 0; color: #6b7280;">System Authenticated • Shikshantar AC-SYS</p>
                     </div>
                     <div style="text-align: right;">
@@ -1711,103 +1906,64 @@ export default function SimpleStudentLedgerTab({
     const handleSaveOverride = async (e: React.FormEvent) => {
         e.preventDefault();
         if (!editingLedgerRow) return;
+        if (!isPrimaryAdmin) {
+            const msg = 'Primary Admin authorization required: Direct manual ledger overrides of studentFees rows are restricted to Primary Admin accounts.';
+            setErrorMessage(msg);
+            setErrorModalMessage(msg);
+            return;
+        }
         setOverrideSaving(true);
         try {
-            const batch = writeBatch(db);
-            const feeIdStr = editingLedgerRow.id || (editingLedgerRow.isImplicit 
-                ? `${editingLedgerRow.studentId}_${editingLedgerRow.month.replace(/\s+/g,'')}_TuitionFee` 
-                : `${editingLedgerRow.studentId}_${editingLedgerRow.month.replace(/\s+/g,'')}_${(editingLedgerRow.type || 'TuitionFee').replace(/\s+/g,'')}`);
-            
-            const feeRef = doc(db, 'studentFees', feeIdStr);
-            const bsDate = formatBSDate(new Date());
-
-            const overpaidDiff = Number(overridePaidAmount || 0) - Number(editingLedgerRow.paidAmount || 0);
-
-            batch.set(feeRef, {
-                studentId: editingLedgerRow.studentId,
-                month: editingLedgerRow.month,
-                type: editingLedgerRow.type || 'Tuition Fee',
-                totalFee: Number(editingLedgerRow.totalFee || 0),
-                paidAmount: Number(overridePaidAmount || 0),
-                dueAmount: Number(overrideDueAmount || 0),
-                status: overrideStatus,
-                ledgerPageNo: overrideLedgerPageNo,
-                isManualOverride: true,
-                overrideReason: overrideReason || 'Manual adjustment',
-                overrideUpdatedAt: new Date().toISOString(),
-                receiptNo: editingLedgerRow.receiptNo && editingLedgerRow.receiptNo !== '*Auto-Calculated*' ? editingLedgerRow.receiptNo : 'MANUAL-OVERRIDE'
-            }, { merge: true });
-
-            // Create tracking audit transaction
             const currentAuthUser = auth.currentUser;
-            const operatorName = getOperatorName();
-            const operatorUid = auth.currentUser?.uid || 'system';
+            if (!currentAuthUser) {
+                throw new Error('AUTH_REQUIRED: Active Primary Admin authentication is required to execute manual ledger overrides.');
+            }
+            const idToken = await currentAuthUser.getIdToken();
 
-            const overrideReceiptNo = await allocateNextDocumentNumber('REV', getBSYearMonthDate().year.toString()).catch(() => `REV-${getBSYearMonthDate().year}-000001`);
+            const feeIdStr = editingLedgerRow.feeDocId || editingLedgerRow.id || (editingLedgerRow.isImplicit
+                ? `${editingLedgerRow.studentId}_${editingLedgerRow.month.replace(/\s+/g, '')}_TuitionFee`
+                : `${editingLedgerRow.studentId}_${editingLedgerRow.month.replace(/\s+/g, '')}_${(editingLedgerRow.type || 'TuitionFee').replace(/\s+/g, '')}`);
 
-            const txRef = doc(collection(db, 'transactions'));
-            batch.set(txRef, {
-                date: bsDate,
-                receipt: overrideReceiptNo,
-                receiptNo: overrideReceiptNo,
-                studentId: editingLedgerRow.studentId,
-                studentName: editingLedgerRow.studentName,
-                class: editingLedgerRow.studentClass,
-                amount: overpaidDiff,
-                method: 'Manual Override',
-                collectedBy: operatorName,
-                createdBy: operatorName,
-                creatorUid: operatorUid,
-                status: 'OVERRIDE_SUCCESS',
-                months: [editingLedgerRow.month],
-                remarks: `Status manually forced to '${overrideStatus}' for ${editingLedgerRow.month} (${editingLedgerRow.type}). Reason: ${overrideReason || 'Correction'} | Handled by: ${operatorName}`,
-                ledgerPageNo: overrideLedgerPageNo,
-                timestamp: serverTimestamp()
-            });
+            const reasonText = (overrideReason || '').trim() || 'Manual ledger row override';
+            const totalFeeNum = Math.round(Number(editingLedgerRow.totalFee || 0));
+            const paidAmountNum = Math.round(Number(overridePaidAmount || 0));
+            const dueAmountNum = Math.round(Number(overrideDueAmount || 0));
 
-            const prevSummary = `Status: ${editingLedgerRow.status || 'due'} | Paid: NRs. ${Number(editingLedgerRow.paidAmount || 0).toLocaleString()} | Due: NRs. ${Number(editingLedgerRow.dueAmount || 0).toLocaleString()} | Month: ${editingLedgerRow.month} (${editingLedgerRow.type || 'Tuition Fee'})`;
-            const newSummary = `Status: ${overrideStatus} | Paid: NRs. ${Number(overridePaidAmount || 0).toLocaleString()} | Due: NRs. ${Number(overrideDueAmount || 0).toLocaleString()} | Page No: ${overrideLedgerPageNo || 'None'}`;
-
-            const opId = `OP_OVERRIDE_${editingLedgerRow.feeDocId || editingLedgerRow.id}_${Date.now()}`;
-
-            // BUG-FEE-001 FIX: Commit operational batch first, then dispatch immutable audit log via trusted server route
-            await batch.commit();
-
-            await recordLedgerAuditLog({
-                operationId: opId,
-                category: 'financial',
-                targetType: 'studentFees',
-                targetId: editingLedgerRow.feeDocId || editingLedgerRow.id,
-                studentId: editingLedgerRow.studentId,
-                studentName: editingLedgerRow.studentName,
-                studentClass: editingLedgerRow.studentClass,
-                actionType: 'MANUAL_OVERRIDE',
-                action: 'MANUAL_OVERRIDE',
-                beforeState: {
-                    status: editingLedgerRow.status || 'due',
-                    paidAmount: Number(editingLedgerRow.paidAmount || 0),
-                    dueAmount: Number(editingLedgerRow.dueAmount || 0),
+            const response = await fetch('/api/fees/student-fees/override', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${idToken}`
+                },
+                body: JSON.stringify({
+                    studentId: editingLedgerRow.studentId,
+                    feeId: feeIdStr,
                     month: editingLedgerRow.month,
-                    type: editingLedgerRow.type
-                },
-                afterState: {
+                    type: editingLedgerRow.type || 'Tuition Fee',
+                    academicYear: editingLedgerRow.academicYear || academicYear || String(getBSYearMonthDate().year),
+                    totalFee: totalFeeNum,
+                    paidAmount: paidAmountNum,
+                    dueAmount: dueAmountNum,
                     status: overrideStatus,
-                    paidAmount: Number(overridePaidAmount || 0),
-                    dueAmount: Number(overrideDueAmount || 0),
-                    ledgerPageNo: overrideLedgerPageNo
-                },
-                previousValue: prevSummary,
-                newValue: newSummary,
-                reason: overrideReason?.trim() || 'Manual ledger row override'
+                    ledgerPageNo: overrideLedgerPageNo || '',
+                    reason: reasonText,
+                    idempotencyKey: `OVR_${feeIdStr}_${Date.now()}`
+                })
             });
+
+            const data = await response.json().catch(() => ({}));
+            if (!response.ok) {
+                throw new Error(data?.error || data?.code || `Failed to save manual override (HTTP ${response.status}).`);
+            }
 
             onRefresh();
             setEditingLedgerRow(null);
-            setSuccessMessage(`Successfully forced ledger status for ${editingLedgerRow.studentName} (${editingLedgerRow.month})!`);
+            setSuccessMessage(`Successfully forced ledger status for ${editingLedgerRow.studentName} (${editingLedgerRow.month})! Ref: ${data.receiptNo || 'MANUAL-OVERRIDE'}`);
         } catch (err: any) {
             console.error('Failed to save manual override', err);
-            handleFirestoreError(err, OperationType.WRITE, 'cash_ledger');
-            setErrorMessage(err.message || 'Failed to save manual override');
+            const msg = err?.message || 'Failed to save manual override';
+            setErrorMessage(msg);
+            setErrorModalMessage(msg);
         } finally {
             setOverrideSaving(false);
         }
@@ -1860,9 +2016,14 @@ export default function SimpleStudentLedgerTab({
                     <div className="w-full sm:w-64 shrink-0">
                         <select 
                             value={selectedClass} 
-                            onChange={e => {
-                                setSelectedClass(e.target.value);
-                                setSelectedStudent(null);
+                            onChange={async (e) => {
+                                const nextClass = e.target.value;
+                                if (hasUnsavedPaymentDraft) {
+                                    const allowed = await confirmLeaveIfDirty('Cash Fee Collection');
+                                    if (!allowed) return;
+                                }
+                                setSelectedClass(nextClass);
+                                resetPaymentDraft();
                                 setExpandedStudent(null);
                             }}
                             className="w-full bg-blue-50/80 hover:bg-blue-50 text-blue-900 font-black border border-blue-200 rounded-xl px-4 py-3 focus:outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer shadow-xs text-sm"
@@ -1882,8 +2043,10 @@ export default function SimpleStudentLedgerTab({
                             value={searchTerm}
                             onChange={e => {
                                 setSearchTerm(e.target.value);
-                                setSelectedStudent(null);
-                                setExpandedStudent(null);
+                                if (!hasUnsavedPaymentDraft) {
+                                    setSelectedStudent(null);
+                                    setExpandedStudent(null);
+                                }
                             }}
                             className="w-full pl-10 pr-4 py-3 bg-gray-50/60 hover:bg-white focus:bg-white border border-gray-200 rounded-xl text-sm font-semibold outline-none focus:ring-2 focus:ring-blue-500 transition-all"
                         />
@@ -2689,7 +2852,7 @@ export default function SimpleStudentLedgerTab({
                         </div>
                         <button 
                             type="button" 
-                            onClick={() => setSelectedStudent(null)} 
+                            onClick={() => void handleClosePaymentDesk()} 
                             className="text-white hover:bg-white/10 p-2.5 rounded-full transition-all hover:scale-105 active:scale-95" 
                             title="Close Panel"
                         >
@@ -3457,7 +3620,7 @@ export default function SimpleStudentLedgerTab({
                                                         </div>
                                                     )}
 
-                                                    {/* Excess Cash Accountant Decision Workflow Banner */}
+                                                    {/* Excess Cash Admin Decision Workflow Banner */}
                                                     {breakdown.isExcess && (
                                                         <div className="bg-amber-50 border-2 border-amber-300 rounded-2xl p-4 space-y-3 animate-in fade-in duration-200">
                                                             <div className="flex items-start gap-2.5">
@@ -3514,13 +3677,13 @@ export default function SimpleStudentLedgerTab({
 
                                                             <div className="pt-1">
                                                                 <label className="block text-[10px] font-bold text-amber-900 uppercase tracking-wider mb-1">
-                                                                    Accountant / Cashier Notes on Excess Decision (Optional)
+                                                                    Admin / Accounts Desk Notes on Excess Decision (Optional)
                                                                 </label>
                                                                 <input
                                                                     type="text"
                                                                     placeholder="e.g. Guardian requested change return / advance credit"
-                                                                    value={accountantRemarks}
-                                                                    onChange={e => setAccountantRemarks(e.target.value)}
+                                                                    value={adminDecisionRemarks}
+                                                                    onChange={e => setAdminDecisionRemarks(e.target.value)}
                                                                     className="w-full border border-amber-300 rounded-xl px-3 py-1.5 text-xs bg-white text-gray-800 outline-none focus:border-amber-500"
                                                                 />
                                                             </div>
@@ -3616,13 +3779,13 @@ export default function SimpleStudentLedgerTab({
                                                     onClick={handleSubmitExcessForReview}
                                                     className="w-full bg-amber-600 hover:bg-amber-700 text-white font-black uppercase tracking-wider py-3 rounded-xl transition flex justify-center items-center gap-2 shadow-md shadow-amber-500/20 text-xs disabled:opacity-50 active:scale-95"
                                                 >
-                                                    {processing ? <Loader2 className="w-4 h-4 animate-spin"/> : 'Submit for Supervisor / Accountant Review (Pending Decision)'}
+                                                    {processing ? <Loader2 className="w-4 h-4 animate-spin"/> : 'Submit for Admin Review (Pending Decision)'}
                                                 </button>
                                             )}
                                             <div className="flex gap-4">
                                                 <button 
                                                     type="button"
-                                                    onClick={() => setSelectedStudent(null)}
+                                                    onClick={() => void handleClosePaymentDesk()}
                                                     className="flex-1 border-2 border-gray-200 text-gray-600 font-bold uppercase tracking-widest py-3.5 rounded-xl hover:bg-gray-50 transition active:scale-95 text-xs"
                                                 >
                                                     Cancel
@@ -3813,6 +3976,29 @@ export default function SimpleStudentLedgerTab({
                     onReconciliationComplete={() => {
                         onRefresh();
                     }}
+                />
+            )}
+
+            {/* Post-Closing Cash Payment Primary Admin Approval Modal */}
+            {postClosingPaymentApproval && (
+                <PrimaryAdminApprovalModal
+                    isOpen={Boolean(postClosingPaymentApproval)}
+                    onClose={() => setPostClosingPaymentApproval(null)}
+                    title="Post-Closing Cash Payment Override"
+                    subtitle="Today's daily cash register is already CLOSED. A bound single-use Primary Admin approval token is required to record a post-closing cash collection."
+                    operationType="POST_CLOSING_PAYMENT"
+                    studentId={postClosingPaymentApproval.studentId}
+                    studentName={postClosingPaymentApproval.studentName}
+                    targetId={postClosingPaymentApproval.receiptNo}
+                    amount={postClosingPaymentApproval.amount}
+                    defaultReason="Post-closing counter cash payment collection"
+                    actionLabel="Approve & Record Cash Receipt"
+                    summaryRows={[
+                        { label: 'Receipt Number', value: postClosingPaymentApproval.receiptNo },
+                        { label: 'Student', value: `${postClosingPaymentApproval.studentName} (${postClosingPaymentApproval.studentId})` },
+                        { label: 'Cash Tendered', value: `NPR ${postClosingPaymentApproval.amount.toLocaleString()}` }
+                    ]}
+                    onApproved={handleCompletePostClosingPaymentWithApproval}
                 />
             )}
 

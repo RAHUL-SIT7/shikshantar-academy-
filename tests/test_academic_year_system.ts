@@ -64,12 +64,12 @@ async function runAcademicYearTestSuite() {
   const examIdManual = buildCanonicalExamId('First Terminal Examination', '10', 'A', '2083');
   const examIdSession = buildCanonicalExamId('First Terminal Examination', '10', 'A', '2083–2084 B.S.');
 
-  assert(examIdPrep === 'First_Terminal_Examination_10_A_2083', 'Exam ID from "2083 BS" is First_Terminal_Examination_10_A_2083');
+  assert(examIdPrep === 'FIRST_TERMINAL_10_A_2083', 'Exam ID from "2083 BS" is FIRST_TERMINAL_10_A_2083');
   assert(examIdPrep === examIdManual, 'Result Prep ("2083 BS") and Manual Entry ("2083") generate identical Exam ID');
   assert(examIdPrep === examIdSession, 'Result Prep ("2083 BS") and Session ("2083–2084 B.S.") generate identical Exam ID');
 
   const examId2082 = buildCanonicalExamId('First Terminal Examination', '10', 'A', '2082 BS');
-  assert(examId2082 === 'First_Terminal_Examination_10_A_2082', '2082 BS generates distinct Exam ID First_Terminal_Examination_10_A_2082');
+  assert(examId2082 === 'FIRST_TERMINAL_10_A_2082', '2082 BS generates distinct Exam ID FIRST_TERMINAL_10_A_2082');
   assert(examIdPrep !== examId2082, '2083 BS and 2082 BS generate completely distinct Exam IDs');
 
   // TEST 4: Cross-Year Database Isolation Test

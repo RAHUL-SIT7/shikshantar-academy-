@@ -1,0 +1,6 @@
+{
+  "projects": {
+    "staging": "shikshantar-academy-staging",
+    "production_readonly_do_not_deploy": "project-4b410c97-a152-49e7-940"
+  }
+}

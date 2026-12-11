@@ -165,9 +165,192 @@ export function getNextAcademicClass(currentClass: string): { nextClass: string;
     return { nextClass: currentClass, isGraduated: false };
   }
   if (idx === CANONICAL_CLASS_ORDER.length - 1) {
-    return { nextClass: 'Graduated / Alumni', isGraduated: true };
+    return { nextClass: 'Graduated', isGraduated: true };
   }
   return { nextClass: CANONICAL_CLASS_ORDER[idx + 1], isGraduated: false };
+}
+
+/**
+ * Returns the valid target classes selectable for a given source class.
+ * School Governance Rules:
+ * 1. Only Class 10 students can transition to "Graduated" (Alumni).
+ * 2. Students below Class 8 (Play Group .. Class 7) may promote to the next class or jump forward up to Class 8,
+ *    but CANNOT jump into Class 9 or Class 10 without completing Class 8.
+ * 3. Class 8 students can only promote to Class 9 (no jump to Class 10 or Graduated).
+ * 4. Class 9 students can only promote to Class 10 (no jump to Graduated).
+ * 5. Backward class selection (< currentClass) is prohibited.
+ */
+export function getAllowedTargetClassesForSource(
+  sourceClass: string,
+  options?: { includeRetained?: boolean }
+): string[] {
+  const normSource = normalizeClass(sourceClass);
+  const sourceIdx = CANONICAL_CLASS_ORDER.findIndex(
+    c => c.toLowerCase() === normSource.toLowerCase()
+  );
+  const class8Idx = CANONICAL_CLASS_ORDER.findIndex(c => c === '8');
+
+  if (sourceIdx === -1) {
+    return [normSource];
+  }
+
+  const allowed: string[] = [];
+  if (options?.includeRetained) {
+    allowed.push(CANONICAL_CLASS_ORDER[sourceIdx]);
+  }
+
+  if (normSource === '10') {
+    allowed.push('Graduated');
+  } else if (normSource === '9') {
+    allowed.push('10');
+  } else if (normSource === '8') {
+    allowed.push('9');
+  } else if (sourceIdx < class8Idx) {
+    for (let i = sourceIdx + 1; i <= class8Idx; i++) {
+      allowed.push(CANONICAL_CLASS_ORDER[i]);
+    }
+  }
+
+  return allowed;
+}
+
+/**
+ * Returns the valid governed promotion outcomes for a given source class.
+ * Only Class 10 students may be marked GRADUATED; classes < 10 use PROMOTED, RETAINED, TRANSFERRED, or INACTIVE.
+ */
+export function getAllowedOutcomesForSourceClass(sourceClass: string): PromotionOutcome[] {
+  const normSource = normalizeClass(sourceClass);
+  if (normSource === '10') {
+    return ['GRADUATED', 'RETAINED', 'TRANSFERRED', 'INACTIVE'];
+  }
+  return ['PROMOTED', 'RETAINED', 'TRANSFERRED', 'INACTIVE'];
+}
+
+/**
+ * Authoritatively validates a single student's academic year & class promotion transition.
+ */
+export function validatePromotionTransition(params: {
+  sourceBsYear: number;
+  targetBsYear: number;
+  sourceClass: string;
+  targetClass: string;
+  proposedOutcome: PromotionOutcome;
+}): { valid: boolean; error?: string } {
+  const { sourceBsYear, targetBsYear, sourceClass, targetClass, proposedOutcome } = params;
+
+  if (!sourceBsYear || !targetBsYear) {
+    return { valid: false, error: 'Valid Bikram Sambat (B.S.) source and target academic years are required.' };
+  }
+  if (targetBsYear !== sourceBsYear + 1) {
+    if (targetBsYear === sourceBsYear) {
+      return {
+        valid: false,
+        error: `Source year (${sourceBsYear} BS) and Target year (${targetBsYear} BS) cannot be the same.`
+      };
+    }
+    if (targetBsYear < sourceBsYear) {
+      return {
+        valid: false,
+        error: `Backward academic year promotion from ${sourceBsYear} BS to ${targetBsYear} BS is prohibited.`
+      };
+    }
+    return {
+      valid: false,
+      error: `Invalid academic year jump (${sourceBsYear} BS → ${targetBsYear} BS). Academic promotion can only advance by +1 academic year (${sourceBsYear} BS → ${sourceBsYear + 1} BS).`
+    };
+  }
+
+  const normSource = normalizeClass(sourceClass);
+  const rawTarget = String(targetClass || '').trim();
+  const isGraduatedTarget = /^graduated/i.test(rawTarget);
+  const normTarget = isGraduatedTarget ? 'Graduated' : normalizeClass(rawTarget);
+
+  const sourceIdx = CANONICAL_CLASS_ORDER.findIndex(
+    c => c.toLowerCase() === normSource.toLowerCase()
+  );
+  const targetIdx = CANONICAL_CLASS_ORDER.findIndex(
+    c => c.toLowerCase() === normTarget.toLowerCase()
+  );
+  const class8Idx = CANONICAL_CLASS_ORDER.findIndex(c => c === '8');
+
+  if (proposedOutcome === 'GRADUATED') {
+    if (normSource !== '10') {
+      return {
+        valid: false,
+        error: `Class ${normSource} students cannot be marked as GRADUATED (Alumni). Only Class 10 students can graduate; Class ${normSource} must promote to Class ${getNextAcademicClass(normSource).nextClass}.`
+      };
+    }
+    return { valid: true };
+  }
+
+  if (isGraduatedTarget) {
+    return {
+      valid: false,
+      error:
+        normSource === '10'
+          ? 'Target class "Graduated" requires the GRADUATED outcome.'
+          : `Class ${normSource} students cannot be graduated to Alumni. Only Class 10 students can graduate.`
+    };
+  }
+
+  if (proposedOutcome === 'RETAINED') {
+    if (normTarget.toLowerCase() !== normSource.toLowerCase()) {
+      return {
+        valid: false,
+        error: `RETAINED students must remain in their current class (Class ${normSource}), not Class ${normTarget}.`
+      };
+    }
+    return { valid: true };
+  }
+
+  if (proposedOutcome === 'TRANSFERRED' || proposedOutcome === 'INACTIVE') {
+    return { valid: true };
+  }
+
+  // proposedOutcome === 'PROMOTED'
+  if (normSource === '10') {
+    return {
+      valid: false,
+      error: 'Class 10 is the final school class. Select GRADUATED (Passed Out / Alumni) or RETAINED instead of PROMOTED.'
+    };
+  }
+
+  if (sourceIdx === -1 || targetIdx === -1) {
+    return {
+      valid: false,
+      error: `Invalid class transition from Class ${normSource} to Class ${normTarget}.`
+    };
+  }
+
+  if (targetIdx <= sourceIdx) {
+    return {
+      valid: false,
+      error: `Cannot promote from Class ${normSource} to Class ${normTarget}. Promoted target class must be higher than current class.`
+    };
+  }
+
+  if (sourceIdx < class8Idx && targetIdx > class8Idx) {
+    return {
+      valid: false,
+      error: `Class jump from Class ${normSource} to Class ${normTarget} is not permitted. A student may jump up to Class 8, but cannot enter Class 9 or Class 10 without passing Class 8.`
+    };
+  }
+
+  if (normSource === '8' && normTarget !== '9') {
+    return {
+      valid: false,
+      error: `Students in Class 8 can only be promoted to Class 9 (not Class ${normTarget}).`
+    };
+  }
+
+  if (normSource === '9' && normTarget !== '10') {
+    return {
+      valid: false,
+      error: `Students in Class 9 can only be promoted to Class 10 (not Class ${normTarget}).`
+    };
+  }
+
+  return { valid: true };
 }
 
 /**
@@ -397,8 +580,11 @@ export async function getPromotionCandidates(
   }
 
   // 4. Assemble promotion candidate objects
-  const defaultTargetNext = targetClass || getNextAcademicClass(sourceClass).nextClass;
-  const isGraduating = isClass10SEE || defaultTargetNext.toLowerCase().includes('graduated');
+  const allowedTargets = getAllowedTargetClassesForSource(sourceClass, { includeRetained: false });
+  const defaultTargetNext = allowedTargets.includes(targetClass)
+    ? targetClass
+    : getNextAcademicClass(sourceClass).nextClass;
+  const isGraduating = isClass10SEE;
 
   const candidates: PromotionCandidate[] = candidateUsers.map(u => {
     const existingTarget = targetEnrByUid[u.id];
@@ -427,7 +613,9 @@ export async function getPromotionCandidates(
       targetAcademicYear: targetAcademicYear,
       targetClass: alreadyEnrolled ? existingTarget.class : (isGraduating ? 'Graduated' : defaultTargetNext),
       targetSection: resolvedTargetSection,
-      targetRoll: alreadyEnrolled ? (existingTarget.rollNumber || existingTarget.roll || '') : assignedRoll,
+      targetRoll: alreadyEnrolled
+        ? (existingTarget.rollNumber || existingTarget.roll || '')
+        : (isGraduating ? '' : assignedRoll),
       proposedOutcome: alreadyEnrolled
         ? (existingTarget.promotionOutcome || 'PROMOTED')
         : (isGraduating ? 'GRADUATED' : 'PROMOTED'),
@@ -728,6 +916,22 @@ export async function executePromotionBatch(
 ): Promise<PromotionBatchResult> {
   if (!candidates || candidates.length === 0) {
     throw new Error('Please select at least one student to promote.');
+  }
+
+  // 0. Validate Academic Year progression (+1 BS year only) and Class transition rules
+  const sourceBsYear = parseInt(String(sourceAcademicYear).match(/\b(20[4-9][0-9])\b/)?.[1] || '0', 10);
+  const targetBsYear = parseInt(String(targetAcademicYear).match(/\b(20[4-9][0-9])\b/)?.[1] || '0', 10);
+  for (const c of candidates) {
+    const check = validatePromotionTransition({
+      sourceBsYear,
+      targetBsYear,
+      sourceClass: c.currentClass,
+      targetClass: c.targetClass,
+      proposedOutcome: c.proposedOutcome
+    });
+    if (!check.valid) {
+      throw new Error(`${c.studentName || c.studentId}: ${check.error}`);
+    }
   }
 
   // 1. Validate Roll Conflicts client-side before sending

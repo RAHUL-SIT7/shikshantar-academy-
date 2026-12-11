@@ -177,9 +177,17 @@ register('E2E-03: Physical Register folio mapping, search, missing & duplicate p
   assert.equal(searchPhysicalRegisters(records, 'STU000002').length, 1);
   assert.equal(searchPhysicalRegisters(records, 'Page 112').length, 2);
 
-  // Verify student Account.tsx renders own permanent ID + physical register folio cleanly
+  // Verify student Account.tsx renders own permanent ID + physical register folio cleanly via sanitized server endpoint (FIX-05)
   const accountSrc = fs.readFileSync(path.resolve('src/pages/Account.tsx'), 'utf8');
-  assert.ok(accountSrc.includes('student_physical_registers'), 'Account.tsx must load student physical folio');
+  const serverSrc = fs.readFileSync(path.resolve('server.ts'), 'utf8');
+  assert.ok(
+    accountSrc.includes('fetchSanitizedStudentFeeLedger') && accountSrc.includes('physicalRegisters'),
+    'Account.tsx must load student physical folio via sanitized /api/student/fee-ledger endpoint'
+  );
+  assert.ok(
+    serverSrc.includes("collection('student_physical_registers')"),
+    'server.ts must query student_physical_registers when assembling sanitized student ledger'
+  );
   assert.ok(accountSrc.includes('buildStudentYearWiseLedger'), 'Account.tsx must wire year-wise ledger engine');
 });
 

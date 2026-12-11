@@ -1174,17 +1174,30 @@ async function runPhase8AuditSuite() {
   // ==========================================
   console.log('\n--- PART I: RESULTS MODULE CROSS-ACCESS ---');
 
+  const resultExamId = `EXAM_RES_ISOL_${runId}`;
+  await adminDb.collection('exams').doc(resultExamId).set({
+    id: resultExamId,
+    published: true,
+    status: 'PUBLISHED',
+    class: 'Class 5',
+    academicYear: '2083'
+  });
+
   const resultAId = `RES_A_${runId}`;
   const resultBId = `RES_B_${runId}`;
   await adminDb.collection('results').doc(resultAId).set({
     id: resultAId,
+    examId: resultExamId,
     studentId: studentAUid,
+    studentUid: studentAUid,
     marks: { Math: 95 },
     published: true
   });
   await adminDb.collection('results').doc(resultBId).set({
     id: resultBId,
+    examId: resultExamId,
     studentId: studentBUid,
+    studentUid: studentBUid,
     marks: { Math: 88 },
     published: true
   });

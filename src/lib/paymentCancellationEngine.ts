@@ -27,6 +27,10 @@ import { db, auth } from '../firebase';
 import { sanitizeForFirestore } from './firestoreSanitize';
 import { formatBSDate } from './nepaliDate';
 import { getAuthoritativeActor, recordLedgerAuditLog } from './auditLogger';
+import {
+  computeMultiBillReversals,
+  computeMultiFeeReversals
+} from '../../api/_lib/feeReversalAllocator';
 
 export interface CancelPaymentParams {
   transactionId: string;
@@ -99,11 +103,19 @@ export interface CancelPaymentResult {
 }
 
 /**
+ * @deprecated Client-SDK payment cancellation writer for test/customDb compatibility only.
+ * Browser execution is blocked unless `customDb` is provided; production UI must use `POST /api/fees/cancellations/execute`.
+ *
  * Cancels a payment transaction and all linked artifacts atomically.
  * If the transaction belongs to a multi-bill payment group, ALL transactions
  * in that group are cancelled atomically (Option A: Full Group Reversal).
  */
 export async function cancelPaymentTransaction(params: CancelPaymentParams): Promise<CancelPaymentResult> {
+  if (typeof window !== 'undefined' && !params.customDb) {
+    throw new Error(
+      'CLIENT_CANCELLATION_BLOCKED: Direct browser client-SDK cancellations are prohibited. Use executeServerCancellation (/api/fees/cancellations/execute).'
+    );
+  }
   const firestore = params.customDb || db;
   const targetTxRef = doc(firestore, 'transactions', params.transactionId);
 
@@ -399,104 +411,68 @@ export async function cancelPaymentTransaction(params: CancelPaymentParams): Pro
       }));
     }
 
-    // 2. Proportional Fee Reversion (Reverse ONLY allocations belonging to this cancelled transaction group)
+    // 2. Pool-bounded Fee Reversion (prevents multi-fee over-subtraction)
+    const txRecordsForAlloc = Array.from(readTxMap.entries()).map(([id, data]) => ({ id, ...data }));
+    const feePlan = computeMultiFeeReversals({
+      transactions: txRecordsForAlloc,
+      fees: Array.from(readFeeMap.entries()).map(([id, data]) => ({ id, ...data }))
+    });
     let feesRestoredCount = 0;
-    for (const [feeId, feeData] of readFeeMap.entries()) {
-      const ref = feeDocRefs.get(feeId);
-      if (ref) {
-        feesRestoredCount++;
-        let allocatedAmountToReverse = 0;
-        for (const [txId, txData] of readTxMap.entries()) {
-          if (txData.allocations && Array.isArray(txData.allocations)) {
-            txData.allocations.forEach((alloc: any) => {
-              if (alloc.feeId === feeId || alloc.id === feeId) {
-                // BUG-FEE-007 FIX: Use allocatedAmount (canonical) with legacy amount fallback
-                allocatedAmountToReverse += Number(alloc.allocatedAmount ?? alloc.amount ?? 0);
-              }
-            });
-          } else if (feeData.transactionId === txId || feeData.receiptNo === txData.receipt || feeData.receiptNo === txData.receiptNo) {
-            allocatedAmountToReverse += Number(feeData.paidAmount || txData.amountApplied || txData.amount || 0);
-          }
-        }
-        if (allocatedAmountToReverse === 0 && (feeData.transactionId || feeData.receiptNo)) {
-          allocatedAmountToReverse = Number(feeData.paidAmount || 0);
-        }
-
-        const prevPaid = Number(feeData.paidAmount || 0);
-        const newPaid = Math.max(0, prevPaid - allocatedAmountToReverse);
-        const totalFee = Number(feeData.totalFee || feeData.amount || 0);
-        const newDue = Math.max(0, totalFee - newPaid);
-        const newStatus = newPaid === 0 ? 'due' : (newPaid >= totalFee ? 'paid' : 'partial');
-
-        if (newPaid === 0) {
-          t.update(ref, sanitizeForFirestore({
-            status: 'due',
-            paidAmount: 0,
-            dueAmount: totalFee,
-            paidAt: deleteField(),
-            receiptNo: deleteField(),
-            transactionId: deleteField(),
-            paymentMethod: deleteField(),
-            collectorId: deleteField(),
-            collectorName: deleteField()
-          }));
-        } else {
-          t.update(ref, sanitizeForFirestore({
-            status: newStatus,
-            paidAmount: newPaid,
-            dueAmount: newDue
-          }));
-        }
+    for (const fAlloc of feePlan.allocations) {
+      if (fAlloc.reversedAmount <= 0) continue;
+      const ref = feeDocRefs.get(fAlloc.feeId);
+      if (!ref) continue;
+      feesRestoredCount++;
+      if (fAlloc.nextPaid === 0) {
+        t.update(ref, sanitizeForFirestore({
+          status: 'due',
+          paidAmount: 0,
+          dueAmount: fAlloc.nextDue,
+          paidAt: deleteField(),
+          receiptNo: deleteField(),
+          transactionId: deleteField(),
+          paymentMethod: deleteField(),
+          collectorId: deleteField(),
+          collectorName: deleteField()
+        }));
+      } else {
+        t.update(ref, sanitizeForFirestore({
+          status: fAlloc.nextStatus,
+          paidAmount: fAlloc.nextPaid,
+          dueAmount: fAlloc.nextDue
+        }));
       }
     }
 
-    // 3. Proportional Remit Bill Reversion (Reverse ONLY allocations belonging to this cancelled transaction group)
+    // 3. Pool-bounded Remit Bill Reversion (prevents subtracting group total from every linked bill)
+    const billPlan = computeMultiBillReversals({
+      transactions: txRecordsForAlloc,
+      bills: Array.from(readRemitMap.entries()).map(([id, data]) => ({ id, ...data }))
+    });
     let billsRestoredCount = 0;
-    for (const [billId, billData] of readRemitMap.entries()) {
-      const ref = remitDocRefs.get(billId);
-      if (ref) {
-        billsRestoredCount++;
-        let allocatedBillAmountToReverse = 0;
-        for (const [txId, txData] of readTxMap.entries()) {
-          if (txData.remitBillId === billId || txData.billId === billId) {
-            allocatedBillAmountToReverse += Number(txData.amountApplied || txData.amount || 0);
-          } else if (txData.allocations && Array.isArray(txData.allocations)) {
-            txData.allocations.forEach((alloc: any) => {
-              if (alloc.remitBillId === billId || alloc.billId === billId) {
-                allocatedBillAmountToReverse += Number(alloc.amount || 0);
-              }
-            });
-          } else if (billData.transactionId === txId || billData.transactionId === txData.receipt || billData.transactionId === txData.receiptNo) {
-            allocatedBillAmountToReverse += Number(billData.paidAmount || txData.amountApplied || txData.amount || 0);
-          }
-        }
-        if (allocatedBillAmountToReverse === 0 && billData.transactionId) {
-          allocatedBillAmountToReverse = Number(billData.paidAmount || 0);
-        }
-
-        const prevBillPaid = Number(billData.paidAmount || 0);
-        const newBillPaid = Math.max(0, prevBillPaid - allocatedBillAmountToReverse);
-        const totalBillAmount = Number(billData.totalAmount || billData.amount || 0);
-        const newBillDue = Math.max(0, totalBillAmount - newBillPaid);
-        const newBillStatus = newBillPaid === 0 ? 'pending' : (newBillPaid >= totalBillAmount ? 'paid' : 'partial');
-
-        if (newBillPaid === 0) {
-          t.update(ref, sanitizeForFirestore({
-            status: 'pending',
-            paidAmount: 0,
-            dueAmount: totalBillAmount,
-            paidAt: deleteField(),
-            transactionId: deleteField(),
-            updatedAt: serverTimestamp()
-          }));
-        } else {
-          t.update(ref, sanitizeForFirestore({
-            status: newBillStatus,
-            paidAmount: newBillPaid,
-            dueAmount: newBillDue,
-            updatedAt: serverTimestamp()
-          }));
-        }
+    for (const bAlloc of billPlan.allocations) {
+      if (bAlloc.reversedAmount <= 0) continue;
+      const ref = remitDocRefs.get(bAlloc.billId);
+      if (!ref) continue;
+      billsRestoredCount++;
+      if (bAlloc.nextPaid === 0) {
+        t.update(ref, sanitizeForFirestore({
+          status: 'pending',
+          paidAmount: 0,
+          dueAmount: bAlloc.nextDue,
+          paidAt: deleteField(),
+          transactionId: deleteField(),
+          ...(bAlloc.updatedPaymentAllocations !== undefined ? { paymentAllocations: bAlloc.updatedPaymentAllocations } : {}),
+          updatedAt: serverTimestamp()
+        }));
+      } else {
+        t.update(ref, sanitizeForFirestore({
+          status: bAlloc.nextStatus,
+          paidAmount: bAlloc.nextPaid,
+          dueAmount: bAlloc.nextDue,
+          ...(bAlloc.updatedPaymentAllocations !== undefined ? { paymentAllocations: bAlloc.updatedPaymentAllocations } : {}),
+          updatedAt: serverTimestamp()
+        }));
       }
     }
 

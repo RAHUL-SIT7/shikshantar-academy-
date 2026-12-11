@@ -9,12 +9,11 @@ import {
   Loader2, 
   ShieldAlert 
 } from 'lucide-react';
-import { db, handleFirestoreError, OperationType } from '../../firebase';
-import { doc, updateDoc, collection, query, where, getDocs, writeBatch, serverTimestamp } from 'firebase/firestore';
-import { formatBSDate } from '../../lib/nepaliDate';
-import { releaseBillUniquenessLocks } from '../../lib/atomicBillingTransactionEngine';
-import { recordLedgerAuditLog } from '../../lib/auditLogger';
-import { createFeeApprovalRequest, approveFeeApprovalRequest, consumeFeeApprovalToken } from '../../lib/feePolicyEngine';
+import {
+  createFeeApprovalRequest,
+  approveFeeApprovalRequest,
+  executeServerVoidRemitBills
+} from '../../lib/feePolicyEngine';
 
 interface VoidRemitBillModalProps {
   bill: any | null;
@@ -42,7 +41,7 @@ export default function VoidRemitBillModal({
   const paidAmount = Math.round(Number(bill.paidAmount || 0));
   const isPaidOrPartial = billStatusLower === 'paid' || billStatusLower === 'partial' || paidAmount > 0;
 
-  const fullVoidReason = customExplanation.trim() 
+  const fullVoidReason = customExplanation.trim()
     ? `${voidReasonCategory}: ${customExplanation.trim()}`
     : voidReasonCategory;
 
@@ -62,8 +61,9 @@ export default function VoidRemitBillModal({
     setErrorMsg('');
 
     try {
-      // Primary Admin Approval verification (session if Primary Admin, otherwise dedicated Approval PIN)
-      let verifiedApprovalMeta: Record<string, any> | null = null;
+      // Phase 10 Step 5 (NEW-02): Create & approve bound single-use BILL_VOID token, then
+      // pass directly to server-authoritative POST /api/fees/remit-bills/void where the
+      // token is atomically consumed in the same Firestore transaction as the soft-void & lock release.
       const reqRes = await createFeeApprovalRequest({
         operationType: 'BILL_VOID',
         studentId: String(bill.studentId || ''),
@@ -93,99 +93,27 @@ export default function VoidRemitBillModal({
         return;
       }
 
-      const consRes = await consumeFeeApprovalToken({
-        requestId: reqRes.request.id,
-        approvalToken: appRes.approvalToken,
-        operationType: 'BILL_VOID',
-        studentId: String(bill.studentId || ''),
-        targetId: String(bill.id || ''),
-        amount: Math.round(Number(bill.totalAmount || 0)),
-        extra: { billNo: bill.billNo || '', shouldReissue }
+      const idempotencyKey = `VOID_${String(bill.id || '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 32)}_${Date.now()}`;
+      const voidRes = await executeServerVoidRemitBills({
+        billIds: [String(bill.id)],
+        reason: fullVoidReason,
+        shouldReissue,
+        idempotencyKey,
+        approvalRequestId: reqRes.request.id,
+        approvalToken: appRes.approvalToken
       });
 
-      if (!consRes.success) {
-        setErrorMsg(consRes.error || 'Primary Admin approval verification failed.');
+      if (!voidRes.success) {
+        setErrorMsg(voidRes.error || 'Failed to void remit bill via server authority.');
         setProcessing(false);
         return;
       }
-      verifiedApprovalMeta = consRes.verifiedApproval || null;
-
-      const batch = writeBatch(db);
-      const bsDate = formatBSDate(new Date());
-
-      // 1. Mark the UNPAID bill document as VOID (immutable soft void; never hard delete)
-      const billRef = doc(db, 'remitBills', bill.id);
-      batch.update(billRef, {
-        status: 'void',
-        voidReason: fullVoidReason,
-        voidedAt: bsDate,
-        voidedBy: resolvedOperator,
-        physicalPostingStatus: 'Correction Required',
-        approvalRequestId: reqRes.request.id,
-        approvedByName: verifiedApprovalMeta?.approvedByName || resolvedOperator,
-        updatedAt: serverTimestamp()
-      });
-
-      // 2. Query and update associated studentFees records to release the months
-      const feeQuery = query(collection(db, 'studentFees'), where('remitBillId', '==', bill.id));
-      const feeSnap = await getDocs(feeQuery);
-      feeSnap.forEach(fDoc => {
-        batch.update(fDoc.ref, {
-          status: 'void',
-          voidReason: fullVoidReason,
-          voidedAt: bsDate,
-          voidedBy: resolvedOperator
-        });
-      });
-
-      // 3. Query and update associated billItems collection records to release months
-      try {
-        const itemQuery = query(collection(db, 'billItems'), where('remitBillId', '==', bill.id));
-        const itemSnap = await getDocs(itemQuery);
-        itemSnap.forEach(iDoc => {
-          batch.update(iDoc.ref, {
-            status: 'void',
-            voidReason: fullVoidReason,
-            voidedAt: bsDate,
-            voidedBy: resolvedOperator
-          });
-        });
-      } catch (itemErr) {
-        console.warn('Could not query billItems for voiding:', itemErr);
-      }
-
-      await batch.commit();
-
-      // Release mutual-exclusion atomic uniqueness locks safely (strict billId match)
-      try {
-        await releaseBillUniquenessLocks(db, bill);
-      } catch (lockErr) {
-        console.warn('Non-fatal: could not release uniqueness locks upon void:', lockErr);
-      }
-
-      // Write trusted server audit trail (BUG-FEE-001 compliant)
-      await recordLedgerAuditLog({
-        actionType: shouldReissue ? 'BILL_VOIDED_FOR_REISSUE' : 'BILL_VOIDED',
-        category: 'billing',
-        targetType: 'remitBill',
-        targetId: bill.id,
-        receipt: bill.billNo || bill.id,
-        studentId: bill.studentId || '',
-        studentName: bill.studentName || '',
-        studentClass: bill.class || '-',
-        academicYear: bill.academicYear || '',
-        previousValue: `Active Bill NPR ${Math.round(Number(bill.totalAmount || 0))}`,
-        newValue: 'VOID',
-        reason: fullVoidReason,
-        adminName: resolvedOperator
-      });
 
       onSuccess(bill.id, shouldReissue);
       onClose();
     } catch (err: any) {
       console.error('Error executing bill void:', err);
-      handleFirestoreError(err, OperationType.WRITE, 'remitBills');
-      setErrorMsg(err.message || 'Failed to void bill. Please try again.');
+      setErrorMsg(err?.message || 'Failed to void bill. Please try again.');
     } finally {
       setProcessing(false);
     }

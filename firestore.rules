@@ -393,12 +393,39 @@ service cloud.firestore {
           !('passwordSetByAdminAt' in request.resource.data) &&
           !('passwordSetByAdminUid' in request.resource.data) &&
           !('billingHold' in request.resource.data) &&
-          !('academicStatus' in request.resource.data)
+          !('academicStatus' in request.resource.data) &&
+          !request.resource.data.keys().hasAny([
+            'feeLifecycleStatus', 'admissionMonth', 'withdrawalMonth', 'reAdmissionMonth',
+            'hasTransportation', 'transportFee', 'transportStartMonth', 'transportEndMonth', 'transportRoute',
+            'hasComputer', 'computerFee',
+            'scholarshipStartMonth', 'scholarshipEndMonth', 'tuitionScholarshipNPR',
+            'scholarshipDescription', 'scholarshipReason', 'scholarshipRemarks',
+            'permanentStudentIdImmutable', 'permanentStudentIdAssignedAtIso', 'permanentStudentIdAssignedByUid',
+            'previousDue', 'previousYearBalance', 'backDues', 'otherFee', 'examFee', 'feeDue'
+          ])
         ) ||
         (
           isAdmin() &&
           (!('role' in request.resource.data) || request.resource.data.role != 'admin' || isPrimaryAdmin()) &&
-          (!('adminTier' in request.resource.data) || isPrimaryAdmin() || request.resource.data.adminTier == 'secondary')
+          (!('adminTier' in request.resource.data) || isPrimaryAdmin() || request.resource.data.adminTier == 'secondary') &&
+          (
+            isPrimaryAdmin() ||
+            (
+              !('discount' in request.resource.data) &&
+              request.resource.data.get('scholarshipAmount', 0) <= (
+                exists(/databases/$(database)/documents/settings/fee_policy) &&
+                ('concessionApprovalThreshold' in get(/databases/$(database)/documents/settings/fee_policy).data)
+                  ? get(/databases/$(database)/documents/settings/fee_policy).data.concessionApprovalThreshold
+                  : 500
+              ) &&
+              request.resource.data.get('tuitionScholarshipNPR', 0) <= (
+                exists(/databases/$(database)/documents/settings/fee_policy) &&
+                ('concessionApprovalThreshold' in get(/databases/$(database)/documents/settings/fee_policy).data)
+                  ? get(/databases/$(database)/documents/settings/fee_policy).data.concessionApprovalThreshold
+                  : 500
+              )
+            )
+          )
         )
       );
 
@@ -406,10 +433,37 @@ service cloud.firestore {
         isPrimaryAdmin() ||
         (
           isAdmin() &&
-          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['adminTier']) &&
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['adminTier', 'discount']) &&
+          (
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['permanentStudentId', 'permanentStudentIdImmutable']) ||
+            (
+              resource.data.get('permanentStudentIdImmutable', false) != true &&
+              (!('permanentStudentId' in resource.data) || resource.data.permanentStudentId == null || resource.data.permanentStudentId == '')
+            )
+          ) &&
           resource.data.role != 'admin' &&
           request.resource.data.role != 'admin' &&
-          userId != request.auth.uid
+          userId != request.auth.uid &&
+          // Secondary Admin cannot bypass Primary Admin approval for above-threshold scholarships/concessions
+          (
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+              'scholarshipAmount', 'tuitionScholarshipNPR', 'scholarshipStatus'
+            ]) ||
+            (
+              request.resource.data.get('scholarshipAmount', 0) <= (
+                exists(/databases/$(database)/documents/settings/fee_policy) &&
+                ('concessionApprovalThreshold' in get(/databases/$(database)/documents/settings/fee_policy).data)
+                  ? get(/databases/$(database)/documents/settings/fee_policy).data.concessionApprovalThreshold
+                  : 500
+              ) &&
+              request.resource.data.get('tuitionScholarshipNPR', 0) <= (
+                exists(/databases/$(database)/documents/settings/fee_policy) &&
+                ('concessionApprovalThreshold' in get(/databases/$(database)/documents/settings/fee_policy).data)
+                  ? get(/databases/$(database)/documents/settings/fee_policy).data.concessionApprovalThreshold
+                  : 500
+              )
+            )
+          )
         ) ||
         (
           isUserOwner(userId) &&
@@ -418,15 +472,24 @@ service cloud.firestore {
             'role', 'adminTier', 'status', 'active', 'deleted', 'activeSessions',
             'assignmentKeys', 'teachingAssignments',
             'primaryClassTeacher', 'primaryClassTeacherYear', 'primaryClassTeacherSection',
-            'advanceBalance', 'previousYearDue', 'monthlyFee', 'fees',
-            'scholarship', 'scholarshipStatus', 'scholarshipAmount',
+            'class', 'section', 'studentClass', 'rollNumber', 'rollNo',
+            'advanceBalance', 'previousYearDue', 'previousDue', 'previousYearBalance', 'backDues', 'feeDue',
+            'monthlyFee', 'fees', 'otherFee', 'examFee', 'discount',
+            'scholarship', 'scholarshipStatus', 'scholarshipAmount', 'tuitionScholarshipNPR',
+            'scholarshipStartMonth', 'scholarshipEndMonth', 'scholarshipDescription',
+            'scholarshipReason', 'scholarshipRemarks',
+            'feeLifecycleStatus', 'admissionMonth', 'withdrawalMonth', 'reAdmissionMonth',
+            'hasTransportation', 'transportFee', 'transportStartMonth', 'transportEndMonth', 'transportRoute',
+            'hasComputer', 'computerFee',
             'familyId', 'linkedSiblingUids', 'primarySiblingStudentId', 'isPrimarySibling', 'children',
-            'permanentStudentId', 'permanentTeacherId', 'permanentAdminId',
+            'permanentStudentId', 'permanentStudentIdImmutable',
+            'permanentStudentIdAssignedAtIso', 'permanentStudentIdAssignedByUid',
+            'permanentTeacherId', 'permanentAdminId',
             'studentId', 'teacherId', 'adminId', 'staffId', 'authEmail',
             'adminIssuedPassword', 'passwordIssuedAt', 'passwordSetByAdminAt', 'passwordSetByAdminUid',
             'billingHold', 'academicStatus'
           ]) &&
-          !(resource.data.deviceVerificationEnforced == true && request.resource.data.deviceVerificationEnforced != true)
+          !(resource.data.get('deviceVerificationEnforced', false) == true && request.resource.data.get('deviceVerificationEnforced', false) != true)
         )
       );
 
@@ -491,10 +554,12 @@ service cloud.firestore {
         (docId == "result_template" && isActiveUserDoc()) ||
         isAdmin()
       );
-      allow write: if docId != "primary_approval_security" && (
-        (docId == "fee_policy" && isPrimaryAdmin()) ||
-        (docId != "fee_policy" && isAdmin())
-      );
+      allow write: if !(docId in [
+        "primary_approval_security",
+        "fee_structure",
+        "fee_policy",
+        "fee_control_policy"
+      ]) && isAdmin();
     }
 
     match /template_versions/{versionId} {
@@ -754,57 +819,53 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    // ==========================================
+    // FINANCIAL LEDGERS & LOCKS (SERVER-AUTHORITATIVE)
+    // ==========================================
+
     match /remitBills/{billId} {
       allow read: if isAdmin() || (isStudent() && resource != null && isStudentOwner(resource.data.studentId));
-      allow create, update: if isAdmin();
-      allow delete: if false;
+      allow create, update, delete: if false;
     }
 
     match /billItems/{itemId} {
       allow read: if isAdmin() || (isStudent() && resource != null && isStudentOwner(resource.data.studentId));
-      allow create, update: if isAdmin();
-      allow delete: if false;
+      allow create, update, delete: if false;
     }
 
     match /studentFees/{feeId} {
       allow read: if isAdmin() || (isStudent() && resource != null && isStudentOwner(resource.data.studentId));
-      allow create, update: if isAdmin();
-      allow delete: if false;
+      allow create, update, delete: if false;
     }
 
     match /transactions/{txId} {
       allow read: if isAdmin() || (isStudent() && resource != null && isStudentOwner(resource.data.studentId));
-      allow create, update: if isAdmin();
-      allow delete: if false;
+      allow create, update, delete: if false;
     }
 
     match /cash_ledger/{entryId} {
-      allow read, create, update: if isAdmin();
-      allow delete: if false;
+      allow read: if isAdmin();
+      allow create, update, delete: if false;
     }
 
     match /student_advances/{advanceId} {
       allow read: if isAdmin() || (isStudent() && resource != null && isStudentOwner(resource.data.studentId));
-      allow create, update: if isAdmin();
-      allow delete: if false;
+      allow create, update, delete: if false;
     }
 
     match /refund_records/{refundId} {
       allow read: if isAdmin() || (isStudent() && resource != null && isStudentOwner(resource.data.studentId));
-      allow create, update: if isAdmin();
-      allow delete: if false;
+      allow create, update, delete: if false;
     }
 
     match /excess_payment_requests/{reqId} {
       allow read: if isAdmin() || (isStudent() && resource != null && isStudentOwner(resource.data.studentId));
-      allow create: if isAdmin() || (isStudent() && request.resource.data.studentId == request.auth.uid);
-      allow update: if isAdmin();
-      allow delete: if false;
+      allow create, update, delete: if false;
     }
 
     match /daily_cash_closings/{dateId} {
-      allow read, create, update: if isAdmin();
-      allow delete: if false;
+      allow read: if isAdmin();
+      allow create, update, delete: if false;
     }
 
     match /student_physical_registers/{regId} {
@@ -815,8 +876,7 @@ service cloud.firestore {
 
     match /fee_structure_versions/{versionId} {
       allow read: if isSignedIn() && isActiveUserDoc();
-      allow create: if isAdmin();
-      allow update, delete: if false;
+      allow create, update, delete: if false;
     }
 
     match /fee_approval_requests/{reqId} {
@@ -825,6 +885,11 @@ service cloud.firestore {
     }
 
     match /backup_export_jobs/{jobId} {
+      allow read: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /backup_restore_rehearsals/{auditId} {
       allow read: if isAdmin();
       allow create, update, delete: if false;
     }
@@ -840,29 +905,46 @@ service cloud.firestore {
     }
 
     match /document_sequences/{sequenceId} {
-      allow read, create, update: if isAdmin();
+      allow read: if isAdmin();
+      allow create, update: if isAdmin() && (
+        sequenceId in ['SEQ_STUDENT', 'SEQ_TEACHER', 'SEQ_ADMIN'] ||
+        sequenceId.matches('^SEQ_ENR_[0-9]{4}$') ||
+        sequenceId.matches('^RCP_[0-9]{4}$')
+      );
       allow delete: if false;
     }
 
     match /annual_fee_locks/{lockId} {
-      allow read, write: if isAdmin();
+      allow read: if isAdmin();
+      allow create, update, delete: if false;
     }
 
     match /admission_fee_locks/{lockId} {
-      allow read, write: if isAdmin();
+      allow read: if isAdmin();
+      allow create, update, delete: if false;
     }
 
     match /billing_month_locks/{lockId} {
-      allow read, write: if isAdmin();
+      allow read: if isAdmin();
+      allow create, update, delete: if false;
     }
 
     match /payment_receipt_locks/{lockId} {
-      allow read, write: if isAdmin();
+      allow read: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /physical_posting_locks/{lockId} {
+      allow read, write: if false;
+    }
+
+    match /fee_structure_publish_locks/{lockId} {
+      allow read, write: if false;
     }
 
     match /archived_student_fees/{archiveId} {
-      allow read, create, update: if isAdmin();
-      allow delete: if false;
+      allow read: if isAdmin();
+      allow create, update, delete: if false;
     }
 
     match /salary_structures/{structureId} {

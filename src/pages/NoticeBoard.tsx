@@ -6,7 +6,7 @@ import { db, auth, storage } from '../firebase';
 import { collection, doc, onSnapshot, query, orderBy, addDoc, updateDoc, deleteDoc, Timestamp, arrayUnion, where } from 'firebase/firestore';
 import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
 import { onAuthStateChanged } from 'firebase/auth';
-import { Megaphone, Pin, AlertCircle, FileText, Calendar, Clock, Eye, Edit2, Trash2, Copy, Archive, Plus, X, Search, Filter, Image as ImageIcon, Bold, Italic, List, Underline, ChevronRight, XCircle, CheckCircle, Upload, Paperclip, Activity, BookOpen, UserCheck, Flame, Bell, TrendingUp } from 'lucide-react';
+import { Megaphone, Pin, AlertCircle, FileText, Calendar, Clock, Eye, Edit2, Trash2, Copy, Archive, Plus, X, Search, Filter, Image as ImageIcon, Bold, Italic, List, Underline, ChevronRight, ChevronDown, ChevronUp, XCircle, CheckCircle, Upload, Paperclip, Activity, BookOpen, UserCheck, Flame, Bell, TrendingUp } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import ReactQuill from 'react-quill-new';
 import 'react-quill-new/dist/quill.snow.css';
@@ -869,11 +869,20 @@ export default function NoticeBoard() {
                                               {/* Notice & Admin Actions */}
                                               <div className="flex flex-wrap items-center gap-2 mt-6 pt-4 border-t border-gray-150" onClick={(e) => e.stopPropagation()}>
                                                  <button 
+                                                    type="button"
                                                     onClick={() => triggerNoticePopup(notice)} 
                                                     className="flex items-center gap-1.5 px-3.5 py-1.5 bg-amber-50 text-amber-900 hover:bg-amber-100 rounded-lg text-sm font-bold transition-all cursor-pointer"
                                                     title="View notice in full pop-up modal"
                                                  >
                                                     <Eye className="w-4 h-4 text-amber-600"/> Pop-up View
+                                                 </button>
+                                                 <button
+                                                    type="button"
+                                                    onClick={() => setExpandedNoticeId(null)}
+                                                    className={`flex items-center gap-1 px-3 py-1.5 text-xs font-bold text-primary dark:text-sky-400 hover:bg-blue-50 dark:hover:bg-slate-800 rounded-lg transition-all cursor-pointer ${role !== 'admin' ? 'ml-auto' : ''}`}
+                                                 >
+                                                    <span>See less</span>
+                                                    <ChevronUp className="w-3.5 h-3.5" />
                                                  </button>
                                                  {role === 'admin' && (
                                                     <>
@@ -886,7 +895,20 @@ export default function NoticeBoard() {
                                            </div>
                                         </motion.div>
                                      ) : (
-                                        <div className="text-sm text-gray-650 line-clamp-2 mt-2 leading-relaxed" dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(notice.message) }}></div>
+                                        <div className="mt-2">
+                                           <div className="text-sm text-gray-650 line-clamp-2 leading-relaxed" dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(notice.message) }}></div>
+                                           <button
+                                              type="button"
+                                              onClick={(e) => {
+                                                 e.stopPropagation();
+                                                 setExpandedNoticeId(notice.id);
+                                              }}
+                                              className="mt-2 inline-flex items-center gap-1 text-xs font-bold text-primary dark:text-sky-400 hover:underline focus:outline-none cursor-pointer"
+                                           >
+                                              <span>See more</span>
+                                              <ChevronDown className="w-3.5 h-3.5" />
+                                           </button>
+                                        </div>
                                      )}
                                   </AnimatePresence>
                                </div>

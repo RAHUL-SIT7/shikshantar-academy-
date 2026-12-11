@@ -7,6 +7,7 @@ import {
 } from "react-router-dom";
 import { AuthProvider, useAuth } from "./contexts/AuthContext";
 import { NoticeProvider } from "./contexts/NoticeContext";
+import { UnsavedWorkProvider } from "./contexts/UnsavedWorkContext";
 import Layout from "./components/Layout";
 import SessionTimeoutHandler from "./components/SessionTimeoutHandler";
 import DeviceVerificationGate from "./components/DeviceVerificationGate";
@@ -403,6 +404,7 @@ function AppContent() {
   return (
     <NoticeProvider>
       <Router>
+        <UnsavedWorkProvider>
         <ScrollToTop />
         <SessionTimeoutHandler isAuthenticated={isAuthenticated} />
         <Suspense fallback={<RouteLoadingFallback />}>
@@ -545,6 +547,7 @@ function AppContent() {
         </Route>
       </Routes>
       </Suspense>
+        </UnsavedWorkProvider>
     </Router>
    </NoticeProvider>
   );

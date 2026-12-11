@@ -202,12 +202,12 @@ export default function FeeStructureWallChartModal({
     pdf.setFontSize(8);
     pdf.setTextColor(30, 41, 59);
 
-    // Accountant
+    // Admin / Accounts Desk
     pdf.text('Prepared By: _____________________', margin, sigY);
     pdf.setFont('helvetica', 'normal');
     pdf.setFontSize(7);
     pdf.setTextColor(100, 116, 139);
-    pdf.text('Accountant / Cashier Desk', margin, sigY + 4);
+    pdf.text('Admin / Accounts Desk', margin, sigY + 4);
 
     // Official Seal (Center)
     pdf.setDrawColor(10, 61, 98);
@@ -458,7 +458,7 @@ export default function FeeStructureWallChartModal({
                   <div className="h-10"></div>
                   <div className="border-t border-slate-400 print:border-black pt-1.5">
                     <p className="text-xs font-black text-slate-800 print:text-black">Prepared By</p>
-                    <p className="text-[10px] text-slate-500 print:text-gray-700">Accountant / Bursar Desk</p>
+                    <p className="text-[10px] text-slate-500 print:text-gray-700">Admin / Accounts Desk</p>
                   </div>
                 </div>
 

@@ -1,6 +1,7 @@
 import { doc, getDoc, getDocs, collection, setDoc, serverTimestamp } from 'firebase/firestore';
-import { db } from '../firebase';
+import { db, auth } from '../firebase';
 import { recordLedgerAuditLog } from './auditLogger';
+import { canonicalizeBSDateYMD } from './nepaliDate';
 
 /**
  * Daily Cash Closing & Handover Engine (Physical Cash Only — Whole Integer NPR)
@@ -42,7 +43,8 @@ export interface DailyCashClosingComputation {
 
 export interface DailyCashClosingRecord extends DailyCashClosingComputation {
   id: string; // dateBS sanitized
-  status: 'OPEN' | 'CLOSED';
+  status: 'OPEN' | 'CLOSED' | 'LOCKED';
+  isLocked?: boolean;
   denominations: NprDenominationCount;
   varianceExplanation?: string;
   handoverNote?: string;
@@ -56,7 +58,8 @@ export interface DailyCashClosingRecord extends DailyCashClosingComputation {
 }
 
 export function normalizeClosingDocId(dateBS: string): string {
-  return String(dateBS || '').trim().replace(/[^0-9-]/g, '');
+  const canonical = canonicalizeBSDateYMD(dateBS);
+  return String(canonical || dateBS || '').trim().replace(/[^0-9-]/g, '');
 }
 
 export function computeDenominationTotal(counts: Partial<NprDenominationCount>): number {
@@ -78,6 +81,12 @@ export function computeDailyCashClosing(params: {
   denominations: Partial<NprDenominationCount>;
 }): DailyCashClosingComputation {
   const targetDate = String(params.dateBS || '').trim();
+  const targetCanonical = canonicalizeBSDateYMD(targetDate);
+  const matchesTargetDate = (d?: string) => {
+    const raw = String(d || '').trim();
+    if (!raw) return false;
+    return raw === targetDate || (targetCanonical !== '' && canonicalizeBSDateYMD(raw) === targetCanonical);
+  };
   const openingCashBalance = Math.max(0, Math.round(Number(params.openingCashBalance || 0)));
 
   let grossFeeCashCollections = 0;
@@ -88,7 +97,7 @@ export function computeDailyCashClosing(params: {
   for (const tx of params.transactions || []) {
     const status = String(tx?.status || '').toLowerCase();
     const txDate = String(tx?.dateBS || tx?.date || '').trim();
-    if (txDate === targetDate && status !== 'cancelled' && status !== 'void' && status !== 'deleted') {
+    if (matchesTargetDate(txDate) && status !== 'cancelled' && status !== 'void' && status !== 'deleted') {
       // Gross cash physically taken into the drawer on this date (even if refunded on a later date!)
       const cashIn = Math.max(
         0,
@@ -109,7 +118,7 @@ export function computeDailyCashClosing(params: {
     // Track refunds executed ON this date
     const refundDate = String(tx?.refundDateBS || '').trim();
     if (
-      refundDate === targetDate &&
+      matchesTargetDate(refundDate) &&
       (status === 'refunded' || status === 'partially_refunded' || Number(tx?.refundedAmount || 0) > 0)
     ) {
       refundsFromTxs += Math.max(0, Math.round(Number(tx?.refundedAmount || 0)));
@@ -123,7 +132,15 @@ export function computeDailyCashClosing(params: {
     for (const ref of params.refundRecords) {
       const rDate = String(ref?.refundDateBS || ref?.dateBS || '').trim();
       const rStatus = String(ref?.status || 'COMPLETED').toUpperCase();
-      if (rDate === targetDate && rStatus !== 'CANCELLED' && rStatus !== 'VOID') {
+      // Counter excess returns (RETURNED_TO_GUARDIAN / EXCESS_CASH_RETURN) are already deducted via changeReturned
+      if (
+        matchesTargetDate(rDate) &&
+        rStatus !== 'CANCELLED' &&
+        rStatus !== 'VOID' &&
+        rStatus !== 'REJECTED' &&
+        rStatus !== 'RETURNED_TO_GUARDIAN' &&
+        ref?.type !== 'EXCESS_CASH_RETURN'
+      ) {
         refundsOutflow += Math.max(0, Math.round(Number(ref?.refundAmount ?? ref?.amount ?? 0)));
         refundCount++;
       }
@@ -138,7 +155,7 @@ export function computeDailyCashClosing(params: {
   for (const exp of params.pettyCashExpenses || []) {
     const eDate = String(exp?.dateBS || exp?.date || '').trim();
     const eStatus = String(exp?.status || 'APPROVED').toUpperCase();
-    if (eDate === targetDate && eStatus !== 'CANCELLED' && eStatus !== 'VOID' && eStatus !== 'REJECTED') {
+    if (matchesTargetDate(eDate) && eStatus !== 'CANCELLED' && eStatus !== 'VOID' && eStatus !== 'REJECTED') {
       pettyCashOutflow += Math.max(0, Math.round(Number(exp?.amount || 0)));
       pettyCashCount++;
     }
@@ -164,11 +181,17 @@ export function computeDailyCashClosing(params: {
   };
 }
 
+export function isDailyClosingRecordLocked(data: Record<string, any> | undefined | null): boolean {
+  if (!data) return false;
+  const status = String(data.status || '').trim().toUpperCase();
+  return status === 'CLOSED' || status === 'LOCKED' || data.isLocked === true;
+}
+
 export async function isDailyCashClosedForDate(dateBS: string): Promise<boolean> {
   const docId = normalizeClosingDocId(dateBS);
   if (!docId) return false;
   const snap = await getDoc(doc(db, 'daily_cash_closings', docId));
-  return snap.exists() && String(snap.data()?.status || '').toUpperCase() === 'CLOSED';
+  return snap.exists() && isDailyClosingRecordLocked(snap.data() as Record<string, any>);
 }
 
 export async function listDailyCashClosings(): Promise<DailyCashClosingRecord[]> {
@@ -188,12 +211,46 @@ export async function submitDailyCashClosing(params: {
   actorName: string;
   actorEmail?: string;
   primaryApprovalRequestId?: string;
+  primaryApprovalToken?: string;
   primaryApprovedByName?: string;
+  customDb?: any;
 }): Promise<DailyCashClosingRecord> {
   const { computation } = params;
   const docId = normalizeClosingDocId(computation.dateBS);
   if (!docId) {
     throw new Error('Valid BS Date (YYYY-MM-DD) is required for daily cash closing.');
+  }
+
+  if (typeof window !== 'undefined' && !params.customDb) {
+    if (!auth.currentUser || typeof fetch !== 'function') {
+      throw new Error('AUTH_REQUIRED: Authenticated administrator session is required to submit daily cash closing via server.');
+    }
+    const idToken = await auth.currentUser.getIdToken();
+    const res = await fetch('/api/fees/daily-closing/submit', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`
+      },
+      body: JSON.stringify({
+        dateBS: computation.dateBS,
+        openingCashBalance: computation.openingCashBalance,
+        denominations: params.denominations,
+        countedActualCash: computation.countedActualCash,
+        varianceExplanation: params.varianceExplanation || '',
+        handoverNote: params.handoverNote || '',
+        handedOverTo: params.handedOverTo || '',
+        approvalRequestId: params.primaryApprovalRequestId || '',
+        approvalToken: params.primaryApprovalToken || '',
+        primaryApprovedByName: params.primaryApprovedByName || ''
+      })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.closing) {
+      const codePrefix = data?.code ? `${data.code}: ` : '';
+      throw new Error(`${codePrefix}${data?.error || `Failed to submit daily cash closing (HTTP ${res.status})`}`);
+    }
+    return data.closing as DailyCashClosingRecord;
   }
 
   if (computation.variance !== 0) {
@@ -205,9 +262,10 @@ export async function submitDailyCashClosing(params: {
     }
   }
 
-  const ref = doc(db, 'daily_cash_closings', docId);
+  const targetDb = params.customDb || db;
+  const ref = doc(targetDb, 'daily_cash_closings', docId);
   const existing = await getDoc(ref);
-  if (existing.exists() && String(existing.data()?.status || '').toUpperCase() === 'CLOSED') {
+  if (existing.exists() && isDailyClosingRecordLocked(existing.data() as Record<string, any>)) {
     throw new Error(`Daily cash closing for ${computation.dateBS} is already CLOSED and locked.`);
   }
 
@@ -216,6 +274,7 @@ export async function submitDailyCashClosing(params: {
     id: docId,
     ...computation,
     status: 'CLOSED',
+    isLocked: true,
     denominations: params.denominations,
     varianceExplanation: String(params.varianceExplanation || '').trim(),
     handoverNote: String(params.handoverNote || '').trim(),

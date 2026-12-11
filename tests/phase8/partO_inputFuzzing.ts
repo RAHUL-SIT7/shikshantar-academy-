@@ -14,7 +14,7 @@ export async function runPartOTests(): Promise<void> {
     { name: 'negative number', input: -500, expected: 0 },
     { name: 'negative string', input: '-2500', expected: 0 },
     { name: 'zero number', input: 0, expected: 0 },
-    { name: 'decimal number', input: 1500.85, expected: 1500 }, // Truncates or parses to integer safely
+    { name: 'decimal number', input: 1500.85, expected: 0 }, // Strict integer-only NPR policy rejects decimals
     { name: 'scientific notation string', input: '1e5', expected: 0 }, // Strict parsing: non-digits rejected
     { name: 'letters mixed with numbers', input: '500abc', expected: 0 },
     { name: 'SQL injection string', input: "'; DROP TABLE remitBills;--", expected: 0 },

@@ -1,11 +1,10 @@
-import { doc, getDoc, getDocs, collection, query, where, setDoc, serverTimestamp } from 'firebase/firestore';
-import { db } from '../firebase';
-import { recordLedgerAuditLog } from './auditLogger';
+import { doc, getDoc, getDocs, collection, query, where } from 'firebase/firestore';
+import { auth, db } from '../firebase';
 
 /**
  * Versioned Fee Structure Engine
- * - Persists immutable fee structure snapshots at `fee_structure_versions/{academicYear}_v{n}`
- * - Editing live fee structures creates a NEW version snapshot and NEVER mutates historical bills
+ * - Persists immutable append-only fee structure snapshots at `fee_structure_versions/{academicYear}_v{n}`
+ * - Editing live fee structures creates a NEW version snapshot and NEVER mutates previous versions or historical bills
  * - Computes deterministic diffs between versions for Primary Admin audit trails
  */
 
@@ -27,6 +26,8 @@ export interface FeeStructureVersionRecord {
   academicYear: string;
   versionNumber: number;
   versionTag: string; // e.g., "2083_v1"
+  previousVersionId?: string | null;
+  supersededBy?: string | null;
   effectiveFromBS: string;
   effectiveFromIso: string;
   status: 'ACTIVE' | 'SUPERSEDED';
@@ -135,6 +136,8 @@ export function buildNextFeeStructureVersion(params: {
     academicYear: cleanYear,
     versionNumber: nextVersionNumber,
     versionTag,
+    previousVersionId: params.previousVersion?.id || null,
+    supersededBy: null,
     effectiveFromBS: String(params.effectiveFromBS || '').trim(),
     effectiveFromIso: new Date().toISOString(),
     status: 'ACTIVE',
@@ -148,6 +151,37 @@ export function buildNextFeeStructureVersion(params: {
   };
 }
 
+/**
+ * Pure append-only status resolver:
+ * Because historical `fee_structure_versions` documents are strictly immutable (no update/delete allowed),
+ * the highest versionNumber in each academicYear is dynamically resolved as ACTIVE and earlier ones as SUPERSEDED.
+ */
+export function resolveVersionStatuses(
+  versions: FeeStructureVersionRecord[]
+): FeeStructureVersionRecord[] {
+  const byYear = new Map<string, FeeStructureVersionRecord[]>();
+  for (const v of versions) {
+    const yr = String(v.academicYear || '').trim();
+    if (!byYear.has(yr)) byYear.set(yr, []);
+    byYear.get(yr)!.push(v);
+  }
+  const resolved: FeeStructureVersionRecord[] = [];
+  for (const [, list] of byYear.entries()) {
+    const sorted = [...list].sort((a, b) => Number(b.versionNumber || 0) - Number(a.versionNumber || 0));
+    sorted.forEach((v, idx) => {
+      resolved.push({
+        ...v,
+        status: idx === 0 ? 'ACTIVE' : 'SUPERSEDED',
+        supersededBy: idx === 0 ? null : sorted[idx - 1].id
+      });
+    });
+  }
+  return resolved.sort((a, b) => {
+    if (a.academicYear !== b.academicYear) return b.academicYear.localeCompare(a.academicYear);
+    return Number(b.versionNumber || 0) - Number(a.versionNumber || 0);
+  });
+}
+
 export async function getLatestFeeStructureVersion(
   academicYear: string
 ): Promise<FeeStructureVersionRecord | null> {
@@ -156,9 +190,9 @@ export async function getLatestFeeStructureVersion(
     query(collection(db, 'fee_structure_versions'), where('academicYear', '==', cleanYear))
   );
   if (snap.empty) return null;
-  const versions = snap.docs
-    .map((d) => ({ id: d.id, ...(d.data() as any) }) as FeeStructureVersionRecord)
-    .sort((a, b) => Number(b.versionNumber || 0) - Number(a.versionNumber || 0));
+  const versions = resolveVersionStatuses(
+    snap.docs.map((d) => ({ id: d.id, ...(d.data() as any) }) as FeeStructureVersionRecord)
+  );
   return versions[0] || null;
 }
 
@@ -169,9 +203,42 @@ export async function listFeeStructureVersions(
   const snap = academicYear
     ? await getDocs(query(col, where('academicYear', '==', String(academicYear).replace(/[^0-9]/g, ''))))
     : await getDocs(col);
-  return snap.docs
-    .map((d) => ({ id: d.id, ...(d.data() as any) }) as FeeStructureVersionRecord)
-    .sort((a, b) => Number(b.versionNumber || 0) - Number(a.versionNumber || 0));
+  return resolveVersionStatuses(
+    snap.docs.map((d) => ({ id: d.id, ...(d.data() as any) }) as FeeStructureVersionRecord)
+  );
+}
+
+export class FeeStructurePublishError extends Error {
+  code?: string;
+  status?: number;
+  suggestedTargetId?: string;
+  academicYear?: string;
+  nextVersionNumber?: number;
+  versionTag?: string;
+  effectiveFromBS?: string;
+  structurePayloadHash?: string;
+
+  constructor(message: string, details?: {
+    code?: string;
+    status?: number;
+    suggestedTargetId?: string;
+    academicYear?: string;
+    nextVersionNumber?: number;
+    versionTag?: string;
+    effectiveFromBS?: string;
+    structurePayloadHash?: string;
+  }) {
+    super(message);
+    this.name = 'FeeStructurePublishError';
+    this.code = details?.code;
+    this.status = details?.status;
+    this.suggestedTargetId = details?.suggestedTargetId;
+    this.academicYear = details?.academicYear;
+    this.nextVersionNumber = details?.nextVersionNumber;
+    this.versionTag = details?.versionTag;
+    this.effectiveFromBS = details?.effectiveFromBS;
+    this.structurePayloadHash = details?.structurePayloadHash;
+  }
 }
 
 export async function publishFeeStructureVersion(params: {
@@ -182,56 +249,60 @@ export async function publishFeeStructureVersion(params: {
   approvedByName: string;
   approvedByEmail?: string;
   approvalRequestId?: string;
+  approvalToken?: string;
+  targetId?: string;
+  idempotencyKey?: string;
+  feeStructureSettings?: Record<string, any>;
 }): Promise<FeeStructureVersionRecord> {
   const cleanYear = String(params.academicYear || '2083').replace(/[^0-9]/g, '') || '2083';
-  const previousVersion = await getLatestFeeStructureVersion(cleanYear);
-
   const normalizedClasses: Record<string, FeeStructureClassSnapshot> = {};
   for (const [clsName, raw] of Object.entries(params.classes || {})) {
     normalizedClasses[clsName] = normalizeClassFeeSnapshot(clsName, raw);
   }
 
-  const nextVersion = buildNextFeeStructureVersion({
-    academicYear: cleanYear,
-    previousVersion,
-    nextClasses: normalizedClasses,
-    effectiveFromBS: params.effectiveFromBS,
-    changeReason: params.changeReason,
-    approvedByName: params.approvedByName,
-    approvedByEmail: params.approvedByEmail,
-    approvalRequestId: params.approvalRequestId
+  // Strictly server-authoritative transactional endpoint (client direct creation is disabled)
+  const user = auth.currentUser;
+  if (!user || typeof fetch !== 'function') {
+    throw new Error('Authentication required: Only signed-in administrators can publish fee structure versions through the server.');
+  }
+  const token = await user.getIdToken();
+  const res = await fetch('/api/fees/structure-versions/publish', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`
+    },
+    body: JSON.stringify({
+      academicYear: cleanYear,
+      classes: normalizedClasses,
+      effectiveFromBS: params.effectiveFromBS,
+      changeReason: params.changeReason,
+      approvedByName: params.approvedByName,
+      approvedByEmail: params.approvedByEmail || user.email || '',
+      ...(params.approvalRequestId ? { approvalRequestId: params.approvalRequestId } : {}),
+      ...(params.approvalToken ? { approvalToken: params.approvalToken } : {}),
+      ...(params.targetId ? { targetId: params.targetId } : {}),
+      ...(params.idempotencyKey ? { idempotencyKey: params.idempotencyKey } : {}),
+      ...(params.feeStructureSettings ? { feeStructureSettings: params.feeStructureSettings } : {})
+    })
   });
-
-  // Mark previous version SUPERSEDED (without touching historical bills!)
-  if (previousVersion?.id) {
-    await setDoc(
-      doc(db, 'fee_structure_versions', previousVersion.id),
-      { status: 'SUPERSEDED', supersededBy: nextVersion.id, updatedAt: serverTimestamp() },
-      { merge: true }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.version) {
+    throw new FeeStructurePublishError(
+      data?.error || `Failed to publish fee structure version (HTTP ${res.status})`,
+      {
+        code: data?.code,
+        status: res.status,
+        suggestedTargetId: data?.suggestedTargetId,
+        academicYear: data?.academicYear,
+        nextVersionNumber: data?.nextVersionNumber,
+        versionTag: data?.versionTag,
+        effectiveFromBS: data?.effectiveFromBS,
+        structurePayloadHash: data?.structurePayloadHash
+      }
     );
   }
-
-  // Write new immutable snapshot
-  await setDoc(doc(db, 'fee_structure_versions', nextVersion.id), {
-    ...nextVersion,
-    createdAt: serverTimestamp()
-  });
-
-  await recordLedgerAuditLog({
-    actionType: 'FEE_STRUCTURE_VERSION_PUBLISHED',
-    category: 'fee_structure',
-    targetType: 'fee_structure_version',
-    targetId: nextVersion.id,
-    academicYear: cleanYear,
-    previousValue: previousVersion ? previousVersion.versionTag : 'NONE',
-    newValue: nextVersion.versionTag,
-    beforeState: previousVersion ? { versionTag: previousVersion.versionTag } : null,
-    afterState: { versionTag: nextVersion.versionTag, diffCount: nextVersion.diffSummary.length },
-    reason: params.changeReason,
-    adminName: params.approvedByName
-  });
-
-  return nextVersion;
+  return data.version as FeeStructureVersionRecord;
 }
 
 export async function getFeeStructureVersionById(

@@ -13,15 +13,20 @@ export type FeeApprovalOperationType =
   | 'CONCESSION_ABOVE_THRESHOLD'
   | 'BILL_VOID'
   | 'PAYMENT_REFUND'
+  | 'PAYMENT_CANCELLATION'
+  | 'UNDO_OUT_OF_WINDOW'
   | 'UNDO_OUTSIDE_WINDOW'
   | 'DAILY_CLOSING_VARIANCE'
+  | 'DAILY_CASH_REOPEN_OVERRIDE'
+  | 'POST_CLOSING_PAYMENT'
   | 'BACKDATED_MUTATION'
   | 'PETTY_CASH_ABOVE_THRESHOLD'
   | 'FEE_STRUCTURE_UPDATE'
   | 'PHYSICAL_REGISTER_CORRECTION'
   | 'SCHOLARSHIP_OVERRIDE'
   | 'YEAR_ROLLOVER'
-  | 'RECONCILIATION_REPAIR';
+  | 'RECONCILIATION_REPAIR'
+  | 'EXCESS_PAYMENT_DECISION';
 
 export interface FeePolicyConfig {
   concessionApprovalThreshold: number;
@@ -472,3 +477,255 @@ export async function notifyStudentFeeEvent(
   }
 }
 
+export async function executeServerConcessionApply(
+  params: {
+    studentUid: string;
+    scholarshipStatus: 'Provided' | 'Not Provided';
+    scholarshipAmount: number;
+    scholarshipReason?: string;
+    scholarshipStartMonth?: string;
+    scholarshipEndMonth?: string;
+    discount?: {
+      type: string;
+      valueType: string;
+      value: number;
+    };
+    approvalRequestId?: string;
+    approvalToken?: string;
+  },
+  idToken?: string
+): Promise<{ success: boolean; data?: any; code?: string; error?: string }> {
+  const res = await fetch('/api/fees/concessions/apply', {
+    method: 'POST',
+    headers: await getAuthHeaders(idToken),
+    body: JSON.stringify(params)
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    return { success: false, code: data.code, error: data.error || 'Failed to apply concession.' };
+  }
+  return { success: true, data };
+}
+
+export async function executeServerRefund(
+  params: {
+    transactionId: string;
+    paymentGroupId?: string;
+    amount: number;
+    reason: string;
+    dateBS?: string;
+    approvalRequestId: string;
+    approvalToken: string;
+  },
+  idToken?: string
+): Promise<{ success: boolean; data?: any; code?: string; error?: string }> {
+  const res = await fetch('/api/fees/refunds/execute', {
+    method: 'POST',
+    headers: await getAuthHeaders(idToken),
+    body: JSON.stringify(params)
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    return { success: false, code: data.code, error: data.error || 'Failed to execute refund.' };
+  }
+  return { success: true, data };
+}
+
+export async function executeServerCancellation(
+  params: {
+    transactionId: string;
+    paymentGroupId?: string;
+    amount?: number;
+    reason: string;
+    approvalRequestId?: string;
+    approvalToken?: string;
+  },
+  idToken?: string
+): Promise<{ success: boolean; data?: any; code?: string; error?: string }> {
+  const res = await fetch('/api/fees/cancellations/execute', {
+    method: 'POST',
+    headers: await getAuthHeaders(idToken),
+    body: JSON.stringify(params)
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    return { success: false, code: data.code, error: data.error || 'Failed to execute cancellation.' };
+  }
+  return { success: true, data };
+}
+
+export async function executeServerCashLedgerSave(
+  params: {
+    type: string;
+    date: string;
+    amount: number;
+    category: string;
+    remarks?: string;
+    expenseSource?: string | null;
+    method?: 'Cash';
+    idempotencyKey?: string;
+    targetId?: string;
+    studentId?: string;
+    approvalRequestId?: string;
+    approvalToken?: string;
+  },
+  idToken?: string
+): Promise<{ success: boolean; id?: string; code?: string; error?: string }> {
+  const res = await fetch('/api/fees/cash-ledger/save', {
+    method: 'POST',
+    headers: await getAuthHeaders(idToken),
+    body: JSON.stringify(params)
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    return { success: false, code: data.code, error: data.error || 'Failed to save cash ledger entry.' };
+  }
+  return { success: true, id: data.id };
+}
+
+export async function executeServerCashLedgerUpdate(
+  params: {
+    targetId: string;
+    isSystem?: boolean;
+    amount?: number;
+    date?: string;
+    remarks?: string;
+    studentId?: string;
+    approvalRequestId?: string;
+    approvalToken?: string;
+  },
+  idToken?: string
+): Promise<{ success: boolean; code?: string; error?: string }> {
+  const res = await fetch('/api/fees/cash-ledger/update', {
+    method: 'POST',
+    headers: await getAuthHeaders(idToken),
+    body: JSON.stringify(params)
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    return { success: false, code: data.code, error: data.error || 'Failed to update ledger entry.' };
+  }
+  return { success: true };
+}
+
+export async function executeServerCashLedgerCancel(
+  params: {
+    targetId: string;
+    reason: string;
+    studentId?: string;
+    approvalRequestId?: string;
+    approvalToken?: string;
+  },
+  idToken?: string
+): Promise<{ success: boolean; code?: string; error?: string }> {
+  const res = await fetch('/api/fees/cash-ledger/cancel', {
+    method: 'POST',
+    headers: await getAuthHeaders(idToken),
+    body: JSON.stringify(params)
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    return { success: false, code: data.code, error: data.error || 'Failed to cancel cash ledger entry.' };
+  }
+  return { success: true };
+}
+
+export async function executeServerVoidRemitBills(
+  params: {
+    billIds: string[];
+    reason: string;
+    shouldReissue?: boolean;
+    businessDateBS?: string;
+    idempotencyKey?: string;
+    approvalRequestId?: string;
+    approvalToken?: string;
+  },
+  idToken?: string
+): Promise<{
+  success: boolean;
+  voidedBillIds?: string[];
+  voidedCount?: number;
+  totalAmountVoided?: number;
+  studentFeesVoided?: number;
+  billItemsVoided?: number;
+  locksReleased?: number;
+  code?: string;
+  error?: string;
+  dateBS?: string;
+  suggestedTargetId?: string;
+  totalAmount?: number;
+  studentId?: string;
+  billCount?: number;
+}> {
+  const res = await fetch('/api/fees/remit-bills/void', {
+    method: 'POST',
+    headers: await getAuthHeaders(idToken),
+    body: JSON.stringify(params)
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    return {
+      success: false,
+      code: data.code,
+      error: data.error || 'Failed to void remit bill(s).',
+      dateBS: data.dateBS,
+      suggestedTargetId: data.suggestedTargetId,
+      totalAmount: data.totalAmount,
+      studentId: data.studentId,
+      billCount: data.billCount
+    };
+  }
+  return {
+    success: true,
+    voidedBillIds: data.voidedBillIds,
+    voidedCount: data.voidedCount,
+    totalAmountVoided: data.totalAmountVoided,
+    studentFeesVoided: data.studentFeesVoided,
+    billItemsVoided: data.billItemsVoided,
+    locksReleased: data.locksReleased
+  };
+}
+
+export async function requestAtomicStudentApproval(
+  studentUid: string,
+  idToken?: string
+): Promise<{ success: boolean; permanentStudentId?: string; alreadyAssigned?: boolean; error?: string }> {
+  const res = await fetch('/api/students/approve', {
+    method: 'POST',
+    headers: await getAuthHeaders(idToken),
+    body: JSON.stringify({ studentUid })
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    return { success: false, error: data.error || 'Failed to approve student account atomically.' };
+  }
+  return {
+    success: true,
+    permanentStudentId: data.permanentStudentId,
+    alreadyAssigned: Boolean(data.alreadyAssigned)
+  };
+}
+
+export async function updateServerBackupJobStatus(
+  params: {
+    jobId: string;
+    status: 'COMPLETED' | 'FAILED';
+    retryCount?: number;
+    spreadsheetId?: string;
+    spreadsheetUrl?: string;
+    tabsWritten?: string[];
+    errorMessage?: string;
+  },
+  idToken?: string
+): Promise<{ success: boolean; error?: string }> {
+  const res = await fetch('/api/fees/backup/status', {
+    method: 'POST',
+    headers: await getAuthHeaders(idToken),
+    body: JSON.stringify(params)
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    return { success: false, error: data.error || 'Failed to update backup job status.' };
+  }
+  return { success: true };
+}

@@ -1,4 +1,5 @@
 import fs from 'fs';
+import http from 'http';
 import { allTestResults, teardownClients, RuntimeTestResult } from './framework';
 import { runPartATests } from './partA_auth';
 import { runPartBTests } from './partB_roleEscalation';
@@ -26,6 +27,25 @@ async function main() {
   console.log('======================================================================\n');
 
   const startTime = Date.now();
+
+  const { createApp } = await import('../../server');
+  const app = await createApp({ skipVite: true, skipOutboxWorker: true });
+  const apiServer = http.createServer(app);
+  await new Promise<void>((resolve) => apiServer.listen(0, '127.0.0.1', resolve));
+  const addr: any = apiServer.address();
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  const origFetch = globalThis.fetch.bind(globalThis);
+  globalThis.fetch = ((input: any, init?: any) => {
+    if (typeof input === 'string') {
+      if (input.startsWith('/api/')) {
+        return origFetch(`${baseUrl}${input}`, init);
+      }
+      if (input.startsWith('http://127.0.0.1:3000/api/')) {
+        return origFetch(input.replace('http://127.0.0.1:3000', baseUrl), init);
+      }
+    }
+    return origFetch(input, init);
+  }) as typeof fetch;
 
   try {
     await runPartATests();
@@ -114,6 +134,9 @@ async function main() {
     console.error('FATAL AUDIT CRASH:', fatal);
     await teardownClients();
     process.exit(1);
+  } finally {
+    globalThis.fetch = origFetch;
+    await new Promise<void>((resolve) => apiServer.close(() => resolve()));
   }
 }
 

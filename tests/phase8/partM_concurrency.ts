@@ -52,16 +52,16 @@ export async function runPartMTests(): Promise<void> {
     }
 
     const billResults = await Promise.all(billPromises);
-    const successCount = billResults.filter(r => r.success === true).length;
+    const createdCount = billResults.filter(r => r.success === true && !r.skipped).length;
     const skippedOrFailedCount = billResults.filter(r => r.skipped === true || r.error).length;
 
     const billsInDb = await adminDb.collection('remitBills')
       .where('studentId', '==', student.uid)
       .where('academicYear', '==', academicYear)
-      .where('month', '==', 'Jestha')
+      .where('coveredMonths', 'array-contains', 'Jestha')
       .get();
 
-    const passed = billsInDb.docs.length === 1 && successCount === 1;
+    const passed = billsInDb.docs.length === 1 && createdCount === 1 && skippedOrFailedCount === 19;
     recordTest({
       id: 'CONC-01',
       category: 'CONCURRENCY DEFENSE',
@@ -70,7 +70,7 @@ export async function runPartMTests(): Promise<void> {
       input: { concurrencyCount: 20, month: 'Jestha', studentId: student.uid },
       operation: 'High-concurrency race condition attack on billing locks',
       expected: 'Exactly 1 bill created in Firestore; 19 rejected/skipped by month lock',
-      actual: `Bills in Firestore: ${billsInDb.docs.length}, Successful promises: ${successCount}, Skipped: ${skippedOrFailedCount}`,
+      actual: `Bills in Firestore: ${billsInDb.docs.length}, Created promises: ${createdCount}, Skipped: ${skippedOrFailedCount}`,
       difference: passed ? 'None (Matched)' : 'Duplicate bills created (RACE CONDITION DEFECT)',
       status: passed ? 'PASS-RUNTIME' : 'FAIL',
       rawOutput: `BillsCount: ${billsInDb.docs.length}`,

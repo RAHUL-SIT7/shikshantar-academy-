@@ -276,6 +276,7 @@ async function runPhase4Audit() {
         netPayable: 5000,
         cashTendered: 5000,
         cashCollection: 5000,
+        existingAdvanceConsumed: 0,
         amountApplied: 5000,
         remainingOutstanding: 0,
         excessAmount: 0,

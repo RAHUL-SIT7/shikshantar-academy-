@@ -12,8 +12,11 @@ import {
   RotateCw,
   Check
 } from 'lucide-react';
-import { auth, db } from '../firebase';
+import { auth, db, firebaseConfig } from '../firebase';
 import { 
+  GoogleAuthProvider,
+  browserPopupRedirectResolver,
+  signInWithPopup,
   signInWithEmailAndPassword, 
   sendPasswordResetEmail,
   confirmPasswordReset,
@@ -64,6 +67,7 @@ export default function Login({ setIsAuthenticated }: { setIsAuthenticated?: (va
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
   const [loading, setLoading] = useState(false);
+  const [stagingGoogleLoading, setStagingGoogleLoading] = useState(false);
   const [isSigningInRedirect, setIsSigningInRedirect] = useState(false);
   
   // Server-verified Cloudflare Turnstile token + reset keys
@@ -455,6 +459,88 @@ export default function Login({ setIsAuthenticated }: { setIsAuthenticated?: (va
       resetLoginTurnstile();
     } finally {
       setLoading(false);
+    }
+  };
+
+  const isStagingPortalActive = firebaseConfig.projectId !== 'project-4b410c97-a152-49e7-940';
+
+  const handleStagingGoogleSignIn = async () => {
+    if (!isStagingPortalActive || stagingGoogleLoading || loading) return;
+    setError('');
+    setMessage('');
+    setStagingGoogleLoading(true);
+    try {
+      const stagingProvider = new GoogleAuthProvider();
+      stagingProvider.setCustomParameters({ prompt: 'select_account' });
+
+      const result = await Promise.race([
+        signInWithPopup(auth, stagingProvider, browserPopupRedirectResolver),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => {
+            const timeoutErr: any = new Error('Google sign-in popup timed out or was blocked by the browser.');
+            timeoutErr.code = 'auth/popup-timeout';
+            reject(timeoutErr);
+          }, 90000)
+        )
+      ]);
+
+      if (!result?.user) {
+        setError('Google sign-in did not complete.');
+        return;
+      }
+
+      const signedUser = result.user;
+      const isVerifiedOwner =
+        (signedUser.email || '').trim().toLowerCase() === BOOTSTRAP_OWNER_EMAIL &&
+        signedUser.emailVerified === true;
+
+      let hasUserDoc = false;
+      try {
+        const userSnap = await Promise.race([
+          getDoc(doc(db, 'users', signedUser.uid)),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error('Staging profile lookup timed out')), 8000)
+          )
+        ]);
+        hasUserDoc = userSnap.exists();
+      } catch (lookupErr) {
+        if (!isVerifiedOwner) {
+          throw lookupErr;
+        }
+      }
+
+      if (!hasUserDoc && !isVerifiedOwner) {
+        await signOut(auth);
+        setError('Your Google account does not have an active staging profile.');
+        return;
+      }
+
+      try {
+        localStorage.setItem('shikshantar_last_activity', Date.now().toString());
+      } catch {}
+      setIsSigningInRedirect(true);
+      await Promise.race([
+        refreshProfile().catch(() => {}),
+        new Promise((resolve) => setTimeout(resolve, 6000))
+      ]);
+      setIsAuthenticated?.(true);
+      navigate('/');
+    } catch (err: any) {
+      setIsSigningInRedirect(false);
+      const code = String(err?.code || '');
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        setError('Google sign-in popup was closed before completion. Please try again.');
+      } else if (code === 'auth/popup-blocked') {
+        setError('Popup was blocked by your browser. Please allow popups for this site and try again.');
+      } else if (code === 'auth/popup-timeout') {
+        setError('Google sign-in timed out. Please allow popups, ensure you are not blocking third-party auth popups, and try again.');
+      } else if (code === 'auth/unauthorized-domain') {
+        setError(`This domain (${window.location.hostname}) is not authorized in staging Firebase Auth.`);
+      } else {
+        setError(err?.message || 'Staging Google sign-in failed.');
+      }
+    } finally {
+      setStagingGoogleLoading(false);
     }
   };
 
@@ -887,7 +973,7 @@ export default function Login({ setIsAuthenticated }: { setIsAuthenticated?: (va
                 {/* SIGN IN TO PORTAL BUTTON */}
                 <button
                   type="submit"
-                  disabled={loading || lockRemainingSeconds > 0}
+                  disabled={loading || stagingGoogleLoading || lockRemainingSeconds > 0}
                   aria-busy={loading}
                   data-btn-variant="primary"
                   className="erp-btn erp-btn-primary w-full mt-2 py-3.5 px-6 rounded-2xl font-black text-sm tracking-wider uppercase flex items-center justify-center gap-2.5 relative overflow-hidden"
@@ -898,6 +984,25 @@ export default function Login({ setIsAuthenticated }: { setIsAuthenticated?: (va
                       : (loading ? 'AUTHENTICATING...' : 'SIGN IN TO PORTAL')}
                   </span>
                 </button>
+
+                {/* STAGING-ONLY GOOGLE SIGN-IN (Never rendered in production) */}
+                {isStagingPortalActive && (
+                  <button
+                    type="button"
+                    onClick={handleStagingGoogleSignIn}
+                    disabled={loading || stagingGoogleLoading}
+                    aria-busy={stagingGoogleLoading}
+                    className="w-full py-3.5 px-6 rounded-2xl bg-white hover:bg-slate-50 border border-slate-300 text-slate-800 text-xs sm:text-sm font-black uppercase tracking-wider flex items-center justify-center gap-3 shadow-sm transition cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+                  >
+                    <svg className="w-4 h-4 shrink-0" viewBox="0 0 48 48" aria-hidden="true">
+                      <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z" />
+                      <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z" />
+                      <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z" />
+                      <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z" />
+                    </svg>
+                    <span>{stagingGoogleLoading ? 'SIGNING IN WITH GOOGLE...' : 'Sign in with Google (Staging)'}</span>
+                  </button>
+                )}
 
                 {/* CONTINUE AS GUEST USER BUTTON */}
                 <button

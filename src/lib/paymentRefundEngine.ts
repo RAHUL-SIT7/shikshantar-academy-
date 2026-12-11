@@ -33,6 +33,15 @@ import { sanitizeForFirestore } from './firestoreSanitize';
 import { formatBSDate } from './nepaliDate';
 import { getAuthoritativeActor, recordLedgerAuditLog } from './auditLogger';
 
+import {
+  computeMultiBillReversals,
+  computeMultiFeeReversals,
+  computeTransactionNetCash,
+  type BillReversalAllocation,
+  type FeeReversalAllocation,
+  type ReversalTxRecord
+} from '../../api/_lib/feeReversalAllocator';
+
 export interface ProcessRefundParams {
   transactionId: string;
   adminName: string;
@@ -55,6 +64,8 @@ export interface ProcessRefundResult {
   feesRestoredCount: number;
   advancesCancelledAmount: number;
   advancesRestoredAmount: number;
+  billAllocations?: BillReversalAllocation[];
+  feeAllocations?: FeeReversalAllocation[];
 }
 
 export interface DeleteTransactionParams {
@@ -72,6 +83,9 @@ export interface DeleteTransactionResult {
 }
 
 /**
+ * @deprecated Client-SDK financial refund writer for test/customDb compatibility only.
+ * Browser execution is blocked unless `customDb` is provided; production UI must use `POST /api/fees/refunds/execute`.
+ *
  * Executes a full financial refund for a payment or multi-bill payment group.
  * Preserves the original transaction vouchers with status = 'REFUNDED',
  * generates a formal refund_records entry, posts an Expense outflow in cash_ledger,
@@ -79,6 +93,11 @@ export interface DeleteTransactionResult {
  * and writes an audit log inside the same Firestore runTransaction.
  */
 export async function processPaymentRefund(params: ProcessRefundParams): Promise<ProcessRefundResult> {
+  if (typeof window !== 'undefined' && !params.customDb) {
+    throw new Error(
+      'CLIENT_REFUND_BLOCKED: Direct browser client-SDK refunds are prohibited. Use executeServerRefund (/api/fees/refunds/execute) with a bound Primary Admin approval token.'
+    );
+  }
   const firestore = params.customDb || db;
   const targetTxRef = doc(firestore, 'transactions', params.transactionId);
 
@@ -163,12 +182,32 @@ export async function processPaymentRefund(params: ProcessRefundParams): Promise
     if (tx.remitBillId) {
       remitDocRefs.set(tx.remitBillId, doc(firestore, 'remitBills', tx.remitBillId));
     }
+    if (Array.isArray(tx.billAllocations)) {
+      tx.billAllocations.forEach((ba: any) => {
+        const bId = String(ba?.remitBillId || ba?.billId || '').trim();
+        if (bId) remitDocRefs.set(bId, doc(firestore, 'remitBills', bId));
+      });
+    }
+    if (Array.isArray(tx.allocations)) {
+      tx.allocations.forEach((alloc: any) => {
+        const bId = String(alloc?.remitBillId || alloc?.billId || '').trim();
+        if (bId) remitDocRefs.set(bId, doc(firestore, 'remitBills', bId));
+      });
+    }
     const rNo = tx.receipt || tx.receiptNo;
     if (rNo) {
       const remitQ = query(collection(firestore, 'remitBills'), where('transactionId', '==', rNo));
       const remitSnap = await getDocs(remitQ);
       remitSnap.forEach(d => remitDocRefs.set(d.id, d.ref));
     }
+    const remitByTxIdQ = query(collection(firestore, 'remitBills'), where('transactionId', '==', tx.id || params.transactionId));
+    const remitByTxIdSnap = await getDocs(remitByTxIdQ);
+    remitByTxIdSnap.forEach(d => remitDocRefs.set(d.id, d.ref));
+  }
+  for (const txId of allTxIds) {
+    const remitByTxIdQ = query(collection(firestore, 'remitBills'), where('transactionId', '==', txId));
+    const remitByTxIdSnap = await getDocs(remitByTxIdQ);
+    remitByTxIdSnap.forEach(d => remitDocRefs.set(d.id, d.ref));
   }
 
   // 5. Discover all advances CREATED by this payment (to be cancelled/refunded)
@@ -326,10 +365,12 @@ export async function processPaymentRefund(params: ProcessRefundParams): Promise
     // WRITE PHASE: Atomic updates across all entities
     // ----------------------------------------------------
     let totalCashToRefund = 0;
+    const reversalTxInputs: ReversalTxRecord[] = [];
 
     // 1. Update all transactions in the group to REFUNDED
     for (const [txId, txData] of readTxMap.entries()) {
-      totalCashToRefund += Number(txData.amount || 0);
+      totalCashToRefund += computeTransactionNetCash(txData);
+      reversalTxInputs.push({ id: txId, ...txData });
       const ref = doc(firestore, 'transactions', txId);
       t.update(ref, sanitizeForFirestore({
         status: 'REFUNDED',
@@ -341,112 +382,71 @@ export async function processPaymentRefund(params: ProcessRefundParams): Promise
       }));
     }
 
-    // 2. Proportional Fee Reversion (Reverse ONLY allocations belonging to this refunded transaction group)
+    // 2. Pool-Bounded Multi-Fee Reversion
+    const feeReversalPlan = computeMultiFeeReversals({
+      transactions: reversalTxInputs,
+      fees: Array.from(readFeeMap.entries()).map(([id, data]) => ({ id, ...data }))
+    });
     let feesRestoredCount = 0;
-    for (const [feeId, feeData] of readFeeMap.entries()) {
-      const ref = feeDocRefs.get(feeId);
-      if (ref) {
-        feesRestoredCount++;
-        // Calculate exact allocation applied to this fee by the refunded transactions
-        let allocatedAmountToReverse = 0;
-        for (const [txId, txData] of readTxMap.entries()) {
-          if (txData.allocations && Array.isArray(txData.allocations)) {
-            txData.allocations.forEach((alloc: any) => {
-              if (alloc.feeId === feeId || alloc.id === feeId) {
-                // BUG-FEE-007 FIX: Read allocatedAmount (canonical field from cashPaymentEngine) with legacy amount fallback
-                allocatedAmountToReverse += Number(alloc.allocatedAmount ?? alloc.amount ?? 0);
-              }
-            });
-          } else if (feeData.transactionId === txId || feeData.receiptNo === txData.receipt || feeData.receiptNo === txData.receiptNo) {
-            allocatedAmountToReverse += Number(feeData.paidAmount || txData.amountApplied || txData.amount || 0);
-          }
-        }
-        if (allocatedAmountToReverse === 0 && (feeData.transactionId || feeData.receiptNo)) {
-          allocatedAmountToReverse = Number(feeData.paidAmount || 0);
-        }
+    for (const feeAlloc of feeReversalPlan.allocations) {
+      if (feeAlloc.reversedAmount <= 0) continue;
+      const ref = feeDocRefs.get(feeAlloc.feeId);
+      if (!ref) continue;
+      feesRestoredCount++;
 
-        const prevPaid = Number(feeData.paidAmount || 0);
-        const newPaid = Math.max(0, prevPaid - allocatedAmountToReverse);
-        const totalFee = Number(feeData.totalFee || feeData.amount || 0);
-        const newDue = Math.max(0, totalFee - newPaid);
-        const newStatus = newPaid === 0 ? 'due' : (newPaid >= totalFee ? 'paid' : 'partial');
-
-        if (newPaid === 0) {
-          t.update(ref, sanitizeForFirestore({
-            status: 'due',
-            paidAmount: 0,
-            dueAmount: totalFee,
-            paidAt: deleteField(),
-            receiptNo: deleteField(),
-            transactionId: deleteField(),
-            paymentMethod: deleteField(),
-            collectorId: deleteField(),
-            collectorName: deleteField(),
-            refundedAt: serverTimestamp(),
-            refundReason: params.reason
-          }));
-        } else {
-          t.update(ref, sanitizeForFirestore({
-            status: newStatus,
-            paidAmount: newPaid,
-            dueAmount: newDue,
-            refundedAt: serverTimestamp(),
-            refundReason: params.reason
-          }));
-        }
+      if (feeAlloc.nextPaid === 0) {
+        t.update(ref, sanitizeForFirestore({
+          status: 'due',
+          paidAmount: 0,
+          dueAmount: feeAlloc.totalFee,
+          paidAt: deleteField(),
+          receiptNo: deleteField(),
+          transactionId: deleteField(),
+          paymentMethod: deleteField(),
+          collectorId: deleteField(),
+          collectorName: deleteField(),
+          refundedAt: serverTimestamp(),
+          refundReason: params.reason
+        }));
+      } else {
+        t.update(ref, sanitizeForFirestore({
+          status: feeAlloc.nextStatus,
+          paidAmount: feeAlloc.nextPaid,
+          dueAmount: feeAlloc.nextDue,
+          refundedAt: serverTimestamp(),
+          refundReason: params.reason
+        }));
       }
     }
 
-    // 3. Proportional Remit Bill Reversion (Reverse ONLY allocations belonging to this refunded transaction group)
+    // 3. Pool-Bounded Multi-Bill Remit Bill Reversion
+    const billReversalPlan = computeMultiBillReversals({
+      transactions: reversalTxInputs,
+      bills: Array.from(readRemitMap.entries()).map(([id, data]) => ({ id, ...data })),
+      reversalStatus: 'REFUNDED'
+    });
     let billsRestoredCount = 0;
-    for (const [billId, billData] of readRemitMap.entries()) {
-      const ref = remitDocRefs.get(billId);
-      if (ref) {
-        billsRestoredCount++;
-        let allocatedBillAmountToReverse = 0;
-        for (const [txId, txData] of readTxMap.entries()) {
-          if (txData.remitBillId === billId) {
-            allocatedBillAmountToReverse += Number(txData.amountApplied || txData.amount || 0);
-          } else if (txData.allocations && Array.isArray(txData.allocations)) {
-            txData.allocations.forEach((alloc: any) => {
-              if (alloc.remitBillId === billId || alloc.billId === billId) {
-                allocatedBillAmountToReverse += Number(alloc.amount || 0);
-              }
-            });
-          } else if (billData.transactionId === txId || billData.transactionId === txData.receipt || billData.transactionId === txData.receiptNo) {
-            allocatedBillAmountToReverse += Number(billData.paidAmount || txData.amountApplied || txData.amount || 0);
-          }
-        }
-        if (allocatedBillAmountToReverse === 0 && billData.transactionId) {
-          allocatedBillAmountToReverse = Number(billData.paidAmount || 0);
-        }
+    for (const billAlloc of billReversalPlan.allocations) {
+      if (billAlloc.reversedAmount <= 0) continue;
+      const ref = remitDocRefs.get(billAlloc.billId);
+      if (!ref) continue;
+      billsRestoredCount++;
 
-        const prevBillPaid = Number(billData.paidAmount || 0);
-        const newBillPaid = Math.max(0, prevBillPaid - allocatedBillAmountToReverse);
-        const totalBillAmount = Number(billData.totalAmount || billData.amount || 0);
-        const newBillDue = Math.max(0, totalBillAmount - newBillPaid);
-        const newBillStatus = newBillPaid === 0 ? 'pending' : (newBillPaid >= totalBillAmount ? 'paid' : 'partial');
-
-        if (newBillPaid === 0) {
-          t.update(ref, sanitizeForFirestore({
-            status: 'pending',
-            paidAmount: 0,
-            dueAmount: totalBillAmount,
-            paidAt: deleteField(),
-            transactionId: deleteField(),
-            updatedAt: serverTimestamp(),
-            refundedAt: serverTimestamp()
-          }));
-        } else {
-          t.update(ref, sanitizeForFirestore({
-            status: newBillStatus,
-            paidAmount: newBillPaid,
-            dueAmount: newBillDue,
-            updatedAt: serverTimestamp(),
-            refundedAt: serverTimestamp()
-          }));
-        }
+      const updateFields: Record<string, any> = {
+        status: billAlloc.nextStatus,
+        paidAmount: billAlloc.nextPaid,
+        dueAmount: billAlloc.nextDue,
+        updatedAt: serverTimestamp(),
+        refundedAt: serverTimestamp()
+      };
+      if (billAlloc.updatedPaymentAllocations !== undefined) {
+        updateFields.paymentAllocations = billAlloc.updatedPaymentAllocations;
       }
+      if (billAlloc.nextPaid === 0) {
+        updateFields.paidAt = deleteField();
+        updateFields.transactionId = deleteField();
+      }
+      t.update(ref, sanitizeForFirestore(updateFields));
     }
 
     // 4. Cancel/Refund created advances
@@ -487,6 +487,10 @@ export async function processPaymentRefund(params: ProcessRefundParams): Promise
     const resolvedPaymentGroup = paymentGroupId || `PAY_${params.transactionId}`;
     const now = new Date();
     const bsDate = formatBSDate(now);
+    const billAllocationSummary = billReversalPlan.allocations
+      .filter((a) => a.reversedAmount > 0)
+      .map(({ updatedPaymentAllocations: _upa, ...rest }) => rest);
+    const feeAllocationSummary = feeReversalPlan.allocations.filter((a) => a.reversedAmount > 0);
 
     // 7. Create official refund_records document
     const refundDocData = {
@@ -494,7 +498,7 @@ export async function processPaymentRefund(params: ProcessRefundParams): Promise
       studentId: primaryStudentId || '',
       studentName: targetTx.studentName || 'Student',
       class: targetTx.class || '-',
-      amount: totalCashToRefund,
+      amount: Math.round(totalCashToRefund),
       sourceTransactionId: params.transactionId,
       transactionIds: allTxIds,
       paymentGroupId: resolvedPaymentGroup,
@@ -504,6 +508,10 @@ export async function processPaymentRefund(params: ProcessRefundParams): Promise
       approvedBy: params.adminName,
       adminEmail: params.adminEmail,
       reason: params.reason || 'Administrative refund processed with password verification',
+      billAllocations: billAllocationSummary,
+      feeAllocations: feeAllocationSummary,
+      totalBillsReversed: billReversalPlan.totalBillsReversed,
+      totalFeesReversed: feeReversalPlan.totalFeesReversed,
       dateBS: bsDate,
       timestamp: serverTimestamp()
     };
@@ -564,6 +572,10 @@ export async function processPaymentRefund(params: ProcessRefundParams): Promise
         cashExpenseId: cashExpenseRef.id,
         feesRestoredCount,
         billsRestoredCount,
+        totalBillsReversed: billReversalPlan.totalBillsReversed,
+        totalFeesReversed: feeReversalPlan.totalFeesReversed,
+        billAllocations: billAllocationSummary,
+        feeAllocations: feeAllocationSummary,
         advancesCancelledAmount: totalAdvanceCreatedToReverse,
         advancesRestoredAmount: totalAdvanceConsumedToRestore
       },
@@ -585,7 +597,9 @@ export async function processPaymentRefund(params: ProcessRefundParams): Promise
       billsRestoredCount,
       feesRestoredCount,
       advancesCancelledAmount: totalAdvanceCreatedToReverse,
-      advancesRestoredAmount: totalAdvanceConsumedToRestore
+      advancesRestoredAmount: totalAdvanceConsumedToRestore,
+      billAllocations: billAllocationSummary,
+      feeAllocations: feeAllocationSummary
     };
   });
 
@@ -609,11 +623,19 @@ export async function processPaymentRefund(params: ProcessRefundParams): Promise
 }
 
 /**
+ * @deprecated Legacy Client-SDK test fixture cleanup helper (test/customDb compatibility only).
+ * Browser execution is blocked unless `customDb` is provided.
+ *
  * Validates and executes safe system transaction deletion.
  * STRICT FINANCIAL RULE: Real institutional financial transactions can NEVER be physically deleted.
  * Physical deletion is only permitted for test/sandbox fixtures to maintain audit compliance.
  */
 export async function deleteSystemTransactionSafe(params: DeleteTransactionParams): Promise<DeleteTransactionResult> {
+  if (typeof window !== 'undefined' && !params.customDb) {
+    throw new Error(
+      'CLIENT_TX_DELETE_BLOCKED: Direct browser client-SDK transaction deletion is prohibited.'
+    );
+  }
   const firestore = params.customDb || db;
   const txRef = doc(firestore, 'transactions', params.transactionId);
   const purgeAuditOpId = `OP_TEST_PURGE_${params.transactionId}_${Date.now()}`;

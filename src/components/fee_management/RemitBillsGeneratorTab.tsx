@@ -4,7 +4,7 @@ import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { auth, db, handleFirestoreError, OperationType } from '../../firebase';
 import { onAuthStateChanged } from 'firebase/auth';
-import { collection, doc, writeBatch, serverTimestamp, onSnapshot, query, where, getDoc, setDoc, getDocs, deleteField } from 'firebase/firestore';
+import { collection, doc, serverTimestamp, onSnapshot, query, where, getDoc, getDocs, deleteField } from 'firebase/firestore';
 import { 
   Search, 
   Loader2, 
@@ -37,6 +37,8 @@ import { formatBSDate, getBSYearMonthDate } from '../../lib/nepaliDate';
 import { formatRemitBillItems } from '../../lib/remitBillUtils';
 import { escapeHtml } from '../../lib/htmlSanitize';
 import { recordLedgerAuditLog } from '../../lib/auditLogger';
+import { executeServerConcessionApply, executeServerVoidRemitBills } from '../../lib/feePolicyEngine';
+import { useUnsavedWork, useUnsavedWorkContext } from '../../contexts/UnsavedWorkContext';
 const logoImage = "/logo.png";
 import {
   NEPALI_MONTH_SEQUENCE,
@@ -58,14 +60,13 @@ import {
 } from '../../lib/nepaliBillingCoverage';
 import {
   verifyRequestedMonthsInFirestore,
-  attachBillItemsToBatch,
   FirestoreBillingVerificationResult,
   BillItem
 } from '../../lib/firestoreBillVerification';
-import { generateSingleStudentBillTransactionally, releaseBillUniquenessLocks } from '../../lib/atomicBillingTransactionEngine';
+import { generateSingleStudentBillTransactionally } from '../../lib/atomicBillingTransactionEngine';
 import { executeCashFeePayment, parseMonthsFromBillingPeriod } from '../../lib/cashPaymentEngine';
 import { sanitizeForFirestore, validateRemitBillPayload } from '../../lib/firestoreSanitize';
-import { allocateBatchDocumentNumbers, allocateNextDocumentNumber } from '../../lib/documentNumberingEngine';
+import { allocateNextDocumentNumber } from '../../lib/documentNumberingEngine';
 import { getLatestFeeStructureVersion } from '../../lib/feeStructureVersioningEngine';
 import { listPhysicalRegistersForYear } from '../../lib/physicalRegisterEngine';
 import { evaluateStudentMonthApplicability } from '../../lib/feeApplicabilityEngine';
@@ -74,6 +75,7 @@ import AcademicYearBillingMatrix from './AcademicYearBillingMatrix';
 import BillingCoveragePreview from './BillingCoveragePreview';
 import VoidRemitBillModal from './VoidRemitBillModal';
 import AuthorizedOverrideModal from './AuthorizedOverrideModal';
+import PrimaryAdminApprovalModal from './PrimaryAdminApprovalModal';
 import { BillingCoverageReconciliationModal } from './BillingCoverageReconciliationModal';
 
 const MONTHS = ['Baisakh', 'Jestha', 'Ashadh', 'Shrawan', 'Bhadra', 'Ashwin', 'Kartik', 'Mangsir', 'Poush', 'Magh', 'Falgun', 'Chaitra'];
@@ -230,6 +232,21 @@ export default function RemitBillsGeneratorTab({
   const [editingScholarshipDesc, setEditingScholarshipDesc] = useState<string>('');
   const [savingScholarship, setSavingScholarship] = useState(false);
 
+  // Server-authoritative bill void Primary Admin approval modal state (Step 5 / NEW-02)
+  const [billVoidApproval, setBillVoidApproval] = useState<{
+    billIds: string[];
+    targetId: string;
+    studentId: string;
+    studentName: string;
+    amount: number;
+    reason: string;
+    idempotencyKey: string;
+    isBulk: boolean;
+    closedDay: boolean;
+    dateBS?: string;
+    billLabel: string;
+  } | null>(null);
+
   // Sync scholarship states with selected student
   useEffect(() => {
     if (selectedStudentId) {
@@ -246,33 +263,28 @@ export default function RemitBillsGeneratorTab({
     }
   }, [selectedStudentId, selectedClass, students]);
 
-  // Dynamic logged-in Administrator / Accountant identity
-  const [adminName, setAdminName] = useState<string>('Rahul Sah (Accountant)');
+  // Dynamic logged-in Administrator identity
+  const [adminName, setAdminName] = useState<string>('Administrator (Admin)');
 
   const formatIssuedBy = (name?: string): string => {
     if (!name || name.trim() === '' || name.toLowerCase() === 'counter desk' || name.toLowerCase() === 'administrator') {
-      return adminName || 'Rahul Sah (Accountant)';
+      return adminName || 'Administrator (Admin)';
     }
     const trimmed = name.trim();
-    // If it already contains a parenthesized title like "(Accountant)" or "(Admin)", keep it
     if (/\([A-Za-z\s]+\)$/.test(trimmed)) {
-      return trimmed;
-    }
-    // Clean up casing and append (Accountant) as standard desk designation
-    if (trimmed.toLowerCase() === 'rahul sah' || trimmed.toLowerCase() === 'rahul') {
-      return 'Rahul Sah (Accountant)';
+      return trimmed.replace(/\(Accountant\)$/i, '(Admin)');
     }
     const capitalized = trimmed
       .split(' ')
       .map(s => s.charAt(0).toUpperCase() + s.slice(1).toLowerCase())
       .join(' ');
-    return `${capitalized} (Accountant)`;
+    return `${capitalized} (Admin)`;
   };
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
       if (!user) {
-        setAdminName('Rahul Sah (Accountant)');
+        setAdminName('Administrator (Admin)');
         return;
       }
       try {
@@ -280,7 +292,7 @@ export default function RemitBillsGeneratorTab({
         if (userDoc.exists()) {
           const uData = userDoc.data();
           const rawName = uData.fullName || uData.name || user.displayName || '';
-          const designation = uData.designation || uData.position || (uData.role === 'admin' ? 'Accountant' : (uData.role ? uData.role.charAt(0).toUpperCase() + uData.role.slice(1) : 'Accountant'));
+          const designation = uData.designation || uData.position || (uData.role === 'admin' ? 'Admin' : (uData.role ? uData.role.charAt(0).toUpperCase() + uData.role.slice(1) : 'Admin'));
           
           if (rawName && rawName.trim() && rawName !== 'User') {
             const cleanName = rawName
@@ -309,8 +321,8 @@ export default function RemitBillsGeneratorTab({
           .map(s => s.charAt(0).toUpperCase() + s.slice(1).toLowerCase())
           .join(' ');
       }
-      if (!baseName) baseName = 'Rahul Sah';
-      setAdminName(`${baseName} (Accountant)`);
+      if (!baseName) baseName = 'Administrator';
+      setAdminName(`${baseName} (Admin)`);
     });
     return () => unsubscribe();
   }, []);
@@ -319,20 +331,23 @@ export default function RemitBillsGeneratorTab({
     if (!selectedStudentId) return;
     setSavingScholarship(true);
     try {
-      const studentRef = doc(db, 'users', selectedStudentId);
-      await setDoc(studentRef, {
-        scholarshipStatus: editingScholarshipStatus,
-        scholarshipAmount: Number(editingScholarshipAmount) || 0,
-        scholarshipDescription: editingScholarshipDesc
-      }, { merge: true });
-      
+      const amt = Math.max(0, Math.round(Number(editingScholarshipAmount) || 0));
+      const res = await executeServerConcessionApply({
+        studentUid: selectedStudentId,
+        scholarshipStatus: editingScholarshipStatus === 'Provided' && amt > 0 ? 'Provided' : 'Not Provided',
+        scholarshipAmount: amt,
+        scholarshipReason: editingScholarshipDesc
+      });
+      if (!res.success) {
+        throw new Error(res.error || 'Scholarship requires Primary Admin approval or failed validation. Manage above-threshold scholarships from the Scholarship tab.');
+      }
       if (onRefresh) {
         onRefresh();
       }
-      alert('Student scholarship configuration saved successfully!');
+      setSuccessMsg('Student scholarship configuration saved successfully!');
     } catch (error: any) {
       console.error("Failed to update scholarship:", error);
-      alert('Failed to save scholarship: ' + (error.message || error));
+      setErrorMsg(error?.message || 'Failed to save scholarship.');
     } finally {
       setSavingScholarship(false);
     }
@@ -402,6 +417,8 @@ export default function RemitBillsGeneratorTab({
   const [generating, setGenerating] = useState(false);
   const [forceGenerate, setForceGenerate] = useState(false);
 
+  const { confirmLeaveIfDirty } = useUnsavedWorkContext();
+
   // Exception and student exclusion management for bulk bill generation
   const [excludedStudentIds, setExcludedStudentIds] = useState<string[]>([]);
   const [showExceptionManager, setShowExceptionManager] = useState(false);
@@ -410,6 +427,87 @@ export default function RemitBillsGeneratorTab({
   useEffect(() => {
     setExcludedStudentIds([]);
   }, [selectedClass]);
+
+  const hasUnsavedGenerateFormWork =
+    activeSubTab === 'generate' &&
+    (generating ||
+      savingScholarship ||
+      Boolean(selectedClass) ||
+      Boolean(selectedStudentId) ||
+      Boolean(startMonth) ||
+      Boolean(endMonth) ||
+      Boolean(reissueContext) ||
+      excludedStudentIds.length > 0 ||
+      showExceptionManager ||
+      includeAnnual ||
+      includeAdmission ||
+      includeExam ||
+      customChargesList.length > 0 ||
+      Boolean(newCustomChargeName.trim()) ||
+      Boolean(newCustomChargeAmount.trim()));
+
+  const hasUnsavedListWork =
+    processingPayment ||
+    bulkDeleting ||
+    Boolean(payingBill) ||
+    Boolean(voidingBill) ||
+    Boolean(billToDelete) ||
+    showBulkDeleteConfirm ||
+    selectedBillIds.length > 0 ||
+    Boolean(cashReceived.trim()) ||
+    Boolean(paymentRemarks.trim());
+
+  const hasUnsavedRemitWork = hasUnsavedGenerateFormWork || hasUnsavedListWork;
+
+  useUnsavedWork(
+    'remit-bills-generator',
+    hasUnsavedRemitWork,
+    activeSubTab === 'generate' ? 'Remit Bill Generator' : 'Manage Distributed Bills'
+  );
+
+  const resetGenerateDraft = () => {
+    setSelectedClass('');
+    setSelectedStudentId('');
+    setStartMonth('');
+    setEndMonth('');
+    setPeriodText('');
+    setCustomChargesList([]);
+    setNewCustomChargeName('');
+    setNewCustomChargeAmount('');
+    setExcludedStudentIds([]);
+    setShowExceptionManager(false);
+    setIncludeAnnual(false);
+    setIncludeAdmission(false);
+    setIncludeExam(false);
+    setReissueContext(null);
+    setForceGenerate(false);
+  };
+
+  const handleSubTabSwitch = async (
+    nextSubTab: 'generate' | 'list' | 'matrix',
+    options?: { targetFilterClass?: string; skipGuard?: boolean }
+  ) => {
+    if (nextSubTab === activeSubTab) return;
+    if (!options?.skipGuard && hasUnsavedRemitWork) {
+      const allowed = await confirmLeaveIfDirty(
+        activeSubTab === 'generate' ? 'Generate Remit Bills' : 'Manage Distributed Bills'
+      );
+      if (!allowed) return;
+      if (activeSubTab === 'generate') {
+        resetGenerateDraft();
+      } else if (activeSubTab === 'list') {
+        setSelectedBillIds([]);
+        setPayingBill(null);
+        setVoidingBill(null);
+        setBillToDelete(null);
+        setShowBulkDeleteConfirm(false);
+      }
+    }
+    if (options?.targetFilterClass !== undefined) {
+      setFilterClass(options.targetFilterClass);
+    }
+    setActiveSubTab(nextSubTab);
+  };
 
   const [feeStructure, setFeeStructure] = useState<any>(null);
 
@@ -1172,7 +1270,7 @@ export default function RemitBillsGeneratorTab({
       const found = students.find(s => s.id === selectedStudentId);
       if (found) selectedStudents = [found];
     } else {
-      // Exclude students manually unselected/excluded by the accountant
+      // Exclude students manually unselected/excluded by the admin
       selectedStudents = targetClassStudents.filter(s => !excludedStudentIds.includes(s.id));
     }
 
@@ -1223,7 +1321,6 @@ export default function RemitBillsGeneratorTab({
     }
 
     try {
-      const batch = writeBatch(db);
       const currentBS = formatBSDate(new Date());
       const creatorName = formatIssuedBy(adminName);
       
@@ -1461,11 +1558,10 @@ export default function RemitBillsGeneratorTab({
         }
 
         setSuccessMsg(notice);
-        // Reset custom lists, reissueContext & subtab
-        setCustomChargesList([]);
-        setReissueContext(null);
-        setExcludedStudentIds([]);
-        setFilterClass(selectedClass);
+        // Reset generator draft state, reissueContext & switch to list subtab
+        const generatedClass = selectedClass;
+        resetGenerateDraft();
+        setFilterClass(generatedClass);
         setActiveSubTab('list');
         onRefresh();
       } else {
@@ -1485,6 +1581,14 @@ export default function RemitBillsGeneratorTab({
     }
   };
 
+  const [postClosingRemitApproval, setPostClosingRemitApproval] = useState<{
+    receiptNo: string;
+    studentId: string;
+    studentName: string;
+    amount: number;
+    billNo: string;
+  } | null>(null);
+
   // Process receipt / pay guardian bill cash deposit with canonical atomic payment engine
   const handlePayRemitBill = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
@@ -1495,12 +1599,13 @@ export default function RemitBillsGeneratorTab({
     setSuccessMsg('');
 
     const paidCash = Number(cashReceived || 0);
-    if (paidCash <= 0) {
-      setErrorMsg('Please enter a valid cash received amount greater than 0.');
+    if (!Number.isInteger(paidCash) || paidCash <= 0) {
+      setErrorMsg('Please enter a valid whole-integer NPR cash received amount greater than 0.');
       setProcessingPayment(false);
       return;
     }
 
+    let allocatedReceiptForAttempt = '';
     try {
       const targetStudent = students.find(s => s.id === payingBill.studentId) || {
         id: payingBill.studentId,
@@ -1517,6 +1622,7 @@ export default function RemitBillsGeneratorTab({
       const operatorName = formatIssuedBy(adminName);
       const operatorUid = auth.currentUser?.uid || 'system';
       const allocatedReceiptNo = await allocateNextDocumentNumber('RCP', payingBill?.academicYear || currentAcademicYear);
+      allocatedReceiptForAttempt = allocatedReceiptNo;
 
       const executionResult = await executeCashFeePayment({
         receiptNo: allocatedReceiptNo,
@@ -1540,12 +1646,12 @@ export default function RemitBillsGeneratorTab({
           dueAmount: netPayable,
           billingPeriod: payingBill.billingPeriod,
           coveredMonths: payingBill.coveredMonths || (payingBill.billingPeriod ? parseMonthsFromBillingPeriod(payingBill.billingPeriod) : undefined),
-          itemizedCharges: payingBill.itemizedCharges
+          itemizedCharges: payingBill.itemizedCharges,
+          academicYear: payingBill.academicYear || currentAcademicYear
         },
+        academicYear: payingBill.academicYear || currentAcademicYear,
         excessDecision: paidCash > netPayable ? excessDecision : null,
-        accountantRemarks: paymentRemarks || 'Direct Counter Remit Bill Clearance',
-        accountantName: operatorName,
-        accountantUid: operatorUid
+        adminRemarks: paymentRemarks || 'Direct Counter Remit Bill Clearance'
       });
 
       const applied = executionResult.breakdown.amountApplied;
@@ -1562,6 +1668,17 @@ export default function RemitBillsGeneratorTab({
       setIsSignVerified(false);
       onRefresh();
     } catch (err: any) {
+      const rawErrMsg = String(err?.message || '');
+      if (rawErrMsg.includes('DAILY_CASH_CLOSED') || rawErrMsg.includes('already CLOSED') || rawErrMsg.includes('POST_CLOSING_PAYMENT')) {
+        setPostClosingRemitApproval({
+          receiptNo: allocatedReceiptForAttempt || `RCP-${payingBill?.academicYear || currentAcademicYear}-${Date.now()}`,
+          studentId: String(payingBill.studentId || ''),
+          studentName: String(payingBill.studentName || 'Student'),
+          amount: Math.round(paidCash),
+          billNo: String(payingBill.billNo || payingBill.id)
+        });
+        return;
+      }
       handleFirestoreError(err, OperationType.WRITE, 'remitBills');
       setErrorMsg(`Payment processing failed: ${err.message || err}`);
     } finally {
@@ -1569,83 +1686,126 @@ export default function RemitBillsGeneratorTab({
     }
   };
 
+  const handleCompletePostClosingRemitPayment = async ({
+    approvalRequestId,
+    approvalToken
+  }: {
+    approvalRequestId: string;
+    approvalToken: string;
+    reason: string;
+  }) => {
+    if (!payingBill || !postClosingRemitApproval) return;
+    const paidCash = postClosingRemitApproval.amount;
+    const allocatedReceiptNo = postClosingRemitApproval.receiptNo;
+    const targetStudent = students.find(s => s.id === payingBill.studentId) || {
+      id: payingBill.studentId,
+      studentId: payingBill.studentId,
+      name: payingBill.studentName,
+      fullName: payingBill.studentName,
+      class: payingBill.class,
+      rollNumber: payingBill.studentRoll || '-'
+    };
+
+    const billTotal = Number(payingBill.totalAmount || 0);
+    const alreadyPaid = Number(payingBill.paidAmount || 0);
+    const netPayable = Math.max(0, billTotal - alreadyPaid);
+    const operatorName = formatIssuedBy(adminName);
+    const operatorUid = auth.currentUser?.uid || 'system';
+
+    const executionResult = await executeCashFeePayment({
+      receiptNo: allocatedReceiptNo,
+      student: targetStudent,
+      cashTendered: paidCash,
+      cashCollection: paidCash,
+      netPayable: netPayable,
+      baseAmount: netPayable,
+      additionalCharges: [],
+      discounts: [],
+      paymentCategory: 'remit_bill_settlement',
+      remarks: paymentRemarks || `Remit Bill Clearance - ${payingBill.billNo} (${payingBill.billingPeriod})`,
+      operatorName,
+      operatorUid,
+      prefilledBillData: {
+        id: payingBill.id,
+        billId: payingBill.billNo || payingBill.id,
+        amount: netPayable,
+        totalAmount: billTotal,
+        paidAmount: alreadyPaid,
+        dueAmount: netPayable,
+        billingPeriod: payingBill.billingPeriod,
+        coveredMonths: payingBill.coveredMonths || (payingBill.billingPeriod ? parseMonthsFromBillingPeriod(payingBill.billingPeriod) : undefined),
+        itemizedCharges: payingBill.itemizedCharges,
+        academicYear: payingBill.academicYear || currentAcademicYear
+      },
+      academicYear: payingBill.academicYear || currentAcademicYear,
+      excessDecision: paidCash > netPayable ? excessDecision : null,
+      adminRemarks: paymentRemarks || 'Direct Counter Remit Bill Clearance',
+      primaryApprovalRequestId: approvalRequestId,
+      primaryApprovalToken: approvalToken
+    });
+
+    const applied = executionResult.breakdown.amountApplied;
+    const excessAdv = executionResult.breakdown.advanceCreated || 0;
+    const changeRet = executionResult.breakdown.changeReturned || 0;
+    let advanceNote = '';
+    if (excessAdv > 0) advanceNote = ` Excess NRs. ${excessAdv.toLocaleString()} credited to student advance balance.`;
+    if (changeRet > 0) advanceNote = ` Excess change of NRs. ${changeRet.toLocaleString()} returned to guardian.`;
+
+    setPostClosingRemitApproval(null);
+    setSuccessMsg(`Guardian cash of NRs. ${paidCash.toLocaleString()} recorded on closed day with Primary Admin authorization! (Applied NRs. ${applied.toLocaleString()}).${advanceNote} Receipt #${executionResult.receiptNo}.`);
+    setPayingBill(null);
+    setCashReceived('');
+    setPaymentRemarks('');
+    setIsSignVerified(false);
+    onRefresh();
+  };
+
   const confirmDeleteBill = async () => {
     if (!billToDelete) return;
+    const targetBill = billToDelete;
+    setErrorMsg('');
+    setSuccessMsg('');
     try {
-      if (billToDelete.transactionId || (billToDelete.paidAmount && billToDelete.paidAmount > 0) || billToDelete.status === 'paid' || billToDelete.status === 'partial') {
+      if (targetBill.transactionId || (targetBill.paidAmount && targetBill.paidAmount > 0) || targetBill.status === 'paid' || targetBill.status === 'partial') {
         setErrorMsg('Financial Integrity Protection: Cannot void or delete a Remit Bill that has recorded payments or transactions. Please process a Payment Refund or Cancel Payment first.');
         setBillToDelete(null);
         return;
       }
 
-      // BUG-FEE-005 FIX: Never hard-delete financial documents. Mark immutable soft-void + release locks.
-      try {
-        await releaseBillUniquenessLocks(db, { ...billToDelete, academicYear: billToDelete.academicYear || currentAcademicYear });
-      } catch (lockErr) {
-        console.warn('Could not release uniqueness locks upon bill void:', lockErr);
-      }
-
-      const bsDate = formatBSDate(new Date());
-      const operatorLabel = formatIssuedBy(adminName) || 'School Administrator';
-      const batch = writeBatch(db);
-      batch.update(doc(db, 'remitBills', billToDelete.id), {
-        status: 'void',
-        voidReason: 'Voided unpaid draft bill from Remit Bills Generator',
-        voidedAt: bsDate,
-        voidedBy: operatorLabel,
-        physicalPostingStatus: 'Correction Required',
-        updatedAt: serverTimestamp()
+      const idempotencyKey = `VOID_SINGLE_${String(targetBill.id).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 32)}_${Date.now()}`;
+      const defaultReason = `Voided unpaid draft bill #${targetBill.billNo || targetBill.id} from Remit Bills Generator`;
+      const res = await executeServerVoidRemitBills({
+        billIds: [targetBill.id],
+        reason: defaultReason,
+        idempotencyKey
       });
 
-      const feeQuery = query(collection(db, 'studentFees'), where('remitBillId', '==', billToDelete.id));
-      const feeSnap = await getDocs(feeQuery);
-      feeSnap.forEach(d => {
-        batch.update(d.ref, {
-          status: 'void',
-          voidReason: 'Voided unpaid draft bill',
-          voidedAt: bsDate,
-          voidedBy: operatorLabel,
-          updatedAt: serverTimestamp()
-        });
-      });
-
-      try {
-        const itemQuery = query(collection(db, 'billItems'), where('remitBillId', '==', billToDelete.id));
-        const itemSnap = await getDocs(itemQuery);
-        itemSnap.forEach(d => {
-          batch.update(d.ref, {
-            status: 'void',
-            voidedAt: bsDate,
-            voidedBy: operatorLabel
+      if (!res.success) {
+        if (res.code === 'PRIMARY_APPROVAL_REQUIRED' || res.code === 'DAILY_CASH_CLOSED') {
+          setBillVoidApproval({
+            billIds: [targetBill.id],
+            targetId: res.suggestedTargetId || targetBill.id,
+            studentId: res.studentId || targetBill.studentId || '',
+            studentName: targetBill.studentName || 'Student',
+            amount: typeof res.totalAmount === 'number' ? res.totalAmount : Math.round(Number(targetBill.totalAmount || 0)),
+            reason: defaultReason,
+            idempotencyKey,
+            isBulk: false,
+            closedDay: res.code === 'DAILY_CASH_CLOSED',
+            dateBS: res.dateBS,
+            billLabel: targetBill.billNo || targetBill.id
           });
-        });
-      } catch {
-        // ignore if billItems not present
+          setBillToDelete(null);
+          return;
+        }
+        setErrorMsg(res.error || 'Failed to void remit bill.');
+        return;
       }
 
-      await batch.commit();
-
-      await recordLedgerAuditLog({
-        actionType: 'BILL_VOIDED',
-        category: 'billing',
-        targetType: 'remitBill',
-        targetId: billToDelete.id,
-        receipt: billToDelete.billNo || billToDelete.id,
-        studentId: billToDelete.studentId || '',
-        studentName: billToDelete.studentName || '',
-        studentClass: billToDelete.class || '-',
-        academicYear: billToDelete.academicYear || currentAcademicYear,
-        previousValue: `Unpaid Bill NPR ${Math.round(Number(billToDelete.totalAmount || 0))}`,
-        newValue: 'VOID (Immutable soft-void; locks released)',
-        reason: 'Voided unpaid draft remit bill from generator list',
-        adminName: operatorLabel
-      });
-
-      setSuccessMsg('Unpaid Remit Bill marked VOID (audit-preserved) and uniqueness locks released.');
+      setSuccessMsg(`Unpaid Remit Bill #${targetBill.billNo || targetBill.id} marked VOID (audit-preserved) and uniqueness locks released.`);
       onRefresh();
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'remitBills');
-      setErrorMsg('Failed to void remit bill.');
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Failed to void remit bill.');
     } finally {
       setBillToDelete(null);
     }
@@ -1667,67 +1827,39 @@ export default function RemitBillsGeneratorTab({
         return;
       }
 
-      const bsDate = formatBSDate(new Date());
-      const operatorLabel = formatIssuedBy(adminName) || 'School Administrator';
-      const batch = writeBatch(db);
-      for (const bill of billsToDeleteObj) {
-        try {
-          await releaseBillUniquenessLocks(db, { ...bill, academicYear: bill.academicYear || currentAcademicYear });
-        } catch (lockErr) {
-          console.warn(`Could not release uniqueness locks for bill ${bill.id}:`, lockErr);
-        }
-
-        // BUG-FEE-005 FIX: Immutable soft-void instead of hard delete
-        batch.update(doc(db, 'remitBills', bill.id), {
-          status: 'void',
-          voidReason: 'Bulk voided unpaid draft remit bills',
-          voidedAt: bsDate,
-          voidedBy: operatorLabel,
-          physicalPostingStatus: 'Correction Required',
-          updatedAt: serverTimestamp()
-        });
-
-        const feeQuery = query(collection(db, 'studentFees'), where('remitBillId', '==', bill.id));
-        const feeSnap = await getDocs(feeQuery);
-        feeSnap.forEach(d => {
-          batch.update(d.ref, {
-            status: 'void',
-            voidReason: 'Bulk voided unpaid draft remit bills',
-            voidedAt: bsDate,
-            voidedBy: operatorLabel,
-            updatedAt: serverTimestamp()
-          });
-        });
-
-        try {
-          const itemQuery = query(collection(db, 'billItems'), where('remitBillId', '==', bill.id));
-          const itemSnap = await getDocs(itemQuery);
-          itemSnap.forEach(d => {
-            batch.update(d.ref, {
-              status: 'void',
-              voidedAt: bsDate,
-              voidedBy: operatorLabel
-            });
-          });
-        } catch {
-          // ignore
-        }
-      }
-
-      await batch.commit();
-
-      await recordLedgerAuditLog({
-        actionType: 'BULK_BILLS_VOIDED',
-        category: 'billing',
-        targetType: 'remitBill',
-        targetId: `BULK_${billsToDeleteObj.length}`,
-        academicYear: currentAcademicYear,
-        newValue: `Voided ${billsToDeleteObj.length} unpaid bills`,
-        reason: `Bulk soft-void of ${billsToDeleteObj.length} unpaid remit bills`,
-        adminName: operatorLabel
+      const billIdsToVoid = billsToDeleteObj.map(b => b.id);
+      const idempotencyKey = `VOID_BULK_${billIdsToVoid.length}_${Date.now()}`;
+      const defaultReason = `Bulk voided ${billIdsToVoid.length} unpaid draft remit bills`;
+      const res = await executeServerVoidRemitBills({
+        billIds: billIdsToVoid,
+        reason: defaultReason,
+        idempotencyKey
       });
 
-      setSuccessMsg(`Successfully marked ${billsToDeleteObj.length} unpaid Remit Bill(s) as VOID (audit-preserved) and released locks.`);
+      if (!res.success) {
+        if (res.code === 'PRIMARY_APPROVAL_REQUIRED' || res.code === 'DAILY_CASH_CLOSED') {
+          const clientTotal = billsToDeleteObj.reduce((acc, b) => acc + Math.round(Number(b.totalAmount || 0)), 0);
+          setBillVoidApproval({
+            billIds: billIdsToVoid,
+            targetId: res.suggestedTargetId || idempotencyKey,
+            studentId: res.studentId || (billIdsToVoid.length === 1 ? (billsToDeleteObj[0]?.studentId || '') : ''),
+            studentName: billIdsToVoid.length === 1 ? (billsToDeleteObj[0]?.studentName || 'Student') : `${billIdsToVoid.length} Selected Remit Bills`,
+            amount: typeof res.totalAmount === 'number' ? res.totalAmount : clientTotal,
+            reason: defaultReason,
+            idempotencyKey,
+            isBulk: billIdsToVoid.length > 1,
+            closedDay: res.code === 'DAILY_CASH_CLOSED',
+            dateBS: res.dateBS,
+            billLabel: `${billIdsToVoid.length} Remit Bill(s)`
+          });
+          setShowBulkDeleteConfirm(false);
+          return;
+        }
+        setErrorMsg(res.error || 'Failed to void selected bills.');
+        return;
+      }
+
+      setSuccessMsg(`Successfully marked ${res.voidedCount || billIdsToVoid.length} unpaid Remit Bill(s) as VOID (audit-preserved) and released locks.`);
       setSelectedBillIds([]);
       onRefresh();
     } catch (err: any) {
@@ -1737,6 +1869,38 @@ export default function RemitBillsGeneratorTab({
       setBulkDeleting(false);
       setShowBulkDeleteConfirm(false);
     }
+  };
+
+  const handleCompleteBillVoidWithApproval = async ({
+    approvalRequestId,
+    approvalToken,
+    reason
+  }: {
+    approvalRequestId: string;
+    approvalToken: string;
+    reason: string;
+  }) => {
+    if (!billVoidApproval) return;
+    const res = await executeServerVoidRemitBills({
+      billIds: billVoidApproval.billIds,
+      reason: reason || billVoidApproval.reason,
+      idempotencyKey: billVoidApproval.idempotencyKey,
+      approvalRequestId,
+      approvalToken
+    });
+    if (!res.success) {
+      throw new Error(res.error || 'Authorized remit bill void failed.');
+    }
+    setSuccessMsg(
+      billVoidApproval.isBulk
+        ? `Successfully marked ${res.voidedCount || billVoidApproval.billIds.length} unpaid Remit Bill(s) as VOID with Primary Admin authorization.`
+        : `Unpaid Remit Bill #${billVoidApproval.billLabel} marked VOID with Primary Admin authorization.`
+    );
+    if (billVoidApproval.isBulk) {
+      setSelectedBillIds([]);
+    }
+    setBillVoidApproval(null);
+    onRefresh();
   };
 
   const drawFullPageBill = (pdf: any, bill: RemitBill) => {
@@ -2558,7 +2722,7 @@ export default function RemitBillsGeneratorTab({
       <div className="flex flex-wrap border-b border-slate-200">
         <button
           onClick={() => {
-            setActiveSubTab('generate');
+            void handleSubTabSwitch('generate');
           }}
           className={`px-5 py-3 text-xs font-bold uppercase tracking-widest border-b-2 transition-all cursor-pointer ${
             activeSubTab === 'generate'
@@ -2569,7 +2733,9 @@ export default function RemitBillsGeneratorTab({
           + Generate Remit Bills
         </button>
         <button
-          onClick={() => setActiveSubTab('list')}
+          onClick={() => {
+            void handleSubTabSwitch('list');
+          }}
           className={`px-5 py-3 text-xs font-bold uppercase tracking-widest border-b-2 transition-all cursor-pointer ${
             activeSubTab === 'list'
               ? 'border-[#1B4F72] text-[#1B4F72]'
@@ -2579,7 +2745,9 @@ export default function RemitBillsGeneratorTab({
           Manage Distributed Bills ({filteredBills.length})
         </button>
         <button
-          onClick={() => setActiveSubTab('matrix')}
+          onClick={() => {
+            void handleSubTabSwitch('matrix');
+          }}
           className={`px-5 py-3 text-xs font-bold uppercase tracking-widest border-b-2 transition-all cursor-pointer flex items-center gap-2 ${
             activeSubTab === 'matrix'
               ? 'border-[#1B4F72] text-[#1B4F72]'
@@ -3552,8 +3720,7 @@ export default function RemitBillsGeneratorTab({
                           <button
                             type="button"
                             onClick={() => {
-                              setFilterClass(selectedClass);
-                              setActiveSubTab('list');
+                              void handleSubTabSwitch('list', { targetFilterClass: selectedClass });
                             }}
                             className="p-2 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-xl text-center text-xs font-bold text-slate-800 transition cursor-pointer"
                           >
@@ -3572,7 +3739,7 @@ export default function RemitBillsGeneratorTab({
                               if (candidateBill) {
                                 setVoidingBill(candidateBill);
                               } else {
-                                setActiveSubTab('list');
+                                void handleSubTabSwitch('list', { targetFilterClass: selectedClass });
                               }
                             }}
                             className="p-2 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-xl text-center text-xs font-bold text-amber-800 transition cursor-pointer"
@@ -4747,6 +4914,58 @@ export default function RemitBillsGeneratorTab({
             setVoidingBill(bill);
             setShowReconciliationModal(false);
           }}
+        />
+      )}
+
+      {/* Post-Closing Remit Bill Payment Primary Admin Approval Modal */}
+      {postClosingRemitApproval && (
+        <PrimaryAdminApprovalModal
+          isOpen={Boolean(postClosingRemitApproval)}
+          onClose={() => setPostClosingRemitApproval(null)}
+          title="Post-Closing Remit Bill Payment Override"
+          subtitle="Today's daily cash register is already CLOSED. A bound single-use Primary Admin approval token is required to record a post-closing remit bill payment."
+          operationType="POST_CLOSING_PAYMENT"
+          studentId={postClosingRemitApproval.studentId}
+          studentName={postClosingRemitApproval.studentName}
+          targetId={postClosingRemitApproval.receiptNo}
+          amount={postClosingRemitApproval.amount}
+          defaultReason={`Post-closing remit bill clearance for Bill #${postClosingRemitApproval.billNo}`}
+          actionLabel="Approve & Record Bill Payment"
+          summaryRows={[
+            { label: 'Receipt Number', value: postClosingRemitApproval.receiptNo },
+            { label: 'Remit Bill', value: postClosingRemitApproval.billNo },
+            { label: 'Student', value: `${postClosingRemitApproval.studentName} (${postClosingRemitApproval.studentId})` },
+            { label: 'Cash Tendered', value: `NPR ${postClosingRemitApproval.amount.toLocaleString()}` }
+          ]}
+          onApproved={handleCompletePostClosingRemitPayment}
+        />
+      )}
+
+      {/* Remit Bill Void Primary Admin Approval Modal (Step 5 / NEW-02) */}
+      {billVoidApproval && (
+        <PrimaryAdminApprovalModal
+          isOpen={Boolean(billVoidApproval)}
+          onClose={() => setBillVoidApproval(null)}
+          title={billVoidApproval.closedDay ? 'Closed-Day Remit Bill Void Authorization' : 'Primary Admin Authorization — Void Remit Bill'}
+          subtitle={
+            billVoidApproval.closedDay
+              ? `Daily cash register for ${billVoidApproval.dateBS || 'today'} is already CLOSED. A bound single-use Primary Admin approval token is required to void remit bill(s).`
+              : 'Voiding unpaid remit bills requires Primary Admin authorization via a bound single-use BILL_VOID approval token.'
+          }
+          operationType="BILL_VOID"
+          studentId={billVoidApproval.studentId}
+          studentName={billVoidApproval.studentName}
+          targetId={billVoidApproval.targetId}
+          amount={billVoidApproval.amount}
+          defaultReason={billVoidApproval.reason}
+          actionLabel={billVoidApproval.isBulk ? 'Approve & Void Selected Bills' : 'Approve & Void Remit Bill'}
+          summaryRows={[
+            { label: 'Target', value: billVoidApproval.billLabel },
+            { label: 'Student / Scope', value: billVoidApproval.studentName },
+            { label: 'Total Unpaid Amount', value: `NPR ${billVoidApproval.amount.toLocaleString()}` },
+            ...(billVoidApproval.dateBS ? [{ label: 'Business Date (B.S.)', value: billVoidApproval.dateBS }] : [])
+          ]}
+          onApproved={handleCompleteBillVoidWithApproval}
         />
       )}
     </div>

@@ -4335,7 +4335,7 @@ export default function Home() {
                                   required
                                   value={enquiryName}
                                   onChange={(e) => setEnquiryName(e.target.value)}
-                                  placeholder="e.g. Rahul Sah"
+                                  placeholder="e.g. Hari Prasad Sharma"
                                   className="w-full pl-9 pr-4 py-2.5 rounded-xl border border-gray-200 dark:border-slate-800 bg-[#FAFAF8] dark:bg-slate-900 text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-[#1B4F72]/20 focus:border-[#1B4F72] text-gray-800 dark:text-white transition-all placeholder-slate-400"
                                 />
                               </div>

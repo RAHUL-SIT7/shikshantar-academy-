@@ -222,15 +222,17 @@ export function hashApprovalToken(rawToken: string): string {
 }
 
 export interface ApprovalTokenRecord {
-  status: 'PENDING' | 'APPROVED' | 'REJECTED' | 'EXECUTED' | 'EXPIRED';
+  status: 'PENDING' | 'APPROVED' | 'REJECTED' | 'EXECUTED' | 'CONSUMED' | 'EXPIRED';
   operationType: string;
   studentId: string;
   amount: number;
   targetId: string;
   payloadHash: string;
+  extra?: Record<string, unknown>;
   tokenHash?: string;
   tokenExpiresAtMs?: number;
   consumedAtMs?: number;
+  consumedAtIso?: string;
 }
 
 export function validateBoundApprovalConsumption(params: {
@@ -241,6 +243,7 @@ export function validateBoundApprovalConsumption(params: {
   amount?: number;
   targetId?: string;
   payloadHash?: string;
+  extra?: Record<string, unknown>;
   nowMs?: number;
 }): { valid: boolean; error?: string; code?: string } {
   const nowMs = params.nowMs ?? Date.now();
@@ -249,19 +252,21 @@ export function validateBoundApprovalConsumption(params: {
   if (!rec) {
     return { valid: false, code: 'NOT_FOUND', error: 'Approval request not found.' };
   }
-  if (rec.status === 'EXECUTED' || rec.consumedAtMs) {
+  const statusUpper = String(rec.status || '').trim().toUpperCase();
+  if (statusUpper === 'EXECUTED' || statusUpper === 'CONSUMED' || rec.consumedAtMs || rec.consumedAtIso) {
     return { valid: false, code: 'ALREADY_CONSUMED', error: 'Approval token has already been used (single-use violation).' };
   }
-  if (rec.status === 'REJECTED') {
+  if (statusUpper === 'REJECTED') {
     return { valid: false, code: 'REJECTED', error: 'Approval request was rejected by Primary Admin.' };
   }
-  if (rec.status !== 'APPROVED') {
+  if (statusUpper !== 'APPROVED') {
     return { valid: false, code: 'NOT_APPROVED', error: `Approval request is in status ${rec.status}, not APPROVED.` };
   }
   if (!rec.tokenHash || !params.rawToken) {
     return { valid: false, code: 'MISSING_TOKEN', error: 'Approval token is required.' };
   }
-  if (rec.tokenExpiresAtMs && nowMs > rec.tokenExpiresAtMs) {
+  const expiresAtMs = Number(rec.tokenExpiresAtMs || 0);
+  if (!expiresAtMs || nowMs > expiresAtMs) {
     return { valid: false, code: 'EXPIRED', error: 'Approval token has expired. Request a new Primary Admin approval.' };
   }
 
@@ -272,7 +277,7 @@ export function validateBoundApprovalConsumption(params: {
     return { valid: false, code: 'TOKEN_MISMATCH', error: 'Invalid approval token.' };
   }
 
-  if (String(rec.operationType || '').toUpperCase() !== String(params.operationType || '').toUpperCase()) {
+  if (String(rec.operationType || '').trim().toUpperCase() !== String(params.operationType || '').trim().toUpperCase()) {
     return { valid: false, code: 'OPERATION_MISMATCH', error: 'Approval token is bound to a different operation type.' };
   }
 
@@ -288,8 +293,32 @@ export function validateBoundApprovalConsumption(params: {
     return { valid: false, code: 'TARGET_MISMATCH', error: 'Approval token target ID does not match.' };
   }
 
-  if (params.payloadHash && rec.payloadHash && rec.payloadHash !== params.payloadHash) {
-    return { valid: false, code: 'PAYLOAD_TAMPERED', error: 'Approval payload hash mismatch. Operation parameters were modified after approval.' };
+  const canonicalRecHash =
+    rec.extra !== undefined
+      ? computeServerApprovalPayloadHash({
+          operationType: rec.operationType,
+          studentId: rec.studentId,
+          amount: rec.amount,
+          targetId: rec.targetId,
+          extra: rec.extra || {}
+        })
+      : rec.payloadHash;
+  const expectedCallerHash =
+    params.payloadHash ||
+    computeServerApprovalPayloadHash({
+      operationType: params.operationType,
+      studentId: params.studentId,
+      amount: params.amount,
+      targetId: params.targetId ?? rec.targetId,
+      extra: params.extra ?? (rec.extra || {})
+    });
+
+  if (!rec.payloadHash || rec.payloadHash !== canonicalRecHash || rec.payloadHash !== expectedCallerHash) {
+    return {
+      valid: false,
+      code: 'PAYLOAD_TAMPERED',
+      error: 'Approval payload hash mismatch. Operation parameters were modified after approval.'
+    };
   }
 
   return { valid: true };

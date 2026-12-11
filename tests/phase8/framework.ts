@@ -59,6 +59,7 @@ export const PROJECT_ID = 'demo-shikshantar-test';
 export const AUTH_EMULATOR_HOST = '127.0.0.1:9098';
 export const FIRESTORE_EMULATOR_HOST = '127.0.0.1:8085';
 
+process.env.USE_FIREBASE_EMULATOR = 'true';
 process.env.FIRESTORE_EMULATOR_HOST = FIRESTORE_EMULATOR_HOST;
 process.env.FIREBASE_AUTH_EMULATOR_HOST = AUTH_EMULATOR_HOST;
 process.env.GCLOUD_PROJECT = PROJECT_ID;

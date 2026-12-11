@@ -20,13 +20,15 @@ import {
   UserCog,
   UploadCloud,
   CheckSquare,
+  Copy,
+  ExternalLink,
 } from 'lucide-react';
 import { collection, doc, getDocs, limit, query, serverTimestamp, updateDoc } from 'firebase/firestore';
 import { db } from '../../firebase';
 import { useAuth } from '../../contexts/AuthContext';
+import { useUnsavedWork, useUnsavedWorkContext } from '../../contexts/UnsavedWorkContext';
 import { formatBSDateYMD } from '../../lib/nepaliDate';
 import { recordLedgerAuditLog } from '../../lib/auditLogger';
-import { googleSignIn, getAccessToken } from '../../lib/googleAuth';
 import { StudentFeeLifecycleStatus } from '../../lib/feeApplicabilityEngine';
 import {
   DEFAULT_FEE_POLICY,
@@ -68,6 +70,7 @@ import {
 import {
   BACKUP_SHEET_TABS,
   StagingRestoreVerificationResult,
+  SheetsBackupConfigResponse,
   buildStructuredBackupBundle,
   buildAuthorizedCsvSnapshotWithMetadata,
   downloadCsvFile,
@@ -75,7 +78,10 @@ import {
   buildIndependentJsonBackupPackage,
   downloadIndependentJsonBackup,
   verifyAndSimulateStagingRestore,
-  pushOneWayBackupToGoogleSheets,
+  persistRestoreRehearsalAudit,
+  fetchSheetsBackupConfig,
+  saveSheetsBackupConfig,
+  pushServerServiceAccountGoogleSheets,
   requestServerBackupSnapshot,
   fetchServerBackupJobs,
 } from '../../lib/backupExportEngine';
@@ -181,6 +187,17 @@ export default function FeeControlCenterTab({
   const [exportingExcel, setExportingExcel] = useState(false);
   const [pushingSheets, setPushingSheets] = useState(false);
   const [restoreVerification, setRestoreVerification] = useState<StagingRestoreVerificationResult | null>(null);
+  const [sheetsConfig, setSheetsConfig] = useState<SheetsBackupConfigResponse | null>(null);
+  const [targetSpreadsheetInput, setTargetSpreadsheetInput] = useState('');
+  const [targetFolderInput, setTargetFolderInput] = useState('');
+  const [savingSheetsConfig, setSavingSheetsConfig] = useState(false);
+  const [copiedSaEmail, setCopiedSaEmail] = useState(false);
+  const [sheetsPushGuidance, setSheetsPushGuidance] = useState<{
+    errorCode?: string | null;
+    message: string;
+    serviceAccountEmail?: string | null;
+    activationUrls?: string[];
+  } | null>(null);
 
   // 1b. Physical Posting Queue state
   const [postingFilter, setPostingFilter] = useState<'ALL' | PhysicalPostingStatus>('ALL');
@@ -211,6 +228,27 @@ export default function FeeControlCenterTab({
     reason: '',
   });
   const [savingLifecycle, setSavingLifecycle] = useState(false);
+  const { confirmLeaveIfDirty } = useUnsavedWorkContext();
+
+  const hasUnsavedControlWork =
+    savingPolicy ||
+    savingPin ||
+    submittingClosing ||
+    savingLifecycle ||
+    runningBackup ||
+    exportingExcel ||
+    pushingSheets ||
+    Boolean(regForm.studentId && (regForm.registerNo.trim() || regForm.folioPageNo.trim())) ||
+    Boolean(pinInput || pinConfirm) ||
+    Object.values(denominations).some((v) => Number(v) > 0) ||
+    Boolean(varianceExplanation.trim() || handoverNote.trim() || handedOverTo.trim()) ||
+    Boolean(lifecycleStudentId && (lifecycleForm.reason.trim() || lifecycleForm.withdrawalMonth || lifecycleForm.reAdmissionMonth));
+
+  useUnsavedWork(
+    'fee-control-center',
+    hasUnsavedControlWork,
+    'Fee Control Center'
+  );
 
   const loadAuxiliaryCollections = async () => {
     try {
@@ -260,11 +298,23 @@ export default function FeeControlCenterTab({
     }
   };
 
+  const loadSheetsConfig = async () => {
+    try {
+      const cfg = await fetchSheetsBackupConfig();
+      setSheetsConfig(cfg);
+      setTargetSpreadsheetInput(cfg.targetSpreadsheetId || '');
+      setTargetFolderInput(cfg.targetFolderId || '');
+    } catch (err) {
+      console.warn('Could not load Sheets backup config:', err);
+    }
+  };
+
   useEffect(() => {
     loadAuxiliaryCollections();
     loadGovernanceData();
     loadClosings();
     loadBackupJobs();
+    loadSheetsConfig();
   }, []);
 
   // Physical Register Diagnostics
@@ -408,14 +458,18 @@ export default function FeeControlCenterTab({
     setUpdatingPostingKey(item.key);
     try {
       const mappedReg = registerRecords.find((r) => r.studentId === item.studentId)?.physicalRegisterRef;
+      const operationId = `CC_POST_${item.collectionName}_${item.docId}_${newStatus}_${Date.now()}`;
       await updateFinancialEventPhysicalPostingStatus({
         collectionName: item.collectionName,
         docId: item.docId,
         status: newStatus,
         actorUid,
         actorName,
+        expectedStudentId: item.studentId || undefined,
+        expectedRefNo: item.refNo || undefined,
         physicalRegisterRef: item.physicalRegisterRef || mappedReg || undefined,
         note: `Updated via Control Center Physical Posting Queue (${newStatus})`,
+        idempotencyKey: operationId,
       });
       setLocalPostingOverrides((prev) => ({ ...prev, [item.key]: newStatus }));
       setBanner({
@@ -578,11 +632,14 @@ export default function FeeControlCenterTab({
   // Daily Cash Closing computation
   const pettyExpensesForClosing = useMemo(
     () =>
-      cashEntries.filter(
-        (c) =>
-          String(c.type || '').toLowerCase() === 'expense' &&
-          String(c.status || 'ACTIVE').toUpperCase() !== 'CANCELLED'
-      ),
+      cashEntries.filter((c) => {
+        const type = String(c.type || '').toLowerCase();
+        const status = String(c.status || 'ACTIVE').toUpperCase();
+        const cat = String(c.category || '');
+        if (type !== 'expense' || status === 'CANCELLED' || status === 'VOID' || status === 'DELETED') return false;
+        if (cat === 'Fee Refund' || cat === 'Excess Return to Guardian' || c.entryKind === 'REFUND_OUTFLOW') return false;
+        return true;
+      }),
     [cashEntries]
   );
 
@@ -603,7 +660,9 @@ export default function FeeControlCenterTab({
       closingsHistory.some(
         (c) =>
           (c.dateBS === closingDateBS || c.id === closingDateBS.replace(/[^0-9-]/g, '')) &&
-          String(c.status).toUpperCase() === 'CLOSED'
+          (String(c.status || '').toUpperCase() === 'CLOSED' ||
+            String(c.status || '').toUpperCase() === 'LOCKED' ||
+            c.isLocked === true)
       ),
     [closingsHistory, closingDateBS]
   );
@@ -613,6 +672,7 @@ export default function FeeControlCenterTab({
     setSubmittingClosing(true);
     try {
       let approvalRequestId: string | undefined;
+      let approvalToken: string | undefined;
       let approvedByName: string | undefined;
 
       if (closingComputation.variance !== 0) {
@@ -646,23 +706,8 @@ export default function FeeControlCenterTab({
           throw new Error(appRes.error || 'Primary Admin variance approval failed. Enter valid Primary Approval PIN.');
         }
 
-        const consumeRes = await consumeFeeApprovalToken({
-          requestId: reqRes.request.id,
-          approvalToken: appRes.approvalToken,
-          operationType: 'DAILY_CLOSING_VARIANCE',
-          targetId: closingDateBS,
-          amount: Math.abs(closingComputation.variance),
-          extra: {
-            dateBS: closingDateBS,
-            expectedClosingCash: closingComputation.expectedClosingCash,
-            countedActualCash: closingComputation.countedActualCash,
-            variance: closingComputation.variance,
-          },
-        });
-        if (!consumeRes.success) {
-          throw new Error(consumeRes.error || 'Failed to verify bound variance approval token.');
-        }
         approvalRequestId = reqRes.request.id;
+        approvalToken = appRes.approvalToken;
         approvedByName = appRes.approvedByName || actorName;
       }
 
@@ -676,12 +721,15 @@ export default function FeeControlCenterTab({
         actorName,
         actorEmail,
         primaryApprovalRequestId: approvalRequestId,
+        primaryApprovalToken: approvalToken,
         primaryApprovedByName: approvedByName,
       });
 
       setVarianceApprovalPin('');
       setVarianceExplanation('');
       setHandoverNote('');
+      setHandedOverTo('');
+      setDenominations({ ...EMPTY_DENOMS });
       setBanner({
         type: 'success',
         message: `Daily Cash Closing for ${closingDateBS} locked as CLOSED. Backdated mutations on this date are now protected.`,
@@ -738,6 +786,26 @@ export default function FeeControlCenterTab({
     }
   };
 
+  // Authoritative 14-dataset snapshot pulled from /api/fees/backup/sheets-export
+  const fetchAuthoritativeBackupBundle = async () => {
+    const serverSnapshot = await requestServerBackupSnapshot(academicYear);
+    const fallbackLastCompleted =
+      backupJobs.find((j: any) => String(j?.status || '').toUpperCase() === 'COMPLETED')?.completedAtIso ||
+      backupJobs.find((j: any) => String(j?.status || '').toUpperCase() === 'COMPLETED')?.updatedAtIso ||
+      null;
+    const bundle = buildStructuredBackupBundle({
+      academicYear,
+      generatedBy: actorName,
+      rawDatasets: serverSnapshot.datasets || {},
+      backupId: serverSnapshot.jobId || undefined,
+      exportStatus: 'COMPLETED',
+      generatedAtIso: serverSnapshot.generatedAtIso || undefined,
+      lastSuccessfulBackupIso: serverSnapshot.lastSuccessfulBackupIso || fallbackLastCompleted
+    });
+    loadBackupJobs().catch(() => {});
+    return { bundle, serverSnapshot };
+  };
+
   // Backup & Snapshot handlers
   const handleTriggerServerBackup = async () => {
     setRunningBackup(true);
@@ -746,112 +814,231 @@ export default function FeeControlCenterTab({
       const result = await requestServerBackupSnapshot(academicYear);
       setBanner({
         type: 'success',
-        message: `One-way 14-tab backup job ${result.jobId} completed (${result.totalRows} rows scrubbed & archived).`,
+        message: `One-way 14-tab backup job ${result.jobId} completed (${result.totalRows} rows scrubbed & archived across ${Object.keys(result.tabCounts || {}).length} datasets).`,
       });
       await loadBackupJobs();
     } catch (err: any) {
-      setBanner({ type: 'error', message: err?.message || 'Backup snapshot failed.' });
+      setBanner({ type: 'error', message: err?.message || 'Backup snapshot failed. Committed ERP financial records remain unaffected.' });
     } finally {
       setRunningBackup(false);
     }
   };
 
-  const buildCurrentFullBackupBundle = () =>
-    buildStructuredBackupBundle({
-      academicYear,
-      generatedBy: actorName,
-      rawDatasets: {
-        students,
-        student_physical_registers: registerRecords,
-        remit_bills: remitBills,
-        student_fees: studentFeesData,
-        transactions,
-        student_advances: advancesData,
-        cash_ledger: cashEntries,
-        daily_cash_closings: closingsHistory,
-        fee_approval_requests: approvalRequests,
-      },
-    });
-
-  const handleDownloadCsvSnapshot = (datasetKey: 'transactions' | 'remit_bills' | 'student_physical_registers' | 'daily_cash_closings') => {
-    const bundle = buildCurrentFullBackupBundle();
-    const rows = bundle.datasets[datasetKey] || [];
-    const csv = buildAuthorizedCsvSnapshotWithMetadata({
-      title: `Shikshantar Academy — ${datasetKey}`,
-      academicYear,
-      generatedBy: actorName,
-      rows,
-      totalsSummary: { Checksum: bundle.metadata.checksum, Direction: 'ONE_WAY_SNAPSHOT' },
-    });
-    downloadCsvFile(`shikshantar_${datasetKey}_${academicYear}.csv`, csv);
+  const handleDownloadCsvSnapshot = async (datasetKey: 'transactions' | 'remit_bills' | 'student_physical_registers' | 'daily_cash_closings') => {
+    setBanner(null);
+    try {
+      const { bundle } = await fetchAuthoritativeBackupBundle();
+      const rows = bundle.datasets[datasetKey] || [];
+      const csv = buildAuthorizedCsvSnapshotWithMetadata({
+        title: `Shikshantar Academy — ${datasetKey}`,
+        academicYear,
+        generatedBy: actorName,
+        rows,
+        totalsSummary: { Checksum: bundle.metadata.checksum, Direction: 'ONE_WAY_SNAPSHOT' },
+      });
+      downloadCsvFile(`shikshantar_${datasetKey}_${academicYear}.csv`, csv);
+      setBanner({
+        type: 'success',
+        message: `Downloaded authorized CSV snapshot for ${datasetKey} (${rows.length} scrubbed rows).`,
+      });
+    } catch (err: any) {
+      setBanner({ type: 'error', message: err?.message || 'CSV snapshot export failed.' });
+    }
   };
 
   const handleDownloadExcelWorkbook = async () => {
     setExportingExcel(true);
     setBanner(null);
     try {
-      const bundle = buildCurrentFullBackupBundle();
+      const { bundle } = await fetchAuthoritativeBackupBundle();
       const res = await downloadStructuredBackupExcelWorkbook(bundle);
       setBanner({
         type: 'success',
-        message: `Exported authorized 14-tab Excel workbook ${res.filename} (${res.totalRows} scrubbed rows).`,
+        message: `Exported complete 14-dataset Excel workbook ${res.filename} (${res.totalRows} scrubbed rows across all 14 tabs).`,
       });
     } catch (err: any) {
-      setBanner({ type: 'error', message: err?.message || 'Excel workbook export failed.' });
+      setBanner({ type: 'error', message: err?.message || 'Excel workbook export failed. Committed ERP records remain unaffected.' });
     } finally {
       setExportingExcel(false);
     }
   };
 
-  const handleDownloadAndVerifyIndependentJson = () => {
-    const bundle = buildCurrentFullBackupBundle();
-    const pkg = buildIndependentJsonBackupPackage(bundle);
-    downloadIndependentJsonBackup(pkg);
-    const verification = verifyAndSimulateStagingRestore(pkg);
-    setRestoreVerification(verification);
-    setBanner({
-      type: verification.valid ? 'success' : 'error',
-      message: verification.valid
-        ? `Independent JSON backup downloaded & verified in isolated staging dry-run (SHA-256 OK, ${verification.totalRestoredRecords} records, 0 secrets leaked).`
-        : `Backup integrity warning: ${verification.errors.join(' ')}`,
-    });
+  const handleDownloadAndVerifyIndependentJson = async () => {
+    setRunningBackup(true);
+    setBanner(null);
+    try {
+      const { bundle, serverSnapshot } = await fetchAuthoritativeBackupBundle();
+      const pkg = buildIndependentJsonBackupPackage(bundle);
+      downloadIndependentJsonBackup(pkg);
+      const verification = verifyAndSimulateStagingRestore(pkg, { expectedAcademicYear: academicYear });
+      try {
+        const auditRes = await persistRestoreRehearsalAudit({
+          backupJobId: serverSnapshot?.jobId || bundle.metadata.backupId || 'MANUAL_JSON_REHEARSAL',
+          rehearsalKey: verification.rehearsalKey,
+          packageAcademicYear: bundle.metadata.academicYear,
+          expectedAcademicYear: academicYear,
+          sourceProjectId: serverSnapshot?.sourceProjectId,
+          sourceDatabaseId: serverSnapshot?.sourceDatabaseId,
+          checksumSha256: pkg.sha256PayloadChecksum,
+          verification
+        });
+        const isPassed = verification.valid && auditRes.finalStatus === 'PASSED';
+        const enrichedVerification: StagingRestoreVerificationResult = {
+          ...verification,
+          valid: isPassed,
+          auditPersisted: true,
+          auditId: auditRes.auditId,
+          finalAuditStatus: auditRes.finalStatus
+        };
+        setRestoreVerification(enrichedVerification);
+        await loadBackupJobs().catch(() => {});
+        setBanner({
+          type: isPassed ? 'success' : 'error',
+          message: isPassed
+            ? `Independent 14-dataset JSON backup downloaded, verified in isolated staging dry-run, and durably audited (${auditRes.auditId}: SHA-256 OK, Academic Year ${academicYear} BS matched, ${verification.totalRestoredRecords} records, 0 secrets leaked).`
+            : `Backup integrity warning (Audit ${auditRes.auditId} recorded as FAILED): ${verification.errors.join(' ')}`,
+        });
+      } catch (auditErr: any) {
+        const failedAuditMsg = auditErr?.message || 'Durable Firestore restore rehearsal audit persistence failed.';
+        setRestoreVerification({
+          ...verification,
+          valid: false,
+          auditPersisted: false,
+          finalAuditStatus: 'FAILED',
+          errors: [...verification.errors, `Audit Persistence Failure: ${failedAuditMsg}`]
+        });
+        setBanner({
+          type: 'error',
+          message: `Restore verification cannot be marked PASSED because durable audit persistence failed: ${failedAuditMsg}`,
+        });
+      }
+    } catch (err: any) {
+      setBanner({ type: 'error', message: err?.message || 'Independent JSON backup failed.' });
+    } finally {
+      setRunningBackup(false);
+    }
   };
 
-  const handleRunStagingRestoreDryRun = () => {
-    const bundle = buildCurrentFullBackupBundle();
-    const pkg = buildIndependentJsonBackupPackage(bundle);
-    const verification = verifyAndSimulateStagingRestore(JSON.stringify(pkg));
-    setRestoreVerification(verification);
-    setBanner({
-      type: verification.valid ? 'success' : 'error',
-      message: verification.valid
-        ? `Staging restore dry-run PASSED: SHA-256 verified, all 14 tabs intact (${verification.totalRestoredRecords} records, 0 production writes).`
-        : `Staging restore dry-run failed: ${verification.errors.join(' ')}`,
-    });
+  const handleRunStagingRestoreDryRun = async () => {
+    setRunningBackup(true);
+    setBanner(null);
+    try {
+      const { bundle, serverSnapshot } = await fetchAuthoritativeBackupBundle();
+      const pkg = buildIndependentJsonBackupPackage(bundle);
+      const verification = verifyAndSimulateStagingRestore(JSON.stringify(pkg), { expectedAcademicYear: academicYear });
+      try {
+        const auditRes = await persistRestoreRehearsalAudit({
+          backupJobId: serverSnapshot?.jobId || bundle.metadata.backupId || 'MANUAL_JSON_REHEARSAL',
+          rehearsalKey: verification.rehearsalKey,
+          packageAcademicYear: bundle.metadata.academicYear,
+          expectedAcademicYear: academicYear,
+          sourceProjectId: serverSnapshot?.sourceProjectId,
+          sourceDatabaseId: serverSnapshot?.sourceDatabaseId,
+          checksumSha256: pkg.sha256PayloadChecksum,
+          verification
+        });
+        const isPassed = verification.valid && auditRes.finalStatus === 'PASSED';
+        const enrichedVerification: StagingRestoreVerificationResult = {
+          ...verification,
+          valid: isPassed,
+          auditPersisted: true,
+          auditId: auditRes.auditId,
+          finalAuditStatus: auditRes.finalStatus
+        };
+        setRestoreVerification(enrichedVerification);
+        await loadBackupJobs().catch(() => {});
+        setBanner({
+          type: isPassed ? 'success' : 'error',
+          message: isPassed
+            ? `Staging restore dry-run PASSED & durably audited (${auditRes.auditId}): SHA-256 verified, Academic Year ${academicYear} BS matched, all 14 datasets intact (${verification.totalRestoredRecords} records, 0 production writes).`
+            : `Staging restore dry-run failed (Audit ${auditRes.auditId} recorded as FAILED): ${verification.errors.join(' ')}`,
+        });
+      } catch (auditErr: any) {
+        const failedAuditMsg = auditErr?.message || 'Durable Firestore restore rehearsal audit persistence failed.';
+        setRestoreVerification({
+          ...verification,
+          valid: false,
+          auditPersisted: false,
+          finalAuditStatus: 'FAILED',
+          errors: [...verification.errors, `Audit Persistence Failure: ${failedAuditMsg}`]
+        });
+        setBanner({
+          type: 'error',
+          message: `Staging restore dry-run cannot be marked PASSED because durable audit persistence failed: ${failedAuditMsg}`,
+        });
+      }
+    } catch (err: any) {
+      setBanner({ type: 'error', message: err?.message || 'Staging restore dry-run failed.' });
+    } finally {
+      setRunningBackup(false);
+    }
+  };
+
+  const handleCopyServiceAccountEmail = async () => {
+    const email = sheetsConfig?.serviceAccountEmail;
+    if (!email) return;
+    try {
+      await navigator.clipboard.writeText(email);
+      setCopiedSaEmail(true);
+      setTimeout(() => setCopiedSaEmail(false), 2000);
+    } catch {
+      setBanner({ type: 'info', message: `Service Account Email: ${email}` });
+    }
+  };
+
+  const handleSaveSheetsTarget = async () => {
+    setSavingSheetsConfig(true);
+    setBanner(null);
+    setSheetsPushGuidance(null);
+    try {
+      const updated = await saveSheetsBackupConfig({
+        targetSpreadsheetInput: targetSpreadsheetInput.trim(),
+        targetFolderInput: targetFolderInput.trim(),
+      });
+      setSheetsConfig(updated);
+      setTargetSpreadsheetInput(updated.targetSpreadsheetId || '');
+      setTargetFolderInput(updated.targetFolderId || '');
+      setBanner({
+        type: 'success',
+        message: updated.targetSpreadsheetId
+          ? `Saved shared Google Sheet target (${updated.targetSpreadsheetId}). You can now push directly with zero OAuth popups.`
+          : updated.targetFolderId
+            ? `Saved shared Drive Folder target (${updated.targetFolderId}).`
+            : 'Cleared custom Google Sheet/Folder target.',
+      });
+    } catch (err: any) {
+      setBanner({ type: 'error', message: err?.message || 'Failed to save Google Sheets backup target.' });
+    } finally {
+      setSavingSheetsConfig(false);
+    }
   };
 
   const handlePushToGoogleSheets = async () => {
     setPushingSheets(true);
     setBanner(null);
+    setSheetsPushGuidance(null);
     try {
-      let token = await getAccessToken();
-      if (!token) {
-        const signInRes = await googleSignIn();
-        token = signInRes?.accessToken || null;
-      }
-      if (!token) {
-        throw new Error('Google OAuth access token was not granted. Committed ERP payments remain completely unaffected.');
-      }
-      const bundle = buildCurrentFullBackupBundle();
-      const pushed = await pushOneWayBackupToGoogleSheets({ accessToken: token, bundle, maxRetries: 3 });
+      const result = await pushServerServiceAccountGoogleSheets(academicYear, {
+        ...(targetSpreadsheetInput.trim() ? { targetSpreadsheetInput: targetSpreadsheetInput.trim() } : {}),
+        ...(targetFolderInput.trim() ? { targetFolderInput: targetFolderInput.trim() } : {}),
+      });
+      await loadBackupJobs().catch(() => {});
       setBanner({
         type: 'success',
-        message: `One-Way Google Sheets Backup created (${pushed.tabsWritten} tabs, Spreadsheet ID: ${pushed.spreadsheetId}). Firestore remains sole source of truth.`,
+        message: `One-Way Google Sheets Backup completed via Server Service Account (${result.tabsWritten} tabs, ${result.totalRows} total rows, Spreadsheet ID: ${result.spreadsheetId}). Firestore remains sole source of truth.`,
       });
     } catch (err: any) {
+      await loadBackupJobs().catch(() => {});
+      const errMsg = err?.message || 'Server Google Sheets push failed.';
+      setSheetsPushGuidance({
+        errorCode: err?.errorCode || null,
+        message: errMsg,
+        serviceAccountEmail: err?.serviceAccountEmail || sheetsConfig?.serviceAccountEmail || null,
+        activationUrls: Array.isArray(err?.activationUrls) ? err.activationUrls : [],
+      });
       setBanner({
         type: 'error',
-        message: `Google Sheets push did not complete (${err?.message || 'OAuth/network error'}). All committed ERP financial records remain safely stored in Firestore.`,
+        message: `Google Sheets push did not complete (${errMsg}). All committed ERP financial records remain safely stored in Firestore.`,
       });
     } finally {
       setPushingSheets(false);
@@ -876,7 +1063,10 @@ export default function FeeControlCenterTab({
           <button
             key={item.id}
             type="button"
-            onClick={() => {
+            onClick={async () => {
+              if (subView === item.id) return;
+              const ok = await confirmLeaveIfDirty();
+              if (!ok) return;
               setSubView(item.id);
               setBanner(null);
             }}
@@ -1864,6 +2054,88 @@ export default function FeeControlCenterTab({
               ))}
             </div>
 
+            <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                <div>
+                  <p className="text-xs font-black uppercase text-slate-900">
+                    Server-Side Google Service Account Export (Zero OAuth Popups)
+                  </p>
+                  <p className="text-[11px] text-slate-600">
+                    Share one Google Sheet (recommended) or Shared Drive folder as <strong>Editor</strong> with this Service Account email, paste its link below once, then click Push anytime.
+                  </p>
+                </div>
+                {sheetsConfig?.targetSpreadsheetUrl && (
+                  <a
+                    href={sheetsConfig.targetSpreadsheetUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="px-3 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 text-[11px] font-black inline-flex items-center gap-1.5 shrink-0"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    Open Configured Sheet
+                  </a>
+                )}
+              </div>
+
+              {sheetsConfig?.serviceAccountEmail && (
+                <div className="flex flex-wrap items-center gap-2 bg-white px-3 py-2 rounded-lg border border-slate-200">
+                  <span className="text-[10px] font-black uppercase text-slate-500">Service Account:</span>
+                  <code className="text-[11px] font-mono font-bold text-slate-800 break-all">
+                    {sheetsConfig.serviceAccountEmail}
+                  </code>
+                  <button
+                    type="button"
+                    onClick={handleCopyServiceAccountEmail}
+                    className="ml-auto px-2.5 py-1 rounded-md bg-slate-100 hover:bg-slate-200 text-slate-800 text-[10px] font-black uppercase inline-flex items-center gap-1"
+                  >
+                    <Copy className="w-3 h-3" />
+                    {copiedSaEmail ? 'Copied!' : 'Copy Email'}
+                  </button>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-[10px] font-black uppercase text-slate-600 mb-1">
+                    Target Shared Google Sheet URL or ID (Recommended)
+                  </label>
+                  <input
+                    type="text"
+                    value={targetSpreadsheetInput}
+                    onChange={(e) => setTargetSpreadsheetInput(e.target.value)}
+                    disabled={!isPrimaryAdmin || Boolean(sheetsConfig?.hasEnvSpreadsheetOverride)}
+                    placeholder="https://docs.google.com/spreadsheets/d/..."
+                    className="w-full px-3 py-2 rounded-lg border border-slate-200 bg-white text-xs font-mono text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500 disabled:bg-slate-100"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-black uppercase text-slate-600 mb-1">
+                    Or Shared Google Drive Folder URL / ID (Optional)
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={targetFolderInput}
+                      onChange={(e) => setTargetFolderInput(e.target.value)}
+                      disabled={!isPrimaryAdmin || Boolean(sheetsConfig?.hasEnvFolderOverride)}
+                      placeholder="https://drive.google.com/drive/folders/..."
+                      className="w-full px-3 py-2 rounded-lg border border-slate-200 bg-white text-xs font-mono text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500 disabled:bg-slate-100"
+                    />
+                    {isPrimaryAdmin && (
+                      <button
+                        type="button"
+                        disabled={savingSheetsConfig}
+                        onClick={handleSaveSheetsTarget}
+                        className="px-3.5 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-black shrink-0 disabled:opacity-50"
+                      >
+                        {savingSheetsConfig ? 'Saving...' : 'Save Target'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+
             <div className="pt-3 border-t border-slate-100 flex flex-wrap gap-2">
               <button
                 type="button"
@@ -1881,7 +2153,7 @@ export default function FeeControlCenterTab({
                 className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-black flex items-center gap-1.5 disabled:opacity-50"
               >
                 <UploadCloud className="w-3.5 h-3.5" />
-                {pushingSheets ? 'Pushing to Sheets...' : 'Push One-Way Google Sheet'}
+                {pushingSheets ? 'Pushing via Service Account...' : 'Push One-Way Google Sheet'}
               </button>
               <button
                 type="button"
@@ -1927,6 +2199,55 @@ export default function FeeControlCenterTab({
               </button>
             </div>
 
+            {banner && (
+              <div
+                className={`p-3.5 rounded-xl border text-xs font-bold flex items-center gap-2 ${
+                  banner.type === 'success'
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                    : banner.type === 'error'
+                      ? 'bg-red-50 border-red-200 text-red-800'
+                      : 'bg-blue-50 border-blue-200 text-blue-800'
+                }`}
+              >
+                {banner.type === 'success' ? (
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                ) : (
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                )}
+                <span>{banner.message}</span>
+              </div>
+            )}
+
+            {sheetsPushGuidance && (
+              <div className="p-4 rounded-xl border border-amber-300 bg-amber-50 text-amber-950 text-xs space-y-2">
+                <p className="font-black uppercase text-amber-900">
+                  Google Cloud / Sharing Setup Needed ({sheetsPushGuidance.errorCode || 'ACTION_REQUIRED'})
+                </p>
+                <p className="leading-relaxed">{sheetsPushGuidance.message}</p>
+                {sheetsPushGuidance.serviceAccountEmail && (
+                  <p className="font-mono text-[11px] bg-white px-2.5 py-1.5 rounded border border-amber-200 break-all">
+                    Service Account Email: <strong>{sheetsPushGuidance.serviceAccountEmail}</strong>
+                  </p>
+                )}
+                {sheetsPushGuidance.activationUrls && sheetsPushGuidance.activationUrls.length > 0 && (
+                  <div className="flex flex-wrap gap-2 pt-1">
+                    {sheetsPushGuidance.activationUrls.map((url) => (
+                      <a
+                        key={url}
+                        href={url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="px-3 py-1.5 rounded-lg bg-amber-900 hover:bg-amber-950 text-white text-[11px] font-black inline-flex items-center gap-1.5"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        Enable Required Google API
+                      </a>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
             {restoreVerification && (
               <div
                 className={`p-4 rounded-xl border text-xs space-y-1.5 ${
@@ -1940,9 +2261,11 @@ export default function FeeControlCenterTab({
                 </p>
                 <p>
                   SHA-256 Checksum: <strong>{restoreVerification.checksumMatched ? 'VERIFIED' : 'MISMATCH'}</strong> • 14-Tab Schema:{' '}
-                  <strong>{restoreVerification.schemaComplete ? 'COMPLETE' : 'INCOMPLETE'}</strong> • Secret Scan:{' '}
+                  <strong>{restoreVerification.schemaComplete ? 'COMPLETE' : 'INCOMPLETE'}</strong> • Academic Year:{' '}
+                  <strong>{restoreVerification.academicYearMatched ? `${restoreVerification.packageAcademicYear || academicYear} BS MATCHED` : 'MISMATCH'}</strong> • Secret Scan:{' '}
                   <strong>{restoreVerification.zeroSensitiveKeysDetected ? '0 LEAKS' : 'LEAK DETECTED'}</strong> • Records:{' '}
-                  <strong>{restoreVerification.totalRestoredRecords}</strong>
+                  <strong>{restoreVerification.totalRestoredRecords}</strong> • Audit:{' '}
+                  <strong>{restoreVerification.auditPersisted ? `PERSISTED (${restoreVerification.auditId || restoreVerification.finalAuditStatus})` : 'NOT PERSISTED'}</strong>
                 </p>
                 <p className="font-mono text-[11px]">
                   Staged Totals — Active Bills: NPR {restoreVerification.financialTotals.activeBillsTotal.toLocaleString()} • Collections: NPR{' '}
@@ -1959,22 +2282,47 @@ export default function FeeControlCenterTab({
               <p className="text-xs text-slate-400 text-center py-4">No server backup jobs recorded yet.</p>
             ) : (
               <div className="divide-y divide-slate-100 border border-slate-100 rounded-xl">
-                {backupJobs.slice(0, 15).map((job) => (
-                  <div key={job.id} className="p-3 text-xs flex items-center justify-between gap-2">
-                    <div>
-                      <p className="font-mono font-bold text-slate-900">
-                        {job.id} • {job.academicYear} BS
-                      </p>
-                      <p className="text-[11px] text-slate-500">
-                        By {job.triggeredByName || job.triggeredByEmail} • {job.tabCount || 14} tabs • {job.totalRows || 0}{' '}
-                        rows
-                      </p>
+                {backupJobs.slice(0, 15).map((job) => {
+                  const sheetHref =
+                    job.spreadsheetUrl ||
+                    (job.spreadsheetId ? `https://docs.google.com/spreadsheets/d/${job.spreadsheetId}` : null);
+                  return (
+                    <div key={job.id} className="p-3 text-xs flex items-center justify-between gap-2">
+                      <div>
+                        <p className="font-mono font-bold text-slate-900">
+                          {job.id} • {job.academicYear} BS
+                          {job.sourceProjectId ? ` • [${job.sourceProjectId}]` : ''}
+                        </p>
+                        <p className="text-[11px] text-slate-500">
+                          By {job.initiatedByEmail || job.triggeredByEmail || job.initiatedByUid || job.triggeredByName || 'Admin'} • {job.tabCount || 14} tabs • {job.totalRows || 0}{' '}
+                          rows{Number(job.retryCount || 0) > 0 ? ` • ${job.retryCount} retries` : ''}
+                          {job.spreadsheetId ? ` • Sheet ID: ${job.spreadsheetId}` : ''}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        {sheetHref && (
+                          <a
+                            href={sheetHref}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 text-[10px] font-black uppercase transition-colors"
+                          >
+                            Open Google Sheet ↗
+                          </a>
+                        )}
+                        <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-black ${
+                          job.status === 'FAILED'
+                            ? 'bg-red-100 text-red-800'
+                            : job.status === 'READY_FOR_CLIENT_SYNC'
+                            ? 'bg-amber-100 text-amber-800'
+                            : 'bg-emerald-100 text-emerald-800'
+                        }`}>
+                          {job.status || 'COMPLETED'}
+                        </span>
+                      </div>
                     </div>
-                    <span className="px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-black">
-                      {job.status || 'COMPLETED'}
-                    </span>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>

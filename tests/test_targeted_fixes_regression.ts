@@ -523,16 +523,17 @@ async function runSuite() {
           { id: 'el-lower-section', type: 'lower_section', visible: true },
           { id: 'el-footer-signatures', type: 'footer', visible: true },
           { id: 'el-custom-seal', type: 'text', content: 'CONTROLLER VERIFIED', x: 150, y: 255, fontSize: 11, fontWeight: 'bold', visible: true },
-          { id: 'el-custom-token', type: 'field', fieldToken: 'ID:{studentId}', x: 25, y: 255, fontSize: 10, fontWeight: 'normal', visible: true },
+          { id: 'el-custom-token', type: 'field', fieldToken: 'ID:{studentId} REG:{registrationNo}', x: 25, y: 255, fontSize: 10, fontWeight: 'normal', visible: true },
           { id: 'el-custom-div', type: 'divider', color: '#1a2b4c', visible: true },
         ],
       }
     ).output();
 
     assert.ok(withRegAndPositioned.includes('Times-Roman') || withRegAndPositioned.includes('Times-Bold'), 'Expected serif -> Times font family in PDF');
-    assert.ok(withRegAndPositioned.includes('REG-2083-9901'), 'Expected registrationNo rendered when present');
+    assert.ok(withRegAndPositioned.includes('Student ID:') && withRegAndPositioned.includes('STU-901'), 'Expected Student ID rendered in student info box');
+    assert.ok(withRegAndPositioned.includes('REG-2083-9901'), 'Expected {registrationNo} token rendered when present');
     assert.ok(withRegAndPositioned.includes('CONTROLLER VERIFIED'), 'Expected positioned custom text element in PDF');
-    assert.ok(withRegAndPositioned.includes('ID:STU-901'), 'Expected positioned dynamic field token in PDF');
+    assert.ok(withRegAndPositioned.includes('ID:STU-901 REG:REG-2083-9901'), 'Expected positioned dynamic field token in PDF');
 
     const withoutReg = buildReportCardPdf({
       studentName: 'No Reg Student',

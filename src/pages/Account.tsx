@@ -24,20 +24,19 @@ import {
   Users,
   ArrowRightLeft
 } from 'lucide-react';
-import { db, auth } from '../firebase';
-import { collection, query, where, doc, getDoc, getDocs, onSnapshot } from 'firebase/firestore';
+import { auth } from '../firebase';
 import { onAuthStateChanged } from 'firebase/auth';
 import CashReceiptModal, { CashReceiptData } from '../components/fee_management/CashReceiptModal';
 import { getSchoolLogoBase64 } from '../lib/logoHelper';
 import { escapeHtml } from '../lib/htmlSanitize';
 import {
-  fetchLinkedSiblingsForUser,
   getActiveSiblingUid,
   setActiveSiblingChild,
   SiblingChildSummary,
   SIBLING_SWITCH_EVENT,
 } from '../lib/siblingFamilyAccountEngine';
 import { buildStudentYearWiseLedger } from '../lib/yearWiseLedgerEngine';
+import { fetchSanitizedStudentFeeLedger } from '../lib/feePolicyEngine';
 
 // Standard 12 Nepali Academic Months in Canonical Order
 const NEPALI_ACADEMIC_MONTHS = [
@@ -155,289 +154,148 @@ export default function Account() {
   }, [activeSiblingUid]);
 
   useEffect(() => {
-    let unsubAuth = () => {};
-    let unsubSettings = () => {};
-    let unsubUser = () => {};
-    let unsubFees1 = () => {};
-    let unsubFees2 = () => {};
-    let unsubTx1 = () => {};
-    let unsubTx2 = () => {};
-    let unsubBills1 = () => {};
-    let unsubBills2 = () => {};
-    let unsubAdv1 = () => {};
-    let unsubAdv2 = () => {};
-
-    unsubAuth = onAuthStateChanged(auth, async (user) => {
+    let cancelled = false;
+    const unsubAuth = onAuthStateChanged(auth, async (user) => {
       if (!user) {
-        setStudentRecord(null);
-        setLoading(false);
+        if (!cancelled) {
+          setStudentRecord(null);
+          setLoading(false);
+        }
         return;
       }
 
-      setLoading(true);
-      let studentId = activeSiblingUid || user.uid;
+      if (!cancelled) {
+        setLoading(true);
+        setError(null);
+      }
 
       try {
-        // Load linked sibling family group if not yet loaded
-        const siblingInfo = await fetchLinkedSiblingsForUser(user.uid);
-        setLinkedSiblings(siblingInfo.siblings);
-        setFamilyId(siblingInfo.familyId);
-        if (siblingInfo.siblings.length > 1) {
-          const resolvedActiveUid = activeSiblingUid || getActiveSiblingUid(user.uid, siblingInfo.siblings);
-          if (resolvedActiveUid !== activeSiblingUid) {
+        // FIX-05: Always load student ledger exclusively through the server-verified, IDOR-proof sanitized endpoint
+        const targetUid = activeSiblingUid || user.uid;
+        const ledgerRes = await fetchSanitizedStudentFeeLedger({ studentUid: targetUid });
+        if (cancelled) return;
+        if (!ledgerRes.success || !ledgerRes.data) {
+          setError(ledgerRes.error || 'Failed to load student fee ledger.');
+          setStudentRecord(null);
+          setLoading(false);
+          return;
+        }
+        const ledgerPayload = ledgerRes.data;
+
+        const stu = ledgerPayload.student;
+        if (!stu || !stu.uid) {
+          setStudentRecord(null);
+          setLoading(false);
+          return;
+        }
+
+        // Hydrate verified sibling switcher from server-verified sibling list
+        const verifiedSiblings: SiblingChildSummary[] = (ledgerPayload.verifiedSiblings || []).map((s: any) => ({
+          uid: String(s.uid),
+          fullName: String(s.fullName || 'Student'),
+          class: String(s.class || ''),
+          section: '',
+          rollNumber: '',
+          studentId: String(s.permanentStudentId || ''),
+          permanentStudentId: String(s.permanentStudentId || ''),
+          familyId: stu.familyId || undefined
+        }));
+        setLinkedSiblings(verifiedSiblings);
+        setFamilyId(stu.familyId || null);
+
+        if (verifiedSiblings.length > 1) {
+          const resolvedActiveUid = activeSiblingUid || getActiveSiblingUid(user.uid, verifiedSiblings);
+          if (resolvedActiveUid && resolvedActiveUid !== targetUid) {
             setActiveSiblingUid(resolvedActiveUid);
+            return;
           }
-          studentId = resolvedActiveUid;
-
-          // Compute live Consolidated Family Fee Summary across all linked siblings
-          const duesMap: Record<string, number> = {};
+          const duesMap: Record<string, number> = {
+            [stu.uid]: Number(ledgerPayload.summary?.totalDue || 0)
+          };
           await Promise.all(
-            siblingInfo.siblings.map(async (sib) => {
-              try {
-                const [snapByUid, snapByStuId] = await Promise.all([
-                  getDocs(query(collection(db, 'remitBills'), where('studentId', '==', sib.uid))),
-                  sib.studentId && sib.studentId !== sib.uid
-                    ? getDocs(query(collection(db, 'remitBills'), where('studentId', '==', sib.studentId)))
-                    : Promise.resolve(null),
-                ]);
-                const allBills = new Map<string, any>();
-                snapByUid.docs.forEach((d) => allBills.set(d.id, d.data()));
-                snapByStuId?.docs.forEach((d) => allBills.set(d.id, d.data()));
-                let dueSum = 0;
-                allBills.forEach((b) => {
-                  const st = String(b.status || '').toLowerCase();
-                  if (st !== 'paid' && st !== 'void' && st !== 'cancelled') {
-                    const tot = Number(b.totalAmount || 0);
-                    const paid = Number(b.paidAmount || 0);
-                    dueSum += Math.max(0, tot - paid);
-                  }
-                });
-                duesMap[sib.uid] = dueSum;
-              } catch {
-                duesMap[sib.uid] = 0;
-              }
-            })
-          );
-          setFamilyDuesByUid(duesMap);
-        }
-
-        const userDocRef = doc(db, 'users', studentId);
-        const userDoc = await getDoc(userDocRef);
-
-        if (!userDoc.exists()) {
-          setStudentRecord(null);
-          setLoading(false);
-          return;
-        }
-
-        const initialUserData = userDoc.data();
-        if (initialUserData.role !== 'student') {
-          setStudentRecord(null);
-          setLoading(false);
-          return;
-        }
-
-        if (initialUserData.status === 'pending') {
-          setStudentRecord({ isPending: true });
-          setLoading(false);
-          return;
-        }
-
-        const customId = initialUserData.permanentStudentId || initialUserData.studentId;
-
-        // 1. Listen to user profile real-time updates (e.g. advance balance, scholarship changes)
-        unsubUser = onSnapshot(userDocRef, (snap) => {
-          if (snap.exists()) {
-            const freshData = snap.data();
-            setStudentRecord((prev: any) => ({
-              ...(prev || {}),
-              ...freshData,
-              id: studentId,
-              name: freshData.fullName || freshData.name
-            }));
-          }
-        }, (err) => {
-          console.warn('Account: userDocRef subscription warning:', err?.message);
-        });
-
-        // 1b. Fetch student's own physical register folio reference (read-only, IDOR-safe)
-        getDocs(query(collection(db, 'student_physical_registers'), where('studentId', '==', studentId)))
-          .then((regSnap) => {
-            const list = regSnap.docs
-              .map((d) => {
-                const rd = d.data() as any;
-                const refStr = rd.physicalRegisterRef || (rd.registerNo && rd.folioPageNo ? `Reg ${rd.registerNo} / Page ${rd.folioPageNo}` : '');
-                return { academicYear: String(rd.academicYear || ''), physicalRegisterRef: String(refStr) };
+            verifiedSiblings
+              .filter((sib) => sib.uid !== stu.uid)
+              .map(async (sib) => {
+                try {
+                  const sibRes = await fetchSanitizedStudentFeeLedger({ studentUid: sib.uid });
+                  duesMap[sib.uid] = Number(sibRes.data?.summary?.totalDue || 0);
+                } catch {
+                  duesMap[sib.uid] = 0;
+                }
               })
-              .filter((r) => r.physicalRegisterRef)
-              .sort((a, b) => b.academicYear.localeCompare(a.academicYear));
-            setPhysicalRegisterRefs(list);
-          })
-          .catch(() => setPhysicalRegisterRefs([]));
+          );
+          if (!cancelled) setFamilyDuesByUid(duesMap);
+        }
 
-        // 2. Listen to settings/fee_structure
-        unsubSettings = onSnapshot(doc(db, 'settings', 'fee_structure'), (settingsSnap) => {
-          if (settingsSnap.exists()) {
-            const data = settingsSnap.data();
-            const structs = data.academic || [];
-
-            const normalize = (name: string) =>
-              (name || '').toLowerCase().replace(/^class\s+/, '').replace(/\s+/g, '').trim();
-            const targetClass = normalize(initialUserData.class);
-            const structure = structs.find((s: any) => normalize(s.className) === targetClass) || { tuition: '1000', annual: '12000' };
-
-            let tuitionFeeNum = Number(String(structure.tuition || '1000').replace(/[^0-9.]/g, ''));
-            if (initialUserData.scholarshipStatus === 'Provided' && initialUserData.scholarshipAmount) {
-              const deduction = Number(initialUserData.scholarshipAmount);
-              tuitionFeeNum = Math.max(0, tuitionFeeNum - deduction);
-            }
-            structure.tuitionFee = tuitionFeeNum;
-            structure.annualFee = Number(String(structure.annual || '12000').replace(/[^0-9.]/g, ''));
-            structure.admissionFee = Number(String(structure.admission || '0').replace(/[^0-9.]/g, ''));
-            structure.examFee = Number(String(structure.exam || '0').replace(/[^0-9.]/g, ''));
-            structure.computerFee = Number(String(structure.computer || '0').replace(/[^0-9.]/g, ''));
-            setFeeStructure(structure);
+        // Derive class fee structure from sanitized server payload
+        const fsRaw = (ledgerPayload as any).feeStructure;
+        if (fsRaw && Array.isArray(fsRaw.academic)) {
+          const normalize = (name: string) =>
+            (name || '').toLowerCase().replace(/^class\s+/, '').replace(/\s+/g, '').trim();
+          const targetClass = normalize(stu.class);
+          const matched = fsRaw.academic.find((s: any) => normalize(s.className) === targetClass) || { tuition: '1000', annual: '12000' };
+          let tuitionFeeNum = Number(String(matched.tuition || '1000').replace(/[^0-9.]/g, ''));
+          if (stu.scholarshipStatus === 'Provided' && stu.scholarshipAmount) {
+            tuitionFeeNum = Math.max(0, tuitionFeeNum - Number(stu.scholarshipAmount));
           }
-        }, (err) => {
-          console.warn('Account: fee_structure subscription warning:', err?.message);
-        });
-
-        // 3. Setup real-time queries for fees, transactions, remitBills, student_advances
-        const qFees1 = query(collection(db, 'studentFees'), where('studentId', '==', studentId));
-        const qFees2 = customId && customId !== studentId ? query(collection(db, 'studentFees'), where('studentId', '==', customId)) : null;
-
-        const qTx1 = query(collection(db, 'transactions'), where('studentId', '==', studentId));
-        const qTx2 = customId && customId !== studentId ? query(collection(db, 'transactions'), where('studentId', '==', customId)) : null;
-
-        const qBills1 = query(collection(db, 'remitBills'), where('studentId', '==', studentId));
-        const qBills2 = customId && customId !== studentId ? query(collection(db, 'remitBills'), where('studentId', '==', customId)) : null;
-
-        const qAdv1 = query(collection(db, 'student_advances'), where('studentId', '==', studentId));
-        const qAdv2 = customId && customId !== studentId ? query(collection(db, 'student_advances'), where('studentId', '==', customId)) : null;
-
-        let feesList1: any[] = [];
-        let feesList2: any[] = [];
-        let txList1: any[] = [];
-        let txList2: any[] = [];
-        let billsList1: any[] = [];
-        let billsList2: any[] = [];
-        let advList1: any[] = [];
-        let advList2: any[] = [];
-
-        const updateState = () => {
-          const combinedFees = Array.from(new Map([...feesList1, ...feesList2].map(item => [item.id || item.month, item])).values());
-          const combinedTx = Array.from(new Map([...txList1, ...txList2].map(item => [item.id, item])).values());
-          const combinedBills = Array.from(new Map([...billsList1, ...billsList2].map(item => [item.id, item])).values());
-          const combinedAdv = Array.from(new Map([...advList1, ...advList2].map(item => [item.id, item])).values());
-
-          setStudentRecord((prev: any) => ({
-            ...(prev || initialUserData),
-            id: studentId,
-            name: (prev?.fullName || prev?.name) || initialUserData.fullName || initialUserData.name,
-            fees: combinedFees,
-            remitBills: combinedBills
-          }));
-          setTransactions(combinedTx);
-          setRemitBills(combinedBills);
-          setAdvances(combinedAdv);
-          setLoading(false);
-        };
-
-        unsubFees1 = onSnapshot(qFees1, (snap) => {
-          feesList1 = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-          updateState();
-        }, (err) => {
-          console.warn('Account: qFees1 subscription warning:', err?.message);
-        });
-
-        if (qFees2) {
-          unsubFees2 = onSnapshot(qFees2, (snap) => {
-            feesList2 = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-            updateState();
-          }, (err) => {
-            console.warn('Account: qFees2 subscription warning:', err?.message);
+          setFeeStructure({
+            ...matched,
+            academicYear: fsRaw.academicYear || '2083',
+            tuitionFee: tuitionFeeNum,
+            annualFee: Number(String(matched.annual || '12000').replace(/[^0-9.]/g, '')),
+            admissionFee: Number(String(matched.admission || '0').replace(/[^0-9.]/g, '')),
+            examFee: Number(String(matched.exam || '0').replace(/[^0-9.]/g, '')),
+            computerFee: Number(String(matched.computer || '0').replace(/[^0-9.]/g, ''))
           });
         }
 
-        // MIGRATION-SAFE STATUS FILTER:
-        // Current transactions MUST have status 'SUCCESS' or 'OVERRIDE_SUCCESS'.
-        // For unmigrated historical records where status is undefined, verify it has a positive amount
-        // and is not marked cancelled/refunded, voided, or drafted.
+        // Physical register folio references (sanitized read-only)
+        const regRefs = (ledgerPayload.physicalRegisters || [])
+          .map((rd: any) => ({
+            academicYear: String(rd.academicYear || ''),
+            physicalRegisterRef: rd.registerNo && rd.folioPageNo ? `Reg ${rd.registerNo} / Page ${rd.folioPageNo}` : ''
+          }))
+          .filter((r: any) => r.physicalRegisterRef)
+          .sort((a: any, b: any) => b.academicYear.localeCompare(a.academicYear));
+        setPhysicalRegisterRefs(regRefs);
+
+        // Recognize active revenue transactions (excluding cancelled/refunded/void)
         const isRecognizedActiveRevenue = (t: any): boolean => {
-          if (t.status === 'SUCCESS' || t.status === 'OVERRIDE_SUCCESS') return true;
-          if (!t.status) {
-            return Boolean(Number(t.amount || 0) > 0 && !t.cancelledAt && !t.refundedAt && !t.isDraft && t.status !== 'CANCELLED' && t.status !== 'REFUNDED' && t.status !== 'VOID');
-          }
-          return false;
+          const st = String(t.status || '').toUpperCase();
+          if (st === 'SUCCESS' || st === 'OVERRIDE_SUCCESS' || st === 'PAID') return true;
+          if (!st) return Number(t.amount || 0) > 0;
+          return !['CANCELLED', 'REFUNDED', 'VOID', 'VOIDED', 'REVERSED'].includes(st);
         };
 
-        unsubTx1 = onSnapshot(qTx1, (snap) => {
-          txList1 = snap.docs.map(d => ({ id: d.id, ...d.data() })).filter(isRecognizedActiveRevenue);
-          updateState();
-        }, (err) => {
-          console.warn('Account: qTx1 subscription warning:', err?.message);
+        const sanitizedBills = Array.isArray(ledgerPayload.bills) ? ledgerPayload.bills : [];
+        const sanitizedLegacyFees = Array.isArray((ledgerPayload as any).studentFees) ? (ledgerPayload as any).studentFees : [];
+        const sanitizedTx = (Array.isArray(ledgerPayload.transactions) ? ledgerPayload.transactions : []).filter(isRecognizedActiveRevenue);
+        const sanitizedAdvances = Array.isArray(ledgerPayload.activeAdvances) ? ledgerPayload.activeAdvances : [];
+
+        setStudentRecord({
+          ...stu,
+          id: stu.uid,
+          name: stu.fullName || 'Student',
+          studentId: stu.permanentStudentId || stu.uid,
+          fees: sanitizedLegacyFees,
+          remitBills: sanitizedBills
         });
-
-        if (qTx2) {
-          unsubTx2 = onSnapshot(qTx2, (snap) => {
-            txList2 = snap.docs.map(d => ({ id: d.id, ...d.data() })).filter(isRecognizedActiveRevenue);
-            updateState();
-          }, (err) => {
-            console.warn('Account: qTx2 subscription warning:', err?.message);
-          });
-        }
-
-        unsubBills1 = onSnapshot(qBills1, (snap) => {
-          billsList1 = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-          updateState();
-        }, (err) => {
-          console.warn('Account: qBills1 subscription warning:', err?.message);
-        });
-
-        if (qBills2) {
-          unsubBills2 = onSnapshot(qBills2, (snap) => {
-            billsList2 = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-            updateState();
-          }, (err) => {
-            console.warn('Account: qBills2 subscription warning:', err?.message);
-          });
-        }
-
-        unsubAdv1 = onSnapshot(qAdv1, (snap) => {
-          advList1 = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-          updateState();
-        }, (err) => {
-          console.warn('Account: qAdv1 subscription warning:', err?.message);
-        });
-
-        if (qAdv2) {
-          unsubAdv2 = onSnapshot(qAdv2, (snap) => {
-            advList2 = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-            updateState();
-          }, (err) => {
-            console.warn('Account: qAdv2 subscription warning:', err?.message);
-          });
-        }
-
-      } catch (err: any) {
-        console.error('Account real-time init error:', err);
-        setError('Failed to setup ledger stream');
+        setRemitBills(sanitizedBills);
+        setTransactions(sanitizedTx);
+        setAdvances(sanitizedAdvances);
         setLoading(false);
+      } catch (err: any) {
+        if (!cancelled) {
+          console.error('Account sanitized ledger load error:', err);
+          setError(err?.message || 'Failed to load student fee ledger.');
+          setLoading(false);
+        }
       }
     });
 
     return () => {
+      cancelled = true;
       unsubAuth();
-      unsubUser();
-      unsubSettings();
-      unsubFees1();
-      unsubFees2();
-      unsubTx1();
-      unsubTx2();
-      unsubBills1();
-      unsubBills2();
-      unsubAdv1();
-      unsubAdv2();
     };
   }, [activeSiblingUid]);
 

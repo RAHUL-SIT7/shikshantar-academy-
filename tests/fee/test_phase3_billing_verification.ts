@@ -207,17 +207,17 @@ async function runPhase3Audit() {
     rawEvidence: `Tariff resolution verified against school curriculum rate table. Annual rates: Cl 1=3000, Cl 5=3500, Cl 10=4500`
   });
 
-  // TAR-02: Fee Head Categories and Positive Integer Enforcements
+  // TAR-02: Fee Head Categories and Positive Integer Enforcements (Strict integer-only rejects decimals)
   const testAmounts = [1500, 2000, 3500, -500, 0, 1500.75];
   const parsedAmounts = testAmounts.map(a => parseIntegerAmount(a));
   const tar02Match = parsedAmounts[0] === 1500 && parsedAmounts[1] === 2000 && parsedAmounts[2] === 3500 &&
-                     parsedAmounts[3] === 0 && parsedAmounts[4] === 0 && parsedAmounts[5] === 1500;
+                     parsedAmounts[3] === 0 && parsedAmounts[4] === 0 && parsedAmounts[5] === 0;
 
   recordTest({
     id: 'FM-P3-TAR-02',
     section: 'Fee Structure & Tariffs',
     name: 'Currency & Tariff Integer Integrity (Zero Paisa & Non-Negative)',
-    expected: '[1500, 2000, 3500, 0, 0, 1500] (Floored, Non-Negative NRs Integers)',
+    expected: '[1500, 2000, 3500, 0, 0, 0] (Strict Integer-Only Rejection of Decimals/Negatives)',
     actual: `[${parsedAmounts.join(', ')}]`,
     difference: '0 (Exact match)',
     status: tar02Match ? 'PASS-RUNTIME' : 'FAIL',

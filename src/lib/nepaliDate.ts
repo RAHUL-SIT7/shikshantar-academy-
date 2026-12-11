@@ -253,6 +253,42 @@ export const normalizeBSDateStr = (dateStr?: string): string => {
   return dateStr.replace(/\//g, '-').trim();
 };
 
+const BS_MONTH_ALIASES: Record<string, string> = {
+  baisakh: '01', baishakh: '01',
+  jestha: '02', jeth: '02',
+  ashadh: '03', ashad: '03', asar: '03',
+  shrawan: '04', shravan: '04', saun: '04',
+  bhadra: '05', bhadau: '05',
+  ashwin: '06', asoj: '06', ashuj: '06',
+  kartik: '07',
+  mangsir: '08', manghsir: '08',
+  poush: '09', paush: '09', pus: '09',
+  magh: '10',
+  falgun: '11', phalgun: '11', phagun: '11',
+  chaitra: '12', chait: '12',
+};
+
+/**
+ * Canonicalizes BS date strings ("2083-08-19", "2083/8/19", or "19 Mangsir 2083 B.S.")
+ * into zero-padded "YYYY-MM-DD" whenever recognizable.
+ */
+export const canonicalizeBSDateYMD = (dateStr?: string): string => {
+  const raw = String(dateStr || '').trim();
+  if (!raw) return '';
+  const ymd = raw.replace(/\//g, '-').match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:\b|$)/);
+  if (ymd) {
+    return `${ymd[1]}-${ymd[2].padStart(2, '0')}-${ymd[3].padStart(2, '0')}`;
+  }
+  const dmy = raw.replace(/\s*B\.?S\.?$/i, '').trim().match(/^(\d{1,2})\s+([A-Za-z]+)\s+(\d{4})$/);
+  if (dmy) {
+    const mm = BS_MONTH_ALIASES[dmy[2].toLowerCase()];
+    if (mm) {
+      return `${dmy[3]}-${mm}-${dmy[1].padStart(2, '0')}`;
+    }
+  }
+  return raw;
+};
+
 /**
  * Returns -1 if date1 < date2, 0 if equal, 1 if date1 > date2 in BS chronology
  */

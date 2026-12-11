@@ -1,0 +1,995 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ==========================================
+    // SECURITY HELPER FUNCTIONS (FAIL-CLOSED)
+    // ==========================================
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function userDocPath() {
+      return /databases/$(database)/documents/users/$(request.auth.uid);
+    }
+
+    function hasUserDoc() {
+      return isSignedIn() && exists(userDocPath());
+    }
+
+    function getUserData() {
+      return get(userDocPath()).data;
+    }
+
+    function isUserDocActive(u) {
+      return (!('deleted' in u) || u.deleted != true) &&
+        (!('active' in u) || u.active != false) &&
+        (!('status' in u) || !(u.status in [
+          'deleted', 'DELETED',
+          'AUTH_DELETED_PENDING_FINALIZATION', 'DELETION_PENDING',
+          'inactive', 'INACTIVE',
+          'suspended', 'SUSPENDED',
+          'blocked', 'BLOCKED',
+          'rejected', 'REJECTED',
+          'pending', 'PENDING',
+          'archived', 'ARCHIVED'
+        ]));
+    }
+
+    function isActiveUserDoc() {
+      return hasUserDoc() && isUserDocActive(getUserData());
+    }
+
+    function isBootstrapOwner() {
+      return isSignedIn() &&
+        request.auth.token != null &&
+        ('email' in request.auth.token) &&
+        request.auth.token.email == 'rahulsah4534@gmail.com' &&
+        ('email_verified' in request.auth.token) &&
+        request.auth.token.email_verified == true;
+    }
+
+    function isAdminData(u) {
+      return isUserDocActive(u) &&
+        ('role' in u) &&
+        u.role in ['admin', 'ADMIN', 'Admin'];
+    }
+
+    function isAdmin() {
+      return isBootstrapOwner() || (hasUserDoc() && isAdminData(getUserData()));
+    }
+
+    function isPrimaryAdminData(u) {
+      return isAdminData(u) &&
+        ('adminTier' in u) &&
+        u.adminTier in ['primary', 'PRIMARY'];
+    }
+
+    function isPrimaryAdmin() {
+      return isBootstrapOwner() || (hasUserDoc() && isPrimaryAdminData(getUserData()));
+    }
+
+    function isTeacherData(u) {
+      return isUserDocActive(u) &&
+        ('role' in u) &&
+        u.role in ['teacher', 'TEACHER', 'Teacher', 'class_teacher', 'CLASS_TEACHER'];
+    }
+
+    function isTeacher() {
+      return hasUserDoc() && isTeacherData(getUserData());
+    }
+
+    function isStudentData(u) {
+      return isUserDocActive(u) &&
+        ('role' in u) &&
+        u.role in ['student', 'STUDENT', 'Student'];
+    }
+
+    function isStudent() {
+      return hasUserDoc() && isStudentData(getUserData());
+    }
+
+    function isUserOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isStudentOwner(studentUid) {
+      return isSignedIn() && request.auth.uid == studentUid;
+    }
+
+    function normalizeClass(cls) {
+      return cls is string
+        ? (cls.size() > 6 && cls.lower().matches('^class\\s+.*') ? cls[6:cls.size()].trim() : cls.trim())
+        : '';
+    }
+
+    function matchesClass(cls1, cls2) {
+      return cls1 is string && cls2 is string && normalizeClass(cls1) == normalizeClass(cls2);
+    }
+
+    function extractRecordYear(data) {
+      return ('academicYear' in data && data.academicYear is string && data.academicYear != '')
+        ? data.academicYear
+        : (('academicYearId' in data && data.academicYearId is string && data.academicYearId != '')
+            ? data.academicYearId
+            : (('bsYear' in data && data.bsYear is int) ? string(data.bsYear) : ''));
+    }
+
+    function isAuthorizedClassTeacherData(u, data) {
+      let recYear = data != null ? extractRecordYear(data) : '';
+      let recSec = (data != null && ('section' in data) && data.section is string && data.section != '') ? data.section : 'A';
+      return data != null &&
+        ('class' in data) && data.class is string &&
+        ('primaryClassTeacher' in u) && u.primaryClassTeacher is string && u.primaryClassTeacher != '' &&
+        matchesClass(u.primaryClassTeacher, data.class) &&
+        ('primaryClassTeacherYear' in u) && u.primaryClassTeacherYear is string && u.primaryClassTeacherYear != '' &&
+        recYear != '' && (u.primaryClassTeacherYear == recYear || u.primaryClassTeacherYear.matches('^' + recYear + '.*')) &&
+        ('primaryClassTeacherSection' in u) && u.primaryClassTeacherSection is string && u.primaryClassTeacherSection != '' && (
+          u.primaryClassTeacherSection == 'All' || u.primaryClassTeacherSection == recSec
+        );
+    }
+
+    function checkClassTeacher(data) {
+      let u = getUserData();
+      return isTeacherData(u) && isAuthorizedClassTeacherData(u, data);
+    }
+
+    function isAuthorizedClassTeacher(data) {
+      return hasUserDoc() && checkClassTeacher(data);
+    }
+
+    function hasMatchingSubjectAssignmentKey(keys, data) {
+      let normClass = normalizeClass(data.class);
+      let compactClass = normClass.replace('\\s+', '');
+      let normSec = (('section' in data) && data.section is string && data.section != '') ? data.section : 'A';
+      let recYear = extractRecordYear(data);
+      let subjKey = data.subjectKey;
+      return normClass != '' && recYear != '' && keys.hasAny([
+        normClass + '_' + subjKey + '_' + normSec + '_' + recYear,
+        normClass + '_' + subjKey + '_All_' + recYear,
+        compactClass + '_' + subjKey + '_' + normSec + '_' + recYear,
+        compactClass + '_' + subjKey + '_All_' + recYear
+      ]);
+    }
+
+    function isAuthorizedSubjectTeacherData(u, data) {
+      return data != null &&
+        ('assignmentKeys' in u) && u.assignmentKeys is list &&
+        ('class' in data) && data.class is string &&
+        ('subjectKey' in data) && data.subjectKey is string && data.subjectKey != '' &&
+        hasMatchingSubjectAssignmentKey(u.assignmentKeys, data);
+    }
+
+    function checkTeacherForClass(data) {
+      let u = getUserData();
+      return isTeacherData(u) && (
+        isAuthorizedClassTeacherData(u, data) || isAuthorizedSubjectTeacherData(u, data)
+      );
+    }
+
+    function isAuthorizedTeacherForClass(data) {
+      return hasUserDoc() && checkTeacherForClass(data);
+    }
+
+    function isValidStandardSubjectMapping(key, displaySubject) {
+      return (key == 'Mathematics' && displaySubject in ['Mathematics', 'Math']) ||
+             (key == 'Science' && displaySubject == 'Science') ||
+             (key == 'English' && displaySubject == 'English') ||
+             (key == 'Nepali' && displaySubject == 'Nepali') ||
+             (key == 'SocialStudies' && displaySubject in ['Social Studies', 'Social', 'SocialStudies']) ||
+             (key == 'Computer' && displaySubject == 'Computer') ||
+             (key == 'HPE' && displaySubject in ['HPE', 'Health, Physical & Environmental Education']) ||
+             (key == 'Opt.Math' && displaySubject in ['Opt. Math', 'Optional Mathematics', 'Opt Math', 'Opt.Math']) ||
+             (key == 'MoralScience' && displaySubject in ['Moral Science', 'Moral']) ||
+             (key == 'GK' && displaySubject in ['GK', 'General Knowledge']) ||
+             (key == 'Drawing' && displaySubject == 'Drawing') ||
+             (key == 'Rhymes' && displaySubject == 'Rhymes');
+    }
+
+    function isValidSubjectMapping(data) {
+      let hasCustom = ('customSubjectId' in data) && data.customSubjectId is string && data.customSubjectId != '';
+      return (!hasCustom && isValidStandardSubjectMapping(data.subjectKey, data.subject)) ||
+        (hasCustom && isValidCustomSubjectMapping(data, data.customSubjectId));
+    }
+
+    function isValidCustomSubjectMapping(data, customId) {
+      let csRef = /databases/$(database)/documents/custom_subjects/$(customId);
+      let cs = get(csRef).data;
+      return exists(csRef) &&
+        cs.status == 'ACTIVE' &&
+        cs.name == data.subject &&
+        (cs.targetClass == 'All' || matchesClass(cs.targetClass, data.class)) &&
+        data.thFull == cs.thFullMarks &&
+        data.prFull == cs.prFullMarks &&
+        data.thPass == cs.thPassMarks &&
+        data.prPass == cs.prPassMarks;
+    }
+
+    function isValidMarksComponent(marks, fullMarks) {
+      return marks == null ||
+        (marks is number && marks >= 0 && marks <= fullMarks) ||
+        (marks is string && marks == 'AB');
+    }
+
+    function isCompletePublishedMarksComponent(marks, fullMarks) {
+      return fullMarks == 0
+        ? (marks == null || marks == 0)
+        : ((marks is number && marks >= 0 && marks <= fullMarks) || (marks is string && marks == 'AB'));
+    }
+
+    function isValidResultPayload(data) {
+      return (
+        data.thFull is number && data.thFull >= 0 &&
+        data.prFull is number && data.prFull >= 0 &&
+        data.fullMarks == data.thFull + data.prFull &&
+        data.thPass is number && data.thPass >= 0 && data.thPass <= data.thFull &&
+        data.prPass is number && data.prPass >= 0 && data.prPass <= data.prFull &&
+        isValidMarksComponent(data.thMarks, data.thFull) &&
+        isValidMarksComponent(data.prMarks, data.prFull) &&
+        (data.published != true || (
+          isCompletePublishedMarksComponent(data.thMarks, data.thFull) &&
+          isCompletePublishedMarksComponent(data.prMarks, data.prFull)
+        )) &&
+        data.studentUid is string && data.studentUid != '' &&
+        data.examId is string && data.examId != '' &&
+        data.subjectKey is string && data.subjectKey != '' &&
+        data.academicYear is string && data.academicYear != '' &&
+        data.class is string && data.class != '' &&
+        data.section is string && data.section != ''
+      );
+    }
+
+    function isParentExamPublished(examId) {
+      let exRef = /databases/$(database)/documents/exams/$(examId);
+      let ex = get(exRef).data;
+      return exists(exRef) && ex.published == true && ex.status == 'PUBLISHED';
+    }
+
+    function isParentExamDraftOrReview(examId) {
+      let exRef = /databases/$(database)/documents/exams/$(examId);
+      let ex = get(exRef).data;
+      return exists(exRef) &&
+        ex.published == false &&
+        ex.status in ['NOT STARTED', 'IN PROGRESS', 'DRAFT', 'READY FOR REVIEW', 'READY_FOR_REVIEW'];
+    }
+
+    function isParentExamApprovedForPublish(examId) {
+      let exRef = /databases/$(database)/documents/exams/$(examId);
+      let ex = get(exRef).data;
+      return exists(exRef) && ex.published == false && ex.status == 'APPROVED';
+    }
+
+    function matchesParentExamMetadata(data) {
+      let p = get(/databases/$(database)/documents/exams/$(data.examId)).data;
+      return matchesClass(data.class, p.class) &&
+        data.section == p.section &&
+        data.academicYear == p.academicYear;
+    }
+
+    function isDraftOrReviewExamStatus(status) {
+      return status in ['NOT STARTED', 'IN PROGRESS', 'DRAFT', 'READY FOR REVIEW', 'READY_FOR_REVIEW'];
+    }
+
+    function canUserManageExamResult(ex, d, u) {
+      return isUserDocActive(u) && ('role' in u) && (
+        (d.published == false && isDraftOrReviewExamStatus(ex.status) && (
+          u.role in ['admin', 'ADMIN', 'Admin'] ||
+          (u.role in ['teacher', 'TEACHER', 'Teacher', 'class_teacher', 'CLASS_TEACHER'] && (
+            isAuthorizedClassTeacherData(u, d) || isAuthorizedSubjectTeacherData(u, d)
+          ))
+        )) ||
+        (d.published == true && ex.status == 'APPROVED' && u.role in ['admin', 'ADMIN', 'Admin'])
+      );
+    }
+
+    function canManageExamResultWriteWithExam(ex, d) {
+      return ex.published == false && (
+        (isBootstrapOwner() && (
+          (d.published == false && isDraftOrReviewExamStatus(ex.status)) ||
+          (d.published == true && ex.status == 'APPROVED')
+        )) ||
+        (hasUserDoc() && canUserManageExamResult(ex, d, getUserData()))
+      );
+    }
+
+    function canManageExamResultWrite(d) {
+      let exRef = /databases/$(database)/documents/exams/$(d.examId);
+      return exists(exRef) && canManageExamResultWriteWithExam(get(exRef).data, d);
+    }
+
+    function canCreateResultWithExam(d, ex) {
+      return matchesClass(d.class, ex.class) &&
+        d.section == ex.section &&
+        d.academicYear == ex.academicYear &&
+        isValidSubjectMapping(d) &&
+        isValidResultPayload(d) &&
+        canManageExamResultWriteWithExam(ex, d);
+    }
+
+    function canUpdateResultDoc(d, r) {
+      return r.published != true &&
+        d.examId == r.examId &&
+        d.studentUid == r.studentUid &&
+        d.subjectKey == r.subjectKey &&
+        d.subject == r.subject &&
+        (!('customSubjectId' in r) ? !('customSubjectId' in d) : (('customSubjectId' in d) && d.customSubjectId == r.customSubjectId)) &&
+        d.thFull == r.thFull &&
+        d.prFull == r.prFull &&
+        d.thPass == r.thPass &&
+        d.prPass == r.prPass &&
+        d.fullMarks == r.fullMarks &&
+        matchesClass(d.class, r.class) &&
+        d.section == r.section &&
+        d.academicYear == r.academicYear &&
+        isValidResultPayload(d) &&
+        canManageExamResultWrite(d);
+    }
+
+    function canUserManageSummary(ex, d, u) {
+      return isUserDocActive(u) && ('role' in u) && (
+        (d.published == false && isDraftOrReviewExamStatus(ex.status) && (
+          u.role in ['admin', 'ADMIN', 'Admin'] ||
+          (u.role in ['teacher', 'TEACHER', 'Teacher', 'class_teacher', 'CLASS_TEACHER'] &&
+            isAuthorizedClassTeacherData(u, d))
+        )) ||
+        (d.published == true && ex.status == 'APPROVED' && u.role in ['admin', 'ADMIN', 'Admin'])
+      );
+    }
+
+    function canManageSummaryWriteWithExam(ex, d) {
+      return ex.published == false && (
+        (isBootstrapOwner() && (
+          (d.published == false && isDraftOrReviewExamStatus(ex.status)) ||
+          (d.published == true && ex.status == 'APPROVED')
+        )) ||
+        (hasUserDoc() && canUserManageSummary(ex, d, getUserData()))
+      );
+    }
+
+    function canManageSummaryWrite(d) {
+      let exRef = /databases/$(database)/documents/exams/$(d.examId);
+      return exists(exRef) && canManageSummaryWriteWithExam(get(exRef).data, d);
+    }
+
+    // ==========================================
+    // USER PROFILES & AUTHENTICATION
+    // ==========================================
+
+    match /users/{userId} {
+      allow read: if isUserOwner(userId) || isAdmin();
+
+      allow create: if isSignedIn() && (
+        (
+          request.auth.uid == userId &&
+          (!('role' in request.resource.data) || request.resource.data.role in ['student', 'guest']) &&
+          ('status' in request.resource.data) && request.resource.data.status == 'pending' &&
+          ('active' in request.resource.data) && request.resource.data.active == false &&
+          (!('deleted' in request.resource.data) || request.resource.data.deleted == false) &&
+          !('adminTier' in request.resource.data) &&
+          !('activeSessions' in request.resource.data) &&
+          !('primaryClassTeacher' in request.resource.data) &&
+          !('primaryClassTeacherYear' in request.resource.data) &&
+          !('primaryClassTeacherSection' in request.resource.data) &&
+          !('assignmentKeys' in request.resource.data) &&
+          !('teachingAssignments' in request.resource.data) &&
+          !('advanceBalance' in request.resource.data) &&
+          !('previousYearDue' in request.resource.data) &&
+          !('monthlyFee' in request.resource.data) &&
+          !('fees' in request.resource.data) &&
+          !('scholarship' in request.resource.data) &&
+          !('scholarshipStatus' in request.resource.data) &&
+          !('scholarshipAmount' in request.resource.data) &&
+          !('familyId' in request.resource.data) &&
+          !('linkedSiblingUids' in request.resource.data) &&
+          !('primarySiblingStudentId' in request.resource.data) &&
+          !('isPrimarySibling' in request.resource.data) &&
+          !('children' in request.resource.data) &&
+          !('permanentStudentId' in request.resource.data) &&
+          !('permanentTeacherId' in request.resource.data) &&
+          !('permanentAdminId' in request.resource.data) &&
+          !('adminIssuedPassword' in request.resource.data) &&
+          !('passwordIssuedAt' in request.resource.data) &&
+          !('passwordSetByAdminAt' in request.resource.data) &&
+          !('passwordSetByAdminUid' in request.resource.data) &&
+          !('billingHold' in request.resource.data) &&
+          !('academicStatus' in request.resource.data) &&
+          !request.resource.data.keys().hasAny([
+            'feeLifecycleStatus', 'admissionMonth', 'withdrawalMonth', 'reAdmissionMonth',
+            'hasTransportation', 'transportFee', 'transportStartMonth', 'transportEndMonth', 'transportRoute',
+            'hasComputer', 'computerFee',
+            'scholarshipStartMonth', 'scholarshipEndMonth', 'tuitionScholarshipNPR',
+            'scholarshipDescription', 'scholarshipReason', 'scholarshipRemarks',
+            'permanentStudentIdImmutable', 'permanentStudentIdAssignedAtIso', 'permanentStudentIdAssignedByUid',
+            'previousDue', 'previousYearBalance', 'backDues', 'otherFee', 'examFee', 'feeDue'
+          ])
+        ) ||
+        (
+          isAdmin() &&
+          (!('role' in request.resource.data) || request.resource.data.role != 'admin' || isPrimaryAdmin()) &&
+          (!('adminTier' in request.resource.data) || isPrimaryAdmin() || request.resource.data.adminTier == 'secondary') &&
+          (
+            isPrimaryAdmin() ||
+            (
+              !('discount' in request.resource.data) &&
+              request.resource.data.get('scholarshipAmount', 0) <= (
+                exists(/databases/$(database)/documents/settings/fee_policy) &&
+                ('concessionApprovalThreshold' in get(/databases/$(database)/documents/settings/fee_policy).data)
+                  ? get(/databases/$(database)/documents/settings/fee_policy).data.concessionApprovalThreshold
+                  : 500
+              ) &&
+              request.resource.data.get('tuitionScholarshipNPR', 0) <= (
+                exists(/databases/$(database)/documents/settings/fee_policy) &&
+                ('concessionApprovalThreshold' in get(/databases/$(database)/documents/settings/fee_policy).data)
+                  ? get(/databases/$(database)/documents/settings/fee_policy).data.concessionApprovalThreshold
+                  : 500
+              )
+            )
+          )
+        )
+      );
+
+      allow update: if (
+        isPrimaryAdmin() ||
+        (
+          isAdmin() &&
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['adminTier', 'discount']) &&
+          (
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['permanentStudentId', 'permanentStudentIdImmutable']) ||
+            (
+              resource.data.get('permanentStudentIdImmutable', false) != true &&
+              (!('permanentStudentId' in resource.data) || resource.data.permanentStudentId == null || resource.data.permanentStudentId == '')
+            )
+          ) &&
+          resource.data.role != 'admin' &&
+          request.resource.data.role != 'admin' &&
+          userId != request.auth.uid &&
+          // Secondary Admin cannot bypass Primary Admin approval for above-threshold scholarships/concessions
+          (
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+              'scholarshipAmount', 'tuitionScholarshipNPR', 'scholarshipStatus'
+            ]) ||
+            (
+              request.resource.data.get('scholarshipAmount', 0) <= (
+                exists(/databases/$(database)/documents/settings/fee_policy) &&
+                ('concessionApprovalThreshold' in get(/databases/$(database)/documents/settings/fee_policy).data)
+                  ? get(/databases/$(database)/documents/settings/fee_policy).data.concessionApprovalThreshold
+                  : 500
+              ) &&
+              request.resource.data.get('tuitionScholarshipNPR', 0) <= (
+                exists(/databases/$(database)/documents/settings/fee_policy) &&
+                ('concessionApprovalThreshold' in get(/databases/$(database)/documents/settings/fee_policy).data)
+                  ? get(/databases/$(database)/documents/settings/fee_policy).data.concessionApprovalThreshold
+                  : 500
+              )
+            )
+          )
+        ) ||
+        (
+          isUserOwner(userId) &&
+          (isActiveUserDoc() || isBootstrapOwner()) &&
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+            'role', 'adminTier', 'status', 'active', 'deleted', 'activeSessions',
+            'assignmentKeys', 'teachingAssignments',
+            'primaryClassTeacher', 'primaryClassTeacherYear', 'primaryClassTeacherSection',
+            'class', 'section', 'studentClass', 'rollNumber', 'rollNo',
+            'advanceBalance', 'previousYearDue', 'previousDue', 'previousYearBalance', 'backDues', 'feeDue',
+            'monthlyFee', 'fees', 'otherFee', 'examFee', 'discount',
+            'scholarship', 'scholarshipStatus', 'scholarshipAmount', 'tuitionScholarshipNPR',
+            'scholarshipStartMonth', 'scholarshipEndMonth', 'scholarshipDescription',
+            'scholarshipReason', 'scholarshipRemarks',
+            'feeLifecycleStatus', 'admissionMonth', 'withdrawalMonth', 'reAdmissionMonth',
+            'hasTransportation', 'transportFee', 'transportStartMonth', 'transportEndMonth', 'transportRoute',
+            'hasComputer', 'computerFee',
+            'familyId', 'linkedSiblingUids', 'primarySiblingStudentId', 'isPrimarySibling', 'children',
+            'permanentStudentId', 'permanentStudentIdImmutable',
+            'permanentStudentIdAssignedAtIso', 'permanentStudentIdAssignedByUid',
+            'permanentTeacherId', 'permanentAdminId',
+            'studentId', 'teacherId', 'adminId', 'staffId', 'authEmail',
+            'adminIssuedPassword', 'passwordIssuedAt', 'passwordSetByAdminAt', 'passwordSetByAdminUid',
+            'billingHold', 'academicStatus'
+          ]) &&
+          !(resource.data.get('deviceVerificationEnforced', false) == true && request.resource.data.get('deviceVerificationEnforced', false) != true)
+        )
+      );
+
+      allow delete: if isPrimaryAdmin() || (isAdmin() && resource.data.role != 'admin');
+    }
+
+    match /students/{studentId} {
+      allow read: if isSignedIn() && (
+        isAdmin() ||
+        (isActiveUserDoc() && isStudentOwner(studentId)) ||
+        (resource != null && isAuthorizedTeacherForClass(resource.data))
+      );
+      allow write: if isAdmin();
+    }
+
+    // ==========================================
+    // PUBLIC FORMS & SUBMISSIONS (SERVER-ROUTED ONLY)
+    // ==========================================
+
+    match /admissions/{admissionId} {
+      allow create: if false;
+      allow read, update, delete: if isAdmin();
+    }
+
+    match /contact_enquiries/{enquiryId} {
+      allow create: if false;
+      allow read, update, delete: if isAdmin();
+    }
+
+    match /alumni_submissions/{alumniId} {
+      allow create: if false;
+      allow read: if (resource != null && resource.data.status == 'approved') || isAdmin();
+      allow update, delete: if isAdmin();
+    }
+
+    // ==========================================
+    // PUBLIC / SCHOOL DATA & NOTICES
+    // ==========================================
+
+    match /notices/{noticeId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    match /school_data/{docId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    match /settings/{docId} {
+      allow read: if docId != "primary_approval_security" && (
+        docId in [
+          "contact_us",
+          "home_content",
+          "fee_structure",
+          "official_registered_docs",
+          "global",
+          "admissionFormConfig",
+          "calendar_meta"
+        ] ||
+        docId.matches('^calendar_.*') ||
+        (docId == "result_template" && isActiveUserDoc()) ||
+        isAdmin()
+      );
+      allow write: if !(docId in [
+        "primary_approval_security",
+        "fee_structure",
+        "fee_policy",
+        "fee_control_policy"
+      ]) && isAdmin();
+    }
+
+    match /template_versions/{versionId} {
+      allow read, write: if isAdmin();
+    }
+
+    match /site_content/{docId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    match /academic_years/{yearId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // ==========================================
+    // ACADEMIC & EXAMINATION RECORDS
+    // ==========================================
+
+    match /exams/{examId} {
+      allow read: if isSignedIn() && isActiveUserDoc() && (
+        isAdmin() ||
+        isTeacher() ||
+        (isStudent() && resource != null && resource.data.published == true && resource.data.status == 'PUBLISHED')
+      );
+      allow create: if (isAdmin() || (isTeacher() && isAuthorizedClassTeacher(request.resource.data))) &&
+        request.resource.data.status in ['NOT STARTED', 'IN PROGRESS', 'DRAFT'] &&
+        request.resource.data.published == false &&
+        (!('workflowMode' in request.resource.data) || request.resource.data.workflowMode in ['STANDALONE', 'CONNECTED']);
+
+      allow update: if (
+        resource != null &&
+        resource.data.status != 'PUBLISHED' && resource.data.published != true &&
+        request.resource.data.id == resource.data.id &&
+        matchesClass(request.resource.data.class, resource.data.class) &&
+        request.resource.data.section == resource.data.section &&
+        request.resource.data.academicYear == resource.data.academicYear &&
+        (!('workflowMode' in resource.data) || request.resource.data.workflowMode == resource.data.workflowMode) &&
+        (!('createdAt' in resource.data) || request.resource.data.createdAt == resource.data.createdAt) &&
+        (!('createdByUid' in resource.data) || request.resource.data.createdByUid == resource.data.createdByUid) &&
+        (!('createdByName' in resource.data) || request.resource.data.createdByName == resource.data.createdByName) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'status', 'published', 'subjectStatus', 'correctionsRequested', 'notes', 'updatedAt', 'updatedBy', 'updatedByUid', 'approvedAt', 'approvedBy', 'approvedByUid'
+        ]) &&
+        (
+          (
+            resource.data.status in ['NOT STARTED', 'IN PROGRESS', 'DRAFT'] &&
+            request.resource.data.status in ['IN PROGRESS', 'DRAFT', 'READY FOR REVIEW', 'READY_FOR_REVIEW'] &&
+            request.resource.data.published == false &&
+            (isAdmin() || isAuthorizedTeacherForClass(request.resource.data))
+          ) ||
+          (
+            resource.data.status in ['READY FOR REVIEW', 'READY_FOR_REVIEW'] &&
+            request.resource.data.status in ['DRAFT', 'APPROVED'] &&
+            request.resource.data.published == false &&
+            isAdmin()
+          ) ||
+          (
+            resource.data.status == 'APPROVED' &&
+            request.resource.data.status == 'PUBLISHED' &&
+            request.resource.data.published == true &&
+            isAdmin()
+          ) ||
+          (
+            resource.data.status == 'APPROVED' &&
+            request.resource.data.status == 'DRAFT' &&
+            request.resource.data.published == false &&
+            isAdmin()
+          )
+        )
+      );
+      allow delete: if isAdmin() && resource.data.status != 'PUBLISHED';
+    }
+
+    match /custom_subjects/{subjectId} {
+      allow read: if isSignedIn() && isActiveUserDoc();
+      allow write: if isAdmin();
+    }
+
+    match /student_subject_versions/{versionId} {
+      allow read: if isSignedIn() && (isAdmin() || isTeacher());
+      allow write: if false;
+    }
+
+    match /results/{resultId} {
+      allow get: if isSignedIn() && isActiveUserDoc() && (
+        isAdmin() ||
+        (resource != null && isAuthorizedTeacherForClass(resource.data)) ||
+        (
+          resource != null &&
+          resource.data.published == true &&
+          isParentExamPublished(resource.data.examId) &&
+          isStudentOwner(resource.data.studentUid)
+        )
+      );
+      allow list: if isSignedIn() && isActiveUserDoc() && (
+        isAdmin() ||
+        (resource != null && isAuthorizedTeacherForClass(resource.data)) ||
+        (resource != null && resource.data.published == true && isStudentOwner(resource.data.studentUid))
+      );
+      allow create: if isSignedIn() &&
+        resultId == request.resource.data.examId + '_' + request.resource.data.studentUid + '_' + request.resource.data.subjectKey &&
+        exists(/databases/$(database)/documents/exams/$(request.resource.data.examId)) &&
+        canCreateResultWithExam(request.resource.data, get(/databases/$(database)/documents/exams/$(request.resource.data.examId)).data);
+      allow update: if isSignedIn() && resource != null && canUpdateResultDoc(request.resource.data, resource.data);
+      allow delete: if isAdmin() && resource.data.published != true;
+    }
+
+    match /resultSummary/{summaryId} {
+      allow get: if isSignedIn() && isActiveUserDoc() && (
+        isAdmin() ||
+        (resource != null && isAuthorizedTeacherForClass(resource.data)) ||
+        (
+          resource != null &&
+          resource.data.published == true &&
+          isParentExamPublished(resource.data.examId) &&
+          isStudentOwner(resource.data.studentUid)
+        )
+      );
+      allow list: if isSignedIn() && isActiveUserDoc() && (
+        isAdmin() ||
+        (resource != null && isAuthorizedTeacherForClass(resource.data)) ||
+        (resource != null && resource.data.published == true && isStudentOwner(resource.data.studentUid))
+      );
+      allow create: if isSignedIn() && (
+        summaryId == request.resource.data.examId + '_' + request.resource.data.studentUid &&
+        exists(/databases/$(database)/documents/exams/$(request.resource.data.examId)) &&
+        matchesParentExamMetadata(request.resource.data) &&
+        request.resource.data.studentUid is string && request.resource.data.studentUid != '' &&
+        request.resource.data.totalMarks is number && request.resource.data.totalMarks >= 0 &&
+        request.resource.data.percentage is number && request.resource.data.percentage >= 0 && request.resource.data.percentage <= 100 &&
+        (request.resource.data.gpa == null || (request.resource.data.gpa is number && request.resource.data.gpa >= 0 && request.resource.data.gpa <= 4.0)) &&
+        canManageSummaryWrite(request.resource.data)
+      );
+      allow update: if isSignedIn() && resource != null && (
+        resource.data.published != true &&
+        summaryId == request.resource.data.examId + '_' + request.resource.data.studentUid &&
+        request.resource.data.examId == resource.data.examId &&
+        request.resource.data.studentUid == resource.data.studentUid &&
+        matchesClass(request.resource.data.class, resource.data.class) &&
+        request.resource.data.section == resource.data.section &&
+        request.resource.data.academicYear == resource.data.academicYear &&
+        request.resource.data.totalMarks is number && request.resource.data.totalMarks >= 0 &&
+        request.resource.data.percentage is number && request.resource.data.percentage >= 0 && request.resource.data.percentage <= 100 &&
+        (request.resource.data.gpa == null || (request.resource.data.gpa is number && request.resource.data.gpa >= 0 && request.resource.data.gpa <= 4.0)) &&
+        canManageSummaryWrite(request.resource.data)
+      );
+      allow delete: if isAdmin() && resource.data.published != true;
+    }
+
+    match /results_secure/{studentUid} {
+      allow read: if isSignedIn() && isActiveUserDoc() && (
+        isAdmin() ||
+        (resource != null && isAuthorizedClassTeacher(resource.data)) ||
+        isStudentOwner(studentUid)
+      );
+      allow create, update, delete: if isAdmin();
+
+      match /records/{recordId} {
+        allow get: if isSignedIn() && isActiveUserDoc() && (
+          isAdmin() ||
+          (resource != null && isAuthorizedTeacherForClass(resource.data)) ||
+          (
+            resource != null &&
+            resource.data.published == true &&
+            isParentExamPublished(resource.data.examId) &&
+            isStudentOwner(studentUid)
+          )
+        );
+        allow list: if isSignedIn() && isActiveUserDoc() && (
+          isAdmin() ||
+          (resource != null && isAuthorizedTeacherForClass(resource.data)) ||
+          (resource != null && resource.data.published == true && isStudentOwner(studentUid))
+        );
+        allow create: if isSignedIn() && (
+          recordId == request.resource.data.examId + '_' + studentUid + '_' + request.resource.data.subjectKey &&
+          request.resource.data.studentUid == studentUid &&
+          exists(/databases/$(database)/documents/exams/$(request.resource.data.examId)) &&
+          matchesParentExamMetadata(request.resource.data) &&
+          isValidSubjectMapping(request.resource.data) &&
+          isValidResultPayload(request.resource.data) &&
+          (
+            (request.resource.data.published == false && isParentExamDraftOrReview(request.resource.data.examId) && (isAdmin() || isAuthorizedTeacherForClass(request.resource.data))) ||
+            (request.resource.data.published == true && isParentExamApprovedForPublish(request.resource.data.examId) && isAdmin())
+          )
+        );
+        allow update: if isSignedIn() && (
+          resource.data.published != true &&
+          recordId == request.resource.data.examId + '_' + studentUid + '_' + request.resource.data.subjectKey &&
+          request.resource.data.studentUid == studentUid &&
+          request.resource.data.examId == resource.data.examId &&
+          request.resource.data.subjectKey == resource.data.subjectKey &&
+          request.resource.data.thFull == resource.data.thFull &&
+          request.resource.data.prFull == resource.data.prFull &&
+          request.resource.data.thPass == resource.data.thPass &&
+          request.resource.data.prPass == resource.data.prPass &&
+          request.resource.data.fullMarks == resource.data.fullMarks &&
+          matchesClass(request.resource.data.class, resource.data.class) &&
+          request.resource.data.section == resource.data.section &&
+          request.resource.data.academicYear == resource.data.academicYear &&
+          isValidSubjectMapping(request.resource.data) &&
+          isValidResultPayload(request.resource.data) &&
+          (
+            (request.resource.data.published == false && isParentExamDraftOrReview(request.resource.data.examId) && (isAdmin() || isAuthorizedTeacherForClass(request.resource.data))) ||
+            (request.resource.data.published == true && isParentExamApprovedForPublish(request.resource.data.examId) && isAdmin())
+          )
+        );
+        allow delete: if isAdmin() && resource.data.published != true;
+      }
+    }
+
+    match /student_enrollments/{enrollmentId} {
+      allow read: if isSignedIn() && isActiveUserDoc() && (
+        isAdmin() ||
+        (resource != null && (isStudentOwner(resource.data.studentId) || isStudentOwner(resource.data.studentUid))) ||
+        (resource != null && isAuthorizedTeacherForClass(resource.data))
+      );
+      allow write: if isAdmin();
+    }
+
+    match /userCalendars/{userId} {
+      allow read, write: if isAdmin() || (isActiveUserDoc() && isUserOwner(userId));
+
+      match /events/{eventId} {
+        allow read, write: if isAdmin() || (isActiveUserDoc() && isUserOwner(userId));
+      }
+
+      match /notes/{noteId} {
+        allow read, write: if isAdmin() || (isActiveUserDoc() && isUserOwner(userId));
+      }
+    }
+
+    match /user_sessions/{sessionId} {
+      allow read: if isSignedIn() && (resource == null || resource.data.userUid == request.auth.uid || isAdmin());
+      allow create: if isSignedIn() && (isActiveUserDoc() || isBootstrapOwner()) &&
+        request.resource.data.userUid == request.auth.uid &&
+        request.resource.data.status in ['ACTIVE', 'PENDING_VERIFICATION', 'LOGGED_OUT', 'REVOKED'] &&
+        request.resource.data.keys().size() <= 40;
+      allow update: if isSignedIn() && (isActiveUserDoc() || isBootstrapOwner()) &&
+        resource.data.userUid == request.auth.uid &&
+        request.resource.data.userUid == request.auth.uid &&
+        request.resource.data.status in ['ACTIVE', 'PENDING_VERIFICATION', 'LOGGED_OUT', 'REVOKED'] &&
+        request.resource.data.keys().size() <= 40;
+      allow delete: if false;
+    }
+
+    match /trusted_devices/{deviceId} {
+      allow read: if isSignedIn() && (resource == null || resource.data.userUid == request.auth.uid || isAdmin());
+      allow create: if isSignedIn() && (isActiveUserDoc() || isBootstrapOwner()) &&
+        request.resource.data.userUid == request.auth.uid &&
+        request.resource.data.keys().size() <= 25;
+      allow update: if isSignedIn() && (isActiveUserDoc() || isBootstrapOwner()) &&
+        resource.data.userUid == request.auth.uid &&
+        request.resource.data.userUid == request.auth.uid &&
+        request.resource.data.keys().size() <= 25;
+      allow delete: if false;
+    }
+
+    // ==========================================
+    // FINANCIAL LEDGERS & LOCKS (SERVER-AUTHORITATIVE)
+    // ==========================================
+
+    match /remitBills/{billId} {
+      allow read: if isAdmin() || (isStudent() && resource != null && isStudentOwner(resource.data.studentId));
+      allow create, update, delete: if false;
+    }
+
+    match /billItems/{itemId} {
+      allow read: if isAdmin() || (isStudent() && resource != null && isStudentOwner(resource.data.studentId));
+      allow create, update, delete: if false;
+    }
+
+    match /studentFees/{feeId} {
+      allow read: if isAdmin() || (isStudent() && resource != null && isStudentOwner(resource.data.studentId));
+      allow create, update, delete: if false;
+    }
+
+    match /transactions/{txId} {
+      allow read: if isAdmin() || (isStudent() && resource != null && isStudentOwner(resource.data.studentId));
+      allow create, update, delete: if false;
+    }
+
+    match /cash_ledger/{entryId} {
+      allow read: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /student_advances/{advanceId} {
+      allow read: if isAdmin() || (isStudent() && resource != null && isStudentOwner(resource.data.studentId));
+      allow create, update, delete: if false;
+    }
+
+    match /refund_records/{refundId} {
+      allow read: if isAdmin() || (isStudent() && resource != null && isStudentOwner(resource.data.studentId));
+      allow create, update, delete: if false;
+    }
+
+    match /excess_payment_requests/{reqId} {
+      allow read: if isAdmin() || (isStudent() && resource != null && isStudentOwner(resource.data.studentId));
+      allow create, update, delete: if false;
+    }
+
+    match /daily_cash_closings/{dateId} {
+      allow read: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /student_physical_registers/{regId} {
+      allow read: if isAdmin() || (isStudent() && resource != null && isStudentOwner(resource.data.studentId));
+      allow create, update: if isAdmin();
+      allow delete: if false;
+    }
+
+    match /fee_structure_versions/{versionId} {
+      allow read: if isSignedIn() && isActiveUserDoc();
+      allow create, update, delete: if false;
+    }
+
+    match /fee_approval_requests/{reqId} {
+      allow read: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /backup_export_jobs/{jobId} {
+      allow read: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /backup_restore_rehearsals/{auditId} {
+      allow read: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /ledger_audit_logs/{logId} {
+      allow read: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /audit_logs/{logId} {
+      allow read: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /document_sequences/{sequenceId} {
+      allow read: if isAdmin();
+      allow create, update: if isAdmin() && (
+        sequenceId in ['SEQ_STUDENT', 'SEQ_TEACHER', 'SEQ_ADMIN'] ||
+        sequenceId.matches('^SEQ_ENR_[0-9]{4}$') ||
+        sequenceId.matches('^RCP_[0-9]{4}$')
+      );
+      allow delete: if false;
+    }
+
+    match /annual_fee_locks/{lockId} {
+      allow read: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /admission_fee_locks/{lockId} {
+      allow read: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /billing_month_locks/{lockId} {
+      allow read: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /payment_receipt_locks/{lockId} {
+      allow read: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /physical_posting_locks/{lockId} {
+      allow read, write: if false;
+    }
+
+    match /fee_structure_publish_locks/{lockId} {
+      allow read, write: if false;
+    }
+
+    match /archived_student_fees/{archiveId} {
+      allow read: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /salary_structures/{structureId} {
+      allow read: if isAdmin() || (isTeacher() && request.auth.uid == structureId);
+      allow write: if isAdmin();
+    }
+
+    match /salary_records/{recordId} {
+      allow read: if isAdmin() || (isTeacher() && resource != null && resource.data.teacherId == request.auth.uid);
+      allow write: if isAdmin();
+    }
+
+    match /salary_requests/{requestId} {
+      allow read: if isAdmin() || (isTeacher() && resource != null && resource.data.teacherId == request.auth.uid);
+      allow create: if isAdmin() || (isTeacher() && request.resource.data.teacherId == request.auth.uid);
+      allow update, delete: if isAdmin();
+    }
+
+    // ==========================================
+    // PRIVATE NOTIFICATIONS COLLECTION
+    // ==========================================
+
+    match /notifications/{notificationId} {
+      allow read: if isSignedIn() && isActiveUserDoc() && (
+        resource.data.recipientUid == request.auth.uid || isAdmin()
+      );
+      allow create: if false;
+      allow update: if isSignedIn() && isActiveUserDoc() && (
+        resource.data.recipientUid == request.auth.uid &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read', 'readAt']) &&
+        request.resource.data.read is bool &&
+        (!('readAt' in request.resource.data) || request.resource.data.readAt is string) &&
+        request.resource.data.recipientUid == resource.data.recipientUid &&
+        request.resource.data.recipientRole == resource.data.recipientRole &&
+        request.resource.data.type == resource.data.type &&
+        request.resource.data.title == resource.data.title &&
+        request.resource.data.message == resource.data.message &&
+        request.resource.data.link == resource.data.link &&
+        request.resource.data.eventId == resource.data.eventId
+      );
+      allow delete: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

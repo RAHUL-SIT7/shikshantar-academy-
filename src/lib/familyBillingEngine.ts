@@ -391,33 +391,115 @@ export interface ExecuteFamilyPaymentParams {
   academicYear?: string;
   children: FamilyChildSummary[];
   cashTendered: number;
+  applyExistingAdvance?: boolean;
   customAllocations?: Record<string, number | string>;
   excessDecision?: 'ADVANCE' | 'RETURN' | null;
   advanceDesignatedChildId?: string;
+  businessDateBS?: string;
   operatorName?: string;
   operatorUid?: string;
   receiptNo?: string;
+  idempotencyKey?: string;
   remarks?: string;
+  approvalRequestId?: string;
+  approvalToken?: string;
+  idToken?: string;
   customDb?: Firestore;
 }
 
 /**
- * Executes an atomic, concurrency-safe Family Consolidated Cash Payment in Firestore.
- * Slices payment child-by-child with zero leakage, updates remit bills and student fees,
- * records single authoritative transaction & cash ledger entry, and logs an immutable audit trail.
+ * Executes an atomic, concurrency-safe Family Consolidated Cash Payment.
+ * Phase 10 Step 4 (NEW-01): In browser runtime, always routes fail-closed through the
+ * trusted server-authoritative endpoint POST /api/fees/payments/execute-family-cash
+ * (sending only sibling IDs and payment intent; the backend re-reads live Firestore
+ * remitBills, studentFees, and student_advances inside the transaction).
+ * Preserves the injected `customDb` branch strictly for legacy Node/emulator tests.
  */
 export async function executeFamilyCashFeePayment(params: ExecuteFamilyPaymentParams) {
-  const firestoreDb = params.customDb || db;
-
   if (!isValidIntegerCashInput(params.cashTendered)) {
     throw new Error(`Invalid Cash Tendered input: "${String(params.cashTendered)}". Cash amounts must be whole integer Nepalese Rupees without decimals, commas, spaces, or non-numeric characters.`);
   }
 
   const cashTendered = parseIntegerAmount(params.cashTendered);
 
-  if (cashTendered <= 0) {
+  if (!params.applyExistingAdvance && cashTendered <= 0) {
     throw new Error('Cash tendered must be a positive number greater than 0.');
   }
+
+  // Fail-closed browser path: NEVER execute direct Client-SDK Firestore financial writes.
+  if (typeof window !== 'undefined' && !params.customDb) {
+    const token =
+      params.idToken ||
+      (auth.currentUser ? await auth.currentUser.getIdToken() : '');
+
+    if (!token) {
+      const authErr: any = new Error(
+        'AUTH_REQUIRED: An authenticated administrator session is required to execute family cash payments.'
+      );
+      authErr.code = 'AUTH_REQUIRED';
+      throw authErr;
+    }
+
+    const childIds = (params.children || [])
+      .map((c) => String(c?.id || '').trim())
+      .filter(Boolean);
+
+    if (childIds.length === 0) {
+      throw new Error('At least one valid student is required for family cash payment.');
+    }
+
+    const sanitizedCustomAllocations: Record<string, number> | undefined = params.customAllocations
+      ? Object.entries(params.customAllocations).reduce((acc, [k, v]) => {
+          const cleanKey = String(k || '').trim();
+          if (cleanKey) {
+            acc[cleanKey] = parseIntegerAmount(v);
+          }
+          return acc;
+        }, {} as Record<string, number>)
+      : undefined;
+
+    const response = await fetch('/api/fees/payments/execute-family-cash', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`
+      },
+      body: JSON.stringify({
+        method: 'Cash',
+        guardianName: params.guardianName,
+        guardianPhone: params.guardianPhone,
+        academicYear: params.academicYear,
+        childIds,
+        cashTendered,
+        applyExistingAdvance: Boolean(params.applyExistingAdvance),
+        customAllocations: sanitizedCustomAllocations,
+        excessDecision: params.excessDecision ?? null,
+        advanceDesignatedChildId: params.advanceDesignatedChildId || '',
+        businessDateBS: params.businessDateBS || undefined,
+        receiptNo: params.receiptNo || undefined,
+        idempotencyKey: params.idempotencyKey || undefined,
+        remarks: params.remarks || '',
+        approvalRequestId: params.approvalRequestId || undefined,
+        approvalToken: params.approvalToken || undefined
+      })
+    });
+
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || !data?.success || !data?.result) {
+      const apiErr: any = new Error(
+        data?.error || `Family cash payment failed (HTTP ${response.status}).`
+      );
+      apiErr.code = data?.code || 'FAMILY_PAYMENT_FAILED';
+      apiErr.status = response.status;
+      if (data?.dateBS) apiErr.dateBS = data.dateBS;
+      if (data?.suggestedTargetId) apiErr.suggestedTargetId = data.suggestedTargetId;
+      throw apiErr;
+    }
+
+    return data.result;
+  }
+
+  const firestoreDb = params.customDb || db;
 
   const breakdown = calculateFamilyPaymentAllocation(
     params.children,

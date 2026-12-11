@@ -28,6 +28,8 @@ import {
 } from '../../lib/familyBillingEngine';
 import { NumericInput } from '../common/NumericInput';
 import { parseIntegerAmount } from '../../lib/cashPaymentEngine';
+import { useUnsavedWork } from '../../contexts/UnsavedWorkContext';
+import PrimaryAdminApprovalModal from './PrimaryAdminApprovalModal';
 
 interface FamilyConsolidatedBillingTabProps {
   students: any[];
@@ -59,6 +61,34 @@ export default function FamilyConsolidatedBillingTab({
   const [isProcessing, setIsProcessing] = useState(false);
   const [paymentSuccessData, setPaymentSuccessData] = useState<any | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [pendingIdempotencyKey, setPendingIdempotencyKey] = useState<string>('');
+  const [postClosingFamilyApproval, setPostClosingFamilyApproval] = useState<{
+    targetId: string;
+    studentId: string;
+    studentName: string;
+    amount: number;
+    guardianName: string;
+    childCount: number;
+    dateBS: string;
+    payload: {
+      guardianName: string;
+      guardianPhone: string;
+      academicYear: string;
+      children: FamilyChildSummary[];
+      cashTendered: number;
+      customAllocations?: Record<string, string>;
+      excessDecision: 'ADVANCE' | 'RETURN' | null;
+      advanceDesignatedChildId: string;
+      remarks: string;
+      idempotencyKey: string;
+    };
+  } | null>(null);
+
+  useUnsavedWork(
+    'family-consolidated-payment',
+    (showPaymentModal && !paymentSuccessData) || isProcessing,
+    'Family Consolidated Payment'
+  );
 
   // Derive family groups
   const allFamilyGroups = useMemo(() => {
@@ -102,6 +132,9 @@ export default function FamilyConsolidatedBillingTab({
     );
   }, [selectedFamily, cashTendered, isCustomMode, customAllocations, excessDecision, advanceDesignatedChildId]);
 
+  const generateFamilyIdempotencyKey = () =>
+    `FAM_${Date.now()}_${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
+
   const handleOpenPaymentModal = (family: FamilyGroup) => {
     setSelectedFamily(family);
     setCashTendered(family.totalFamilyPayable > 0 ? family.totalFamilyPayable.toString() : '');
@@ -112,6 +145,8 @@ export default function FamilyConsolidatedBillingTab({
     setRemarks('');
     setErrorMessage(null);
     setPaymentSuccessData(null);
+    setPendingIdempotencyKey(generateFamilyIdempotencyKey());
+    setPostClosingFamilyApproval(null);
     setShowPaymentModal(true);
   };
 
@@ -129,27 +164,86 @@ export default function FamilyConsolidatedBillingTab({
 
   const handleConfirmPayment = async () => {
     if (!selectedFamily || !paymentBreakdown) return;
+
+    const trimmedCash = String(cashTendered ?? '').trim();
+    if (!/^[0-9]+$/.test(trimmedCash) || parseIntegerAmount(trimmedCash) <= 0) {
+      setErrorMessage('Cash tendered must be a strictly positive whole integer NPR amount (no decimals or symbols).');
+      return;
+    }
+
+    const numericCash = parseIntegerAmount(trimmedCash);
+    const idempotencyKey = pendingIdempotencyKey || generateFamilyIdempotencyKey();
+    if (!pendingIdempotencyKey) {
+      setPendingIdempotencyKey(idempotencyKey);
+    }
+
+    const submissionPayload = {
+      guardianName: selectedFamily.guardianName,
+      guardianPhone: selectedFamily.guardianPhone,
+      academicYear,
+      children: selectedFamily.children,
+      cashTendered: numericCash,
+      customAllocations: isCustomMode ? { ...customAllocations } : undefined,
+      excessDecision,
+      advanceDesignatedChildId,
+      remarks,
+      idempotencyKey
+    };
+
     try {
       setIsProcessing(true);
       setErrorMessage(null);
 
-      const res = await executeFamilyCashFeePayment({
-        guardianName: selectedFamily.guardianName,
-        guardianPhone: selectedFamily.guardianPhone,
-        academicYear,
-        children: selectedFamily.children,
-        cashTendered: parseIntegerAmount(cashTendered),
-        customAllocations: isCustomMode ? customAllocations : undefined,
-        excessDecision,
-        advanceDesignatedChildId,
-        remarks
-      });
+      const res = await executeFamilyCashFeePayment(submissionPayload);
 
       setPaymentSuccessData(res);
+      setPendingIdempotencyKey('');
+      setPostClosingFamilyApproval(null);
       onRefresh();
     } catch (err: any) {
       console.error('Family payment failed:', err);
+      if (err?.code === 'DAILY_CASH_CLOSED') {
+        const primaryChild = selectedFamily.children[0];
+        setPostClosingFamilyApproval({
+          targetId: err.suggestedTargetId || idempotencyKey,
+          studentId: primaryChild?.id || '',
+          studentName: `${selectedFamily.guardianName} (${selectedFamily.children.length} ${selectedFamily.children.length === 1 ? 'child' : 'siblings'})`,
+          amount: numericCash,
+          guardianName: selectedFamily.guardianName,
+          childCount: selectedFamily.children.length,
+          dateBS: err.dateBS || getTodayBSDateYMD(),
+          payload: submissionPayload
+        });
+        setErrorMessage(null);
+        return;
+      }
       setErrorMessage(err.message || 'Payment processing failed. Please verify amounts and retry.');
+    } finally {
+      setIsProcessing(false);
+    }
+  };
+
+  const handleCompletePostClosingFamilyPayment = async ({
+    approvalRequestId,
+    approvalToken
+  }: {
+    approvalRequestId: string;
+    approvalToken: string;
+    reason: string;
+  }) => {
+    if (!postClosingFamilyApproval) return;
+    setIsProcessing(true);
+    setErrorMessage(null);
+    try {
+      const res = await executeFamilyCashFeePayment({
+        ...postClosingFamilyApproval.payload,
+        approvalRequestId,
+        approvalToken
+      });
+      setPaymentSuccessData(res);
+      setPendingIdempotencyKey('');
+      setPostClosingFamilyApproval(null);
+      onRefresh();
     } finally {
       setIsProcessing(false);
     }
@@ -655,6 +749,29 @@ export default function FamilyConsolidatedBillingTab({
             )}
           </div>
         </div>
+      )}
+
+      {postClosingFamilyApproval && (
+        <PrimaryAdminApprovalModal
+          isOpen={Boolean(postClosingFamilyApproval)}
+          onClose={() => setPostClosingFamilyApproval(null)}
+          title="Post-Closing Family Payment Authorization"
+          subtitle="Today's daily cash register is already closed and locked. Primary Admin approval is required to record this family cash payment."
+          operationType="POST_CLOSING_PAYMENT"
+          studentId={postClosingFamilyApproval.studentId}
+          studentName={postClosingFamilyApproval.studentName}
+          targetId={postClosingFamilyApproval.targetId}
+          amount={postClosingFamilyApproval.amount}
+          summaryRows={[
+            { label: 'Guardian / Family', value: postClosingFamilyApproval.guardianName },
+            { label: 'Siblings Included', value: `${postClosingFamilyApproval.childCount}` },
+            { label: 'Business Date (B.S.)', value: postClosingFamilyApproval.dateBS },
+            { label: 'Cash Tendered', value: `NRs. ${postClosingFamilyApproval.amount.toLocaleString()}` }
+          ]}
+          defaultReason={`Post-closing family cash collection for ${postClosingFamilyApproval.guardianName} on ${postClosingFamilyApproval.dateBS}`}
+          actionLabel="Approve & Collect Family Cash"
+          onApproved={handleCompletePostClosingFamilyPayment}
+        />
       )}
     </div>
   );

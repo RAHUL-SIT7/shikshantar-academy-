@@ -8,13 +8,11 @@ import {
   getDocs, 
   query, 
   where, 
-  orderBy,
-  addDoc,
-  updateDoc
+  orderBy
 } from 'firebase/firestore';
-import { formatBSDate, getBSYearMonthDate } from './nepaliDate';
+import { formatBSDate, formatBSDateYMD, getBSYearMonthDate } from './nepaliDate';
 import { recordLedgerAuditLog, getAuthoritativeActor } from './auditLogger';
-import { notifyStudentFeeEvent } from './feePolicyEngine';
+import { notifyStudentFeeEvent, computeApprovalPayloadHash } from './feePolicyEngine';
 
 export const NEPALI_MONTHS = [
   'Baisakh', 'Jestha', 'Ashadh', 'Shrawan', 'Bhadra', 'Ashwin',
@@ -344,11 +342,45 @@ export interface CashPaymentExecutionParams {
   existingAdvanceToConsume?: number | string;
   excessDecision?: 'ADVANCE' | 'RETURN' | null;
   adminRemarks?: string;
-  accountantRemarks?: string; // legacy alias
-  accountantName?: string; // legacy alias
-  accountantUid?: string; // legacy alias
+  primaryApprovalRequestId?: string;
   primaryApprovalToken?: string;
+  primaryApprovalExtra?: Record<string, unknown>;
+  businessDateBS?: string;
+  dateBS?: string;
   customDb?: any;
+}
+
+function canonicalizeBSDateToYMD(rawDate: string): string {
+  const clean = String(rawDate || '').trim();
+  if (!clean) return '';
+  const ymd = clean.replace(/\//g, '-').match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:\b|$)/);
+  if (ymd) return `${ymd[1]}-${ymd[2].padStart(2, '0')}-${ymd[3].padStart(2, '0')}`;
+  const mMap: Record<string, string> = {
+    baisakh: '01', baishakh: '01', jestha: '02', jeth: '02', ashadh: '03', ashad: '03', asar: '03',
+    shrawan: '04', shravan: '04', saun: '04', bhadra: '05', bhadau: '05', ashwin: '06', asoj: '06',
+    ashuj: '06', kartik: '07', mangsir: '08', manghsir: '08', poush: '09', paush: '09', pus: '09',
+    magh: '10', falgun: '11', phalgun: '11', phagun: '11', chaitra: '12', chait: '12'
+  };
+  const dmy = clean.replace(/\s*B\.?S\.?$/i, '').trim().match(/^(\d{1,2})\s+([A-Za-z]+)\s+(\d{4})$/);
+  if (dmy && mMap[dmy[2].toLowerCase()]) {
+    return `${dmy[3]}-${mMap[dmy[2].toLowerCase()]}-${dmy[1].padStart(2, '0')}`;
+  }
+  return clean;
+}
+
+function isClosingSnapLocked(snap: any): boolean {
+  if (!snap || typeof snap.exists !== 'function' || !snap.exists()) return false;
+  const data = snap.data() || {};
+  const status = String(data.status || '').trim().toUpperCase();
+  return status === 'CLOSED' || status === 'LOCKED' || data.isLocked === true;
+}
+
+async function computeSha256HexClient(input: string): Promise<string> {
+  const buf = new TextEncoder().encode(input);
+  const hashBuf = await crypto.subtle.digest('SHA-256', buf);
+  return Array.from(new Uint8Array(hashBuf))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
 }
 
 /**
@@ -392,7 +424,11 @@ export async function executeCashFeePayment(params: CashPaymentExecutionParams) 
   }
 
   const now = new Date();
-  const bsDate = formatBSDate(now);
+  const todayBsDate = formatBSDate(now);
+  const todayBsDateYMD = formatBSDateYMD(now);
+  const requestedDateRaw = String(params.businessDateBS || params.dateBS || '').trim();
+  const bsDate = requestedDateRaw || todayBsDate;
+  const bsDateYMD = requestedDateRaw ? (canonicalizeBSDateToYMD(requestedDateRaw) || requestedDateRaw) : todayBsDateYMD;
   const bsYear = getBSYearMonthDate(now).year;
   const cleanYear = String(params.academicYear || params.prefilledBillData?.academicYear || bsYear).replace(/\D/g, '') || String(bsYear);
   const operatorName = params.operatorName || 'Admin Fee Desk';
@@ -403,13 +439,68 @@ export async function executeCashFeePayment(params: CashPaymentExecutionParams) 
     throw new Error('A valid Receipt Number is required for cash payment execution.');
   }
 
+  // Browser Runtime: Delegate EXCLUSIVELY to server-authoritative /api/fees/payments/execute-cash endpoint
+  // Fail closed if unauthenticated so a browser runtime can never fall through to Client-SDK writes.
+  if (typeof window !== 'undefined' && !params.customDb) {
+    if (!auth.currentUser || typeof fetch !== 'function') {
+      throw new Error('AUTH_REQUIRED: Authenticated administrator session is required to execute cash fee payment via server.');
+    }
+    const idToken = await auth.currentUser.getIdToken();
+    const { customDb: _omitDb, student: rawStudentParam, ...restParams } = params;
+    const { fees: _omitClientFees, ...sanitizedStudent } = (rawStudentParam || {}) as any;
+    const res = await fetch('/api/fees/payments/execute-cash', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`
+      },
+      body: JSON.stringify({
+        ...restParams,
+        student: sanitizedStudent
+      })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.result) {
+      const codePrefix = data?.code ? `${data.code}: ` : '';
+      throw new Error(`${codePrefix}${data?.error || `Cash payment execution failed (HTTP ${res.status})`}`);
+    }
+    const serverRes = data.result;
+    const studentIdForNotify = params.student?.id;
+    if (studentIdForNotify) {
+      notifyStudentFeeEvent({
+        studentUid: studentIdForNotify,
+        eventType: 'PAYMENT_RECEIPT',
+        referenceNo: serverRes.receiptNo,
+        amount: serverRes.breakdown.amountApplied,
+        academicYear: cleanYear
+      }).catch(() => {});
+      if (serverRes.breakdown.advanceCreated > 0) {
+        notifyStudentFeeEvent({
+          studentUid: studentIdForNotify,
+          eventType: 'ADVANCE_CREDITED',
+          referenceNo: `${serverRes.receiptNo}_ADV`,
+          amount: serverRes.breakdown.advanceCreated,
+          academicYear: cleanYear
+        }).catch(() => {});
+      }
+    }
+    return serverRes;
+  }
+
   const txId = `TXN_${cleanReceipt}`;
   const paymentGroupId = params.paymentGroupId || `PAY_${cleanReceipt}`;
   const firestoreDb = params.customDb || db;
   const txDocRef = doc(firestoreDb, 'transactions', txId);
   const receiptLockRef = doc(firestoreDb, 'payment_receipt_locks', cleanReceipt);
   const cashLedgerDocRef = doc(firestoreDb, 'cash_ledger', `LEDGER_${cleanReceipt}`);
-  const dailyCloseRef = doc(firestoreDb, 'daily_cash_closings', bsDate);
+  const dailyCloseRef = doc(firestoreDb, 'daily_cash_closings', bsDateYMD || bsDate);
+  const legacyDailyCloseRef = bsDateYMD && bsDateYMD !== bsDate ? doc(firestoreDb, 'daily_cash_closings', bsDate) : null;
+  const approvalReqRef = params.primaryApprovalRequestId
+    ? doc(firestoreDb, 'fee_approval_requests', params.primaryApprovalRequestId.trim())
+    : null;
+  const precomputedApprovalTokenHash = params.primaryApprovalToken
+    ? await computeSha256HexClient(params.primaryApprovalToken.trim())
+    : '';
 
   // Security & Authority: Fail closed if authoritative actor cannot be resolved from Firestore
   const authoritativeActor = await getAuthoritativeActor();
@@ -447,11 +538,10 @@ export async function executeCashFeePayment(params: CashPaymentExecutionParams) 
     const existingTxSnap = await transaction.get(txDocRef);
     const existingLockSnap = await transaction.get(receiptLockRef);
     const dailyCloseSnap = await transaction.get(dailyCloseRef);
+    const legacyDailyCloseSnap = legacyDailyCloseRef ? await transaction.get(legacyDailyCloseRef) : null;
+    const approvalReqSnap = approvalReqRef ? await transaction.get(approvalReqRef) : null;
     if (existingTxSnap.exists() || existingLockSnap.exists()) {
       throw new Error(`Duplicate transaction detected for Receipt ${params.receiptNo}. Operation cancelled.`);
-    }
-    if (dailyCloseSnap.exists() && dailyCloseSnap.data()?.status === 'CLOSED' && !params.primaryApprovalToken) {
-      throw new Error(`DAILY_CASH_CLOSED: The cash register for ${bsDate} is already CLOSED. Re-opening by Primary Admin is required before recording additional cash transactions for this date.`);
     }
 
     // 2. Fetch student, remit bill, and active advances INSIDE transaction (ALL READS FIRST)
@@ -490,6 +580,83 @@ export async function executeCashFeePayment(params: CashPaymentExecutionParams) 
 
     if (breakdown.isExcess && !params.excessDecision) {
       throw new Error('Cash tendered exceeds Net Payable. Please select an overpayment decision (Return as Change or Credit as Advance) before confirming payment.');
+    }
+
+    const isDayClosed = isClosingSnapLocked(dailyCloseSnap) || isClosingSnapLocked(legacyDailyCloseSnap);
+    let shouldConsumeApprovalReqInTx = false;
+    if (isDayClosed) {
+      if (!params.primaryApprovalToken || !params.primaryApprovalRequestId || !approvalReqSnap || !approvalReqSnap.exists()) {
+        throw new Error(`DAILY_CASH_CLOSED: The cash register for ${bsDateYMD || bsDate} (${bsDate}) is already CLOSED/LOCKED. A verified single-use Primary Admin approval token and requestId are required before recording additional cash transactions for this date.`);
+      }
+      const reqData = approvalReqSnap.data() as Record<string, any>;
+      const reqStatus = String(reqData.status || '').trim().toUpperCase();
+      if (reqStatus === 'CONSUMED' || reqStatus === 'EXECUTED' || reqData.consumedAtMs || reqData.consumedAtIso) {
+        throw new Error('ALREADY_CONSUMED: Primary Admin approval token has already been consumed (single-use enforcement).');
+      }
+      if (reqStatus !== 'APPROVED') {
+        throw new Error(`NOT_APPROVED: Primary Admin approval request is not in APPROVED state (current: ${reqStatus}).`);
+      }
+      const expiresAtMs = Number(reqData.tokenExpiresAtMs || 0);
+      if (!expiresAtMs || Date.now() > expiresAtMs) {
+        throw new Error('EXPIRED: Primary Admin approval token has expired.');
+      }
+      if (!reqData.tokenHash || reqData.tokenHash !== precomputedApprovalTokenHash) {
+        throw new Error('TOKEN_MISMATCH: Invalid or forged Primary Admin approval token.');
+      }
+
+      // Full 5-tuple binding: operationType, studentId, amount, targetId, and canonical SHA-256 payloadHash
+      const reqOperationType = String(reqData.operationType || '').trim().toUpperCase();
+      const allowedClosedDayOps = new Set([
+        'DAILY_CASH_REOPEN_OVERRIDE',
+        'POST_CLOSING_PAYMENT',
+        'BACKDATED_MUTATION'
+      ]);
+      if (!allowedClosedDayOps.has(reqOperationType)) {
+        throw new Error(`OPERATION_MISMATCH: Primary Admin approval token is bound to operationType "${reqData.operationType}", which cannot authorize a closed-day cash payment.`);
+      }
+
+      if (String(reqData.studentId || '').trim() !== String(studentId || '').trim()) {
+        throw new Error('STUDENT_MISMATCH: Primary Admin approval token is bound to a different student.');
+      }
+
+      const approvedAmount = Math.round(Number(reqData.amount || 0));
+      if (approvedAmount !== breakdown.amountApplied && approvedAmount !== cashTendered) {
+        throw new Error(`AMOUNT_MISMATCH: Primary Admin approval token amount (NPR ${approvedAmount}) does not match payment amount (NPR ${breakdown.amountApplied}).`);
+      }
+
+      const reqTargetId = String(reqData.targetId || '').trim();
+      const validTargets = new Set(
+        [
+          cleanReceipt,
+          String(params.receiptNo || '').trim(),
+          String(params.prefilledBillData?.id || '').trim(),
+          bsDateYMD,
+          bsDate
+        ].filter(Boolean)
+      );
+      if (reqTargetId && !validTargets.has(reqTargetId)) {
+        throw new Error(`TARGET_MISMATCH: Primary Admin approval token targetId ("${reqTargetId}") does not match receipt/bill/date.`);
+      }
+
+      const expectedHashWithCallerExtra = computeApprovalPayloadHash({
+        operationType: reqOperationType,
+        studentId: String(studentId),
+        amount: approvedAmount,
+        targetId: reqTargetId,
+        extra: params.primaryApprovalExtra ?? (reqData.extra && typeof reqData.extra === 'object' ? reqData.extra : {})
+      });
+      const canonicalRecordHash = computeApprovalPayloadHash({
+        operationType: reqOperationType,
+        studentId: String(reqData.studentId || ''),
+        amount: approvedAmount,
+        targetId: reqTargetId,
+        extra: reqData.extra && typeof reqData.extra === 'object' ? reqData.extra : {}
+      });
+      if (!reqData.payloadHash || reqData.payloadHash !== canonicalRecordHash || reqData.payloadHash !== expectedHashWithCallerExtra) {
+        throw new Error('PAYLOAD_TAMPERED: Approval token payloadHash mismatch. Payment parameters were modified after Primary Admin approval.');
+      }
+
+      shouldConsumeApprovalReqInTx = true;
     }
 
     // Consume individual active advances in FIFO order (BUG-FEE-007 per-advance tracking)
@@ -712,8 +879,8 @@ export async function executeCashFeePayment(params: CashPaymentExecutionParams) 
 
     let advanceDocId: string | null = null;
     let refundDocId: string | null = null;
-    const approverName = params.accountantName || operatorName;
-    const approverRemarks = params.adminRemarks || params.accountantRemarks || '';
+    const approverName = operatorName;
+    const approverRemarks = params.adminRemarks || '';
 
     if (breakdown.isExcess) {
       if (params.excessDecision === 'ADVANCE') {
@@ -787,6 +954,18 @@ export async function executeCashFeePayment(params: CashPaymentExecutionParams) 
         advanceBalance: Math.max(0, currentAdv + advanceDelta),
         updatedAt: serverTimestamp()
       }, { merge: true });
+    }
+
+    if (shouldConsumeApprovalReqInTx && approvalReqRef) {
+      const consumedNowMs = Date.now();
+      transaction.update(approvalReqRef, {
+        status: 'CONSUMED',
+        consumedAtMs: consumedNowMs,
+        consumedAtIso: new Date(consumedNowMs).toISOString(),
+        consumedByUid: operatorUid,
+        consumedByName: operatorName,
+        consumedByTransactionId: txId
+      });
     }
 
     // Set deterministic receipt lock
@@ -972,38 +1151,56 @@ export async function executeCashFeePayment(params: CashPaymentExecutionParams) 
 }
 
 /**
- * Creates an Excess Payment Request when cash collection > net payable and Admin decision is pending.
+ * Creates an Excess Payment Request via the trusted server-authoritative endpoint
+ * POST /api/fees/excess-requests/create when cash collection > net payable and Admin decision is pending.
  */
-export async function createExcessPaymentRequest(params: CashPaymentExecutionParams) {
+export async function createExcessPaymentRequest(
+  params: CashPaymentExecutionParams & { idempotencyKey?: string }
+): Promise<string> {
+  const currentUser = auth.currentUser;
+  if (!currentUser) {
+    throw new Error('AUTH_REQUIRED: Active admin authentication is required to submit an excess payment request.');
+  }
+  const idToken = await currentUser.getIdToken();
+
   const cashCollection = parseIntegerAmount(params.cashCollection);
   const netPayable = parseIntegerAmount(params.netPayable);
-  const excessAmount = Math.max(0, cashCollection - netPayable);
+  const { fees: _ignoreStudentFees, ...safeStudent } = (params.student || {}) as any;
+  const safePaymentParams = JSON.parse(
+    JSON.stringify({
+      ...params,
+      student: safeStudent
+    })
+  );
 
-  const reqDocRef = await addDoc(collection(db, 'excess_payment_requests'), {
-    receiptNoDraft: params.receiptNo,
-    studentId: params.student.id,
-    permanentStudentId: params.student.permanentStudentId || params.student.studentId || null,
-    studentName: params.student.fullName || params.student.name,
-    class: params.student.class,
-    rollNumber: params.student.rollNumber || params.student.roll || '-',
-    academicYear: `${getBSYearMonthDate().year} BS`,
-    netPayable: netPayable,
-    cashCollection: cashCollection,
-    excessAmount: excessAmount,
-    cashierId: params.operatorUid || 'admin',
-    cashierName: params.operatorName || 'Admin Fee Desk',
-    paymentParams: JSON.parse(JSON.stringify(params)),
-    status: 'PENDING_ADMIN_DECISION',
-    createdAt: new Date().toISOString(),
-    createdAtBS: formatBSDate(new Date()),
-    timestamp: serverTimestamp()
+  const response = await fetch('/api/fees/excess-requests/create', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`
+    },
+    body: JSON.stringify({
+      studentId: params.student.id,
+      student: safeStudent,
+      cashCollection,
+      netPayable,
+      academicYear: params.academicYear || String(getBSYearMonthDate().year),
+      paymentParams: safePaymentParams,
+      idempotencyKey: params.idempotencyKey
+    })
   });
 
-  return reqDocRef.id;
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(data?.error || data?.code || `Failed to create excess payment request (HTTP ${response.status}).`);
+  }
+
+  return String(data.requestId || '');
 }
 
 /**
- * Processes an approved Admin decision on an excess payment request.
+ * Processes an approved Admin decision on an excess payment request via
+ * server-authoritative cash execution + POST /api/fees/excess-requests/decide.
  */
 export async function processAdminExcessDecision(
   requestId: string,
@@ -1011,45 +1208,50 @@ export async function processAdminExcessDecision(
   adminName: string,
   adminUid: string,
   remarks: string,
-  cachedPaymentParams: CashPaymentExecutionParams
+  cachedPaymentParams: CashPaymentExecutionParams,
+  approval?: { approvalRequestId?: string; approvalToken?: string; idempotencyKey?: string }
 ) {
+  const currentUser = auth.currentUser;
+  if (!currentUser) {
+    throw new Error('AUTH_REQUIRED: Active admin authentication is required to finalize an excess payment decision.');
+  }
+  const idToken = await currentUser.getIdToken();
+
   const finalParams: CashPaymentExecutionParams = {
     ...cachedPaymentParams,
     excessDecision: decision,
-    accountantName: adminName,
-    accountantUid: adminUid,
-    adminRemarks: remarks,
-    accountantRemarks: remarks
+    operatorName: adminName,
+    operatorUid: adminUid,
+    adminRemarks: remarks
   };
 
   const result = await executeCashFeePayment(finalParams);
 
-  // Update request doc
-  const reqRef = doc(db, 'excess_payment_requests', requestId);
-  await updateDoc(reqRef, {
-    status: decision === 'ADVANCE' ? 'APPROVED_AS_ADVANCE' : 'APPROVED_FOR_RETURN',
-    decisionBy: adminName,
-    decisionUid: adminUid,
-    decisionRemarks: remarks,
-    decisionAt: new Date().toISOString(),
-    completedTransactionId: result.transactionId
+  const response = await fetch('/api/fees/excess-requests/decide', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`
+    },
+    body: JSON.stringify({
+      requestId,
+      decision,
+      completedTransactionId: result.transactionId,
+      remarks: remarks || 'Admin decision executed',
+      approvalRequestId: approval?.approvalRequestId,
+      approvalToken: approval?.approvalToken,
+      idempotencyKey: approval?.idempotencyKey
+    })
   });
 
-  await recordLedgerAuditLog({
-    transactionId: result.transactionId,
-    receipt: result.receiptNo,
-    studentId: finalParams.student.id,
-    studentName: finalParams.student.name,
-    studentClass: finalParams.student.class,
-    actionType: decision === 'ADVANCE' ? 'EXCESS_APPROVED_ADVANCE' : 'EXCESS_APPROVED_RETURN',
-    previousValue: `Pending Excess Decision: NRs. ${result.breakdown.excessAmount.toLocaleString()}`,
-    newValue: `Processed as ${decision === 'ADVANCE' ? 'Student Advance Credit' : 'Returned Cash to Guardian'} | Decision by ${adminName}`,
-    reason: remarks || 'Admin decision executed',
-    adminName
-  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const err: any = new Error(data?.error || data?.code || `Failed to finalize excess payment decision (HTTP ${response.status}).`);
+    err.code = data?.code;
+    err.status = response.status;
+    err.responseData = data;
+    throw err;
+  }
 
   return result;
 }
-
-/** Backwards-compatible alias — strictly Admin role only */
-export const processAccountantExcessDecision = processAdminExcessDecision;

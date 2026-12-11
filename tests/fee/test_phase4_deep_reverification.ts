@@ -831,11 +831,12 @@ async function runPhase4DeepReverification() {
       scanMetrics['10. Malformed Decimal Cash Persisted in DB']++;
     }
 
-    // Cash Conservation check
+    // Cash Conservation check: physical cash + existing advance consumed = amount applied + advance created + change returned
     if (t.cashTendered !== undefined && t.amount !== undefined) {
       const adv = t.advanceCreated || 0;
       const chg = t.changeReturned || 0;
-      if (t.cashTendered !== (t.amount + adv + chg)) {
+      const advUsed = t.existingAdvanceConsumed || 0;
+      if ((t.cashTendered + advUsed) !== (t.amount + adv + chg)) {
         scanMetrics['16. Cash Conservation Violation (Cash != Alloc + Adv + Ret)']++;
       }
     }

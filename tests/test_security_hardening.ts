@@ -99,8 +99,8 @@ describe('Shikshantar Academy ERP — Comprehensive Security Hardening Test Suit
 
       assert.strictEqual(
         canPublishClassResult('teacher', classTeacher, '5', '2083', 'A'),
-        true,
-        'Primary Class teacher of Class 5 Sec A should have publish permission'
+        false,
+        'Primary Class teacher must NOT have publish permission (Admin-only publication policy)'
       );
 
       assert.strictEqual(

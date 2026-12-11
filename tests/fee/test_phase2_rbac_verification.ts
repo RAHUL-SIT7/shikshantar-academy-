@@ -187,7 +187,7 @@ async function seedTestFinancialRecords() {
   // 1. Remit Bill
   await adminDb.collection('remitBills').doc('TEST-BILL-001').set({
     billNo: 'RMT-2083-000101',
-    studentId: 'TEST-STU-001',
+    studentId: 'test_student1_uid',
     studentName: 'Aarav Sharma',
     academicYear: '2083',
     billingPeriod: 'Baisakh - Ashadh 2083',
@@ -200,7 +200,7 @@ async function seedTestFinancialRecords() {
   // 2. Transaction
   await adminDb.collection('transactions').doc('TEST-TXN-001').set({
     receiptNo: 'RCP-2083-000101',
-    studentId: 'TEST-STU-001',
+    studentId: 'test_student1_uid',
     studentName: 'Aarav Sharma',
     amount: 9600,
     status: 'SUCCESS',
@@ -210,7 +210,7 @@ async function seedTestFinancialRecords() {
 
   // 3. Student Fee Line Item
   await adminDb.collection('studentFees').doc('TEST-FEE-001').set({
-    studentId: 'TEST-STU-001',
+    studentId: 'test_student1_uid',
     studentName: 'Aarav Sharma',
     month: 'Baisakh',
     feeType: 'Tuition Fee',
@@ -232,7 +232,7 @@ async function seedTestFinancialRecords() {
 
   // 5. Student Advance Record
   await adminDb.collection('student_advances').doc('TEST-ADV-001').set({
-    studentId: 'TEST-STU-001',
+    studentId: 'test_student1_uid',
     studentName: 'Aarav Sharma',
     amount: 400,
     remainingCredit: 400,
@@ -550,7 +550,9 @@ async function runPhase2SecuritySuite() {
       console.log(`   Expected: HTTP ${f.expectedStatus}, Got: HTTP ${f.actualStatus}`);
     });
     console.log('');
+    process.exit(1);
   }
+  process.exit(0);
 }
 
 runPhase2SecuritySuite();

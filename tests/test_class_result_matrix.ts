@@ -395,8 +395,8 @@ function runMatrixEngineTests() {
     const pass = row.isComplete === true &&
       row.missingSubjectCount === 0 &&
       row.overallStatus === 'PASSED' &&
-      row.overallGrade === 'A' &&
-      row.overallGpa !== null &&
+      row.overallGrade === 'A+' &&
+      row.overallGpa === 3.73 &&
       row.rank === null &&
       row.isProvisionalRank === false &&
       row.provisionalRank === null;

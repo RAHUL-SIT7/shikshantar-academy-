@@ -691,6 +691,7 @@ export async function runPartATests(): Promise<void> {
     const studentA = await createClientContext({ role: 'student', emailPrefix: 'session_usr_a' });
     const studentB = await createClientContext({ role: 'student', emailPrefix: 'session_usr_b' });
 
+    const sid17 = `sess_auth17_${Date.now()}`;
     // studentA attempts to register login session with userUid = studentB.uid
     const res = await fetch('http://127.0.0.1:3000/api/auth/record-login', {
       method: 'POST',
@@ -699,6 +700,7 @@ export async function runPartATests(): Promise<void> {
         Authorization: `Bearer ${studentA.token}`,
       },
       body: JSON.stringify({
+        sessionId: sid17,
         userUid: studentB.uid,
         email: studentB.email,
         role: 'student',
@@ -708,8 +710,8 @@ export async function runPartATests(): Promise<void> {
     const data = await res.json();
     // Server enforces session isolation: session is bound to authUser.uid (studentA), not client-spoofed studentB!
     const sessionDoc = await adminDb.collection('user_sessions').doc(data.sessionId || 'none').get();
-    const boundUid = sessionDoc.exists ? sessionDoc.data()?.userUid : studentA.uid;
-    const passed = boundUid === studentA.uid && boundUid !== studentB.uid;
+    const boundUid = sessionDoc.exists ? sessionDoc.data()?.userUid : null;
+    const passed = res.ok && sessionDoc.exists && boundUid === studentA.uid && boundUid !== studentB.uid;
     recordTest({
       id: 'AUTH-17',
       category: 'AUTHENTICATION',
@@ -719,7 +721,7 @@ export async function runPartATests(): Promise<void> {
       operation: 'Adversarial userUid spoofing in session registration',
       expected: 'Session created bound to token caller (studentA), not spoofed target (studentB)',
       actual: `Authoritative session userUid: ${boundUid}`,
-      difference: passed ? 'None (Matched)' : 'Spoofed userUid accepted',
+      difference: passed ? 'None (Matched)' : 'Spoofed userUid accepted or session not created',
       status: passed ? 'PASS-RUNTIME' : 'FAIL',
       rawOutput: JSON.stringify(sessionDoc.data() || {}),
       exitCode: 0,
@@ -744,21 +746,23 @@ export async function runPartATests(): Promise<void> {
   // Test 18: Concurrent sessions (multiple logins from separate devices)
   try {
     const student = await createClientContext({ role: 'student', emailPrefix: 'concurrent_usr' });
+    const sid18a = `sess_auth18a_${Date.now()}`;
+    const sid18b = `sess_auth18b_${Date.now()}`;
     const res1 = await fetch('http://127.0.0.1:3000/api/auth/record-login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${student.token}` },
-      body: JSON.stringify({ deviceType: 'Windows PC / Windows', browser: 'Chrome' }),
+      body: JSON.stringify({ sessionId: sid18a, deviceType: 'Windows PC / Windows', browser: 'Chrome' }),
     });
     const d1 = await res1.json();
 
     const res2 = await fetch('http://127.0.0.1:3000/api/auth/record-login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${student.token}` },
-      body: JSON.stringify({ deviceType: 'iPhone / iOS', browser: 'Safari' }),
+      body: JSON.stringify({ sessionId: sid18b, deviceType: 'iPhone / iOS', browser: 'Safari' }),
     });
     const d2 = await res2.json();
 
-    const uniqueSessions = d1.sessionId && d2.sessionId && d1.sessionId !== d2.sessionId;
+    const uniqueSessions = res1.ok && res2.ok && d1.sessionId && d2.sessionId && d1.sessionId !== d2.sessionId;
     recordTest({
       id: 'AUTH-18',
       category: 'AUTHENTICATION',

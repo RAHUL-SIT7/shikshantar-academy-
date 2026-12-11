@@ -339,7 +339,7 @@ export default function LedgerAuditLogTab({ transactions = [], students = [] }: 
 
                 <div style="display: flex; justify-content: space-between; margin-top: 50px; font-size: 11px;">
                     <div>
-                        <div style="border-top: 1px solid #000; width: 220px; text-align: center; padding-top: 4px; font-weight: bold;">Verified By (Accountant)</div>
+                        <div style="border-top: 1px solid #000; width: 220px; text-align: center; padding-top: 4px; font-weight: bold;">Verified By (Accounts Desk)</div>
                     </div>
                     <div>
                         <div style="border-top: 1px solid #000; width: 220px; text-align: center; padding-top: 4px; font-weight: bold;">Authorized Administrator Signature</div>

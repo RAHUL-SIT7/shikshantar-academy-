@@ -516,36 +516,67 @@ export async function runPartCTests(): Promise<void> {
     recordTest({ id: 'SEC-16', category: 'FIRESTORE RULES', scenario: 'Teacher write refund', command: 'setDoc', input: {}, operation: 'Write', expected: 'DENIED', actual: err.message, difference: err.message, status: 'FAIL', rawOutput: err.stack, exitCode: 1 });
   }
 
-  // 17. Unauthenticated user submits admission application -> ALLOWED (public form)
+  // 17. Direct guest write to admissions -> DENIED; server-verified CAPTCHA submission -> ALLOWED (201)
   try {
-    let allowed = false;
-    const admissionId = `adm_pub_${Date.now()}`;
+    let directDenied = false;
+    let apiSubmitted = false;
+    let createdId = '';
     try {
-      await setDoc(doc(guest.db, 'admissions', admissionId), {
-        applicantName: 'Prospective Student',
+      await setDoc(doc(guest.db, 'admissions', `adm_direct_${Date.now()}`), {
+        studentName: 'Direct Bypass Student',
         email: 'applicant@example.com',
         targetClass: 'Class 1',
-        submittedAt: new Date().toISOString(),
       });
-      const checkDoc = await adminDb.collection('admissions').doc(admissionId).get();
-      allowed = checkDoc.exists;
+    } catch {
+      directDenied = true;
+    }
+    try {
+      const chRes = await fetch('http://127.0.0.1:3000/api/auth/verify-captcha');
+      const ch = await chRes.json();
+      const match = String(ch.question || '').match(/(\d+)\s*\+\s*(\d+)/);
+      const ans = match ? Number(match[1]) + Number(match[2]) : 0;
+      const verRes = await fetch('http://127.0.0.1:3000/api/auth/verify-captcha', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ challengeToken: ch.challengeToken, answer: ans })
+      });
+      const verData = await verRes.json();
+      const subRes = await fetch('http://127.0.0.1:3000/api/public/submit-admission', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          verificationToken: verData.verificationToken,
+          formData: {
+            studentName: 'Prospective Student',
+            email: 'applicant@example.com',
+            targetClass: 'Class 1'
+          }
+        })
+      });
+      const subData = await subRes.json();
+      createdId = subData.id || '';
+      if (subRes.status === 201 && createdId) {
+        const checkDoc = await adminDb.collection('admissions').doc(createdId).get();
+        apiSubmitted = checkDoc.exists;
+      }
     } catch (_) {}
+    const passed = directDenied && apiSubmitted;
     recordTest({
       id: 'SEC-17',
       category: 'FIRESTORE RULES',
-      scenario: 'Public admission enquiry creation allowed for guests',
-      command: 'setDoc(guestDb, admissions/admissionId)',
+      scenario: 'Direct guest admission write denied; CAPTCHA-verified public API submission succeeds',
+      command: 'setDoc(guestDb, admissions) DENIED + POST /api/public/submit-admission 201',
       input: { caller: 'GUEST', collection: 'admissions' },
-      operation: 'Public admissions form submission',
-      expected: 'ALLOWED (Public form)',
-      actual: allowed ? 'ALLOWED (Application recorded)' : 'DENIED (Unexpected block)',
-      difference: allowed ? 'None (Matched)' : 'Public admission blocked',
-      status: allowed ? 'PASS-RUNTIME' : 'FAIL',
-      rawOutput: `allowed=${allowed}`,
+      operation: 'Public admissions form submission via hardened server endpoint',
+      expected: 'Direct client write DENIED, server CAPTCHA-verified submission ALLOWED',
+      actual: `directDenied=${directDenied}, apiSubmitted=${apiSubmitted} (${createdId})`,
+      difference: passed ? 'None (Matched)' : 'Direct write allowed or server admission submission failed',
+      status: passed ? 'PASS-RUNTIME' : 'FAIL',
+      rawOutput: `directDenied=${directDenied}, apiSubmitted=${apiSubmitted}`,
       exitCode: 0,
     });
   } catch (err: any) {
-    recordTest({ id: 'SEC-17', category: 'FIRESTORE RULES', scenario: 'Guest admission', command: 'setDoc', input: {}, operation: 'Create', expected: 'ALLOWED', actual: err.message, difference: err.message, status: 'FAIL', rawOutput: err.stack, exitCode: 1 });
+    recordTest({ id: 'SEC-17', category: 'FIRESTORE RULES', scenario: 'Guest admission', command: 'setDoc', input: {}, operation: 'Create', expected: 'ALLOWED via API', actual: err.message, difference: err.message, status: 'FAIL', rawOutput: err.stack, exitCode: 1 });
   }
 
   // 18. Guest reads admissions collection -> DENIED (admissions read restricted to Admin)

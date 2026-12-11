@@ -171,19 +171,39 @@ assert(
     targetClass: '5',
     targetAcademicYear: '2083',
     targetSection: 'A'
-  }).allowed === true,
-  'Authorized Class Teacher can publish from READY FOR REVIEW'
+  }).allowed === false,
+  'Class Teacher cannot bypass Admin approval or publish results (Admin-only policy)'
 );
 
-// Admin can publish
+// Two-step Admin approval required: READY FOR REVIEW -> APPROVED -> PUBLISHED
 assert(
   validateLifecycleTransition({
     currentStatus: 'READY FOR REVIEW',
     targetStatus: 'PUBLISHED',
     userRole: 'admin',
     targetClass: '5'
+  }).allowed === false,
+  'Direct READY FOR REVIEW -> PUBLISHED rejected even for Admin (must be APPROVED first)'
+);
+
+assert(
+  validateLifecycleTransition({
+    currentStatus: 'READY FOR REVIEW',
+    targetStatus: 'APPROVED',
+    userRole: 'admin',
+    targetClass: '5'
   }).allowed === true,
-  'Admin can publish from READY FOR REVIEW'
+  'Admin can approve exam from READY FOR REVIEW'
+);
+
+assert(
+  validateLifecycleTransition({
+    currentStatus: 'APPROVED',
+    targetStatus: 'PUBLISHED',
+    userRole: 'admin',
+    targetClass: '5'
+  }).allowed === true,
+  'Admin can publish from APPROVED'
 );
 
 // Invalid jump: NOT STARTED -> PUBLISHED
@@ -398,10 +418,14 @@ assert(
   'Legacy profile without primaryClassTeacher fails closed'
 );
 
-// canPublishClassResult check
+// canPublishClassResult check (strictly Admin-only policy)
 assert(
-  canPublishClassResult('teacher', { primaryClassTeacher: '5', primaryClassTeacherYear: '2083', primaryClassTeacherSection: 'All' }, '5', '2083', 'A') === true,
-  'canPublishClassResult allows authorized Class Teacher'
+  canPublishClassResult('teacher', { primaryClassTeacher: '5', primaryClassTeacherYear: '2083', primaryClassTeacherSection: 'All' }, '5', '2083', 'A') === false,
+  'canPublishClassResult denies Class Teacher (Admin-only publish policy)'
+);
+assert(
+  canPublishClassResult('admin', null, '5', '2083', 'A') === true,
+  'canPublishClassResult allows Admin'
 );
 assert(
   canPublishClassResult('teacher', { primaryClassTeacher: '5', primaryClassTeacherYear: '2082', primaryClassTeacherSection: 'All' }, '5', '2083', 'A') === false,

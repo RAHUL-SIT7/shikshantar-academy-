@@ -12,6 +12,7 @@
  * ============================================================================
  */
 
+import http from 'node:http';
 import admin from 'firebase-admin';
 import { signInWithCustomToken } from 'firebase/auth';
 import { auth, db as clientDb } from '../../src/firebase';
@@ -20,6 +21,7 @@ import { cancelPaymentTransaction } from '../../src/lib/paymentCancellationEngin
 import { processPaymentRefund } from '../../src/lib/paymentRefundEngine';
 import { releaseBillUniquenessLocks, generateSingleStudentBillTransactionally } from '../../src/lib/atomicBillingTransactionEngine';
 
+process.env.USE_FIREBASE_EMULATOR = 'true';
 const REQUIRED_PROJECT_ID = 'demo-shikshantar-test';
 const PROD_PROJECT_ID = 'project-4b410c97-a152-49e7-940';
 const PROD_DB_ID = 'ai-studio-2507c181-4e37-4730-b71a-25b639c27e22';
@@ -27,6 +29,7 @@ const PROD_DB_ID = 'ai-studio-2507c181-4e37-4730-b71a-25b639c27e22';
 const activeFirestoreHost = process.env.FIRESTORE_EMULATOR_HOST;
 const activeAuthHost = process.env.FIREBASE_AUTH_EMULATOR_HOST;
 const activeProject = process.env.GCLOUD_PROJECT || REQUIRED_PROJECT_ID;
+process.env.GCLOUD_PROJECT = activeProject;
 
 console.log('================================================================');
 console.log('🔒 CRITICAL PRODUCTION SAFETY LOCK PRE-FLIGHT CHECK — PHASE 5');
@@ -80,6 +83,24 @@ async function runPhase5ForensicSuite() {
   console.log('\n================================================================');
   console.log('🚀 EXECUTING PHASE 5 FORENSIC VERIFICATION');
   console.log('================================================================\n');
+
+  // Start real local Express server so /api/audit/log hits live Admin SDK route against Emulator
+  const { createApp } = await import('../../server');
+  const app = await createApp({ skipVite: true, skipOutboxWorker: true });
+  const apiServer = http.createServer(app);
+  await new Promise<void>((resolve) => apiServer.listen(0, '127.0.0.1', resolve));
+  const addr: any = apiServer.address();
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  const origFetch = globalThis.fetch.bind(globalThis);
+  globalThis.fetch = ((input: any, init?: any) => {
+    if (typeof input === 'string' && input.startsWith('/api/')) {
+      return origFetch(`${baseUrl}${input}`, init);
+    }
+    return origFetch(input, init);
+  }) as typeof fetch;
+
+  let failed = 0;
+  try {
 
   // Authenticate admin cashier
   const adminUid = 'ADMIN_PHASE5_01';
@@ -197,10 +218,10 @@ async function runPhase5ForensicSuite() {
   const isOriginalAmountPreserved = postRevTxDoc.amount === 9600;
   const isReceiptPreserved = postRevTxDoc.receiptNo === receiptANo;
   const isBillRestored = postRevBillDoc.paidAmount === 0 && postRevBillDoc.dueAmount === 9600 && postRevBillDoc.status === 'pending';
-  const isLedgerIncomeRemoved = postRevLedgerSnap.size === 0;
+  const isLedgerMarkedCancelled = postRevLedgerSnap.size > 0 && postRevLedgerSnap.docs.every(d => d.data().status === 'CANCELLED');
   const isAuditRecorded = auditLogsSnap.size > 0;
 
-  const isSecAPass = isTxPreserved && isStatusCancelled && isOriginalAmountPreserved && isReceiptPreserved && isBillRestored && isLedgerIncomeRemoved && isAuditRecorded;
+  const isSecAPass = isTxPreserved && isStatusCancelled && isOriginalAmountPreserved && isReceiptPreserved && isBillRestored && isLedgerMarkedCancelled && isAuditRecorded;
 
   recordTest({
     section: 'Payment Reversal',
@@ -762,13 +783,14 @@ async function runPhase5ForensicSuite() {
       scanMetrics['15. Reversed Payment Appearing as Active Paid']++;
     }
 
-    // Cash conservation check: cashTendered = amountApplied + excessAmount (advance) + changeReturned
+    // Cash conservation check: cashTendered + existingAdvanceConsumed = amountApplied + advanceCreated + changeReturned
     if (t.status === 'SUCCESS' && t.cashTendered !== undefined) {
       const applied = t.amountApplied !== undefined ? t.amountApplied : (t.amount || 0);
-      const excess = t.excessAmount || t.advanceCreated || 0;
+      const advCreated = t.advanceCreated || 0;
+      const advUsed = t.existingAdvanceConsumed || 0;
       const chg = t.changeReturned || 0;
-      if (t.cashTendered !== (applied + excess + chg)) {
-        console.error(`[CASH CONSERVATION VIOLATION DEBUG] txId=${tDoc.id}, receiptNo=${t.receiptNo}, cashTendered=${t.cashTendered}, applied=${applied}, excess=${excess}, chg=${chg}`);
+      if ((t.cashTendered + advUsed) !== (applied + advCreated + chg)) {
+        console.error(`[CASH CONSERVATION VIOLATION DEBUG] txId=${tDoc.id}, receiptNo=${t.receiptNo}, cashTendered=${t.cashTendered}, advUsed=${advUsed}, applied=${applied}, advCreated=${advCreated}, chg=${chg}`);
         scanMetrics['20. Cash Conservation Violation']++;
       }
     }
@@ -815,7 +837,7 @@ async function runPhase5ForensicSuite() {
 
   const total = reports.length;
   const passed = reports.filter(t => t.status === 'PASS-RUNTIME').length;
-  const failed = reports.filter(t => t.status === 'FAIL').length;
+  failed = reports.filter(t => t.status === 'FAIL').length;
   const notExecuted = reports.filter(t => t.status === 'NOT-EXECUTED').length;
   const blocked = reports.filter(t => t.status === 'BLOCKED').length;
 
@@ -826,6 +848,11 @@ async function runPhase5ForensicSuite() {
   console.log(`BLOCKED:       ${blocked}`);
   console.log(`PASS RATE:     ${Math.round((passed / (total - notExecuted)) * 100)}% (of supported features)`);
   console.log('================================================================\n');
+
+  } finally {
+    globalThis.fetch = origFetch;
+    await new Promise<void>((resolve) => apiServer.close(() => resolve()));
+  }
 
   if (failed > 0) {
     console.error(`❌ PHASE 5 RE-VERIFICATION FAILED with ${failed} failing test(s).`);

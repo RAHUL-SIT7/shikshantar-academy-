@@ -165,8 +165,8 @@ async function createIsolatedContext(
 
 async function loginThroughUI(page: Page, email: string) {
   await page.goto(`${BASE_URL}/login`, { waitUntil: 'domcontentloaded' });
-  await page.waitForSelector('input[placeholder="Enter Username"]', { timeout: 20000 });
-  await page.fill('input[placeholder="Enter Username"]', email);
+  await page.waitForSelector('input[placeholder="Enter User ID (e.g. STU000001) or Email"]', { timeout: 20000 });
+  await page.fill('input[placeholder="Enter User ID (e.g. STU000001) or Email"]', email);
   await page.fill('input[placeholder="••••••••"]', PASSWORD);
   await page.waitForSelector('text=Turnstile E2E Emulator Verified', { timeout: 15000 });
   await page.waitForTimeout(200);
@@ -1037,7 +1037,7 @@ async function main() {
           role: 'student',
         });
 
-        if (createRes.status !== 201 || !createRes.data?.permanentId?.startsWith('SA') || dupEmisRes.status !== 409 || teacherCreateAttempt.status !== 403) {
+        if (createRes.status !== 201 || !/^STU\d{6,}$/.test(String(createRes.data?.permanentId || '')) || dupEmisRes.status !== 409 || teacherCreateAttempt.status !== 403) {
           throw new Error(`User creation test failed: create=${createRes.status} (${JSON.stringify(createRes.data)}), dupEmis=${dupEmisRes.status}, teacherAttempt=${teacherCreateAttempt.status}`);
         }
         return {
@@ -1118,7 +1118,7 @@ async function main() {
         await page.screenshot({ path: shotPath });
         await ctx.close();
 
-        if (createTchRes.status !== 201 || !createTchRes.data?.permanentId?.startsWith('SAT') || !pageText.includes('Ramesh Sharma')) {
+        if (createTchRes.status !== 201 || !/^TCH\d{6,}$/.test(String(createTchRes.data?.permanentId || '')) || !pageText.includes('Ramesh Sharma')) {
           throw new Error(`Teacher creation/UI failed: status=${createTchRes.status}, id=${createTchRes.data?.permanentId}`);
         }
         return {

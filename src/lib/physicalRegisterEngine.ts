@@ -1,5 +1,5 @@
-import { doc, getDoc, getDocs, collection, query, where, setDoc, updateDoc, serverTimestamp } from 'firebase/firestore';
-import { db } from '../firebase';
+import { doc, getDoc, getDocs, collection, query, where, setDoc, serverTimestamp } from 'firebase/firestore';
+import { auth, db } from '../firebase';
 import { recordLedgerAuditLog } from './auditLogger';
 
 /**
@@ -261,35 +261,67 @@ export async function listPhysicalRegistersForYear(
   return snap.docs.map((d) => ({ id: d.id, ...(d.data() as any) }) as StudentPhysicalRegisterRecord);
 }
 
+export interface PhysicalPostingStatusUpdateResult {
+  success: boolean;
+  collectionName: 'remitBills' | 'transactions' | 'refund_records' | 'cash_ledger';
+  docId: string;
+  refNo: string;
+  previousStatus: PhysicalPostingStatus;
+  status: PhysicalPostingStatus;
+  physicalRegisterRef?: string;
+  physicalPostedByUid?: string;
+  physicalPostedByName?: string;
+  physicalPostedAtIso?: string;
+  auditId?: string;
+}
+
 export async function updateFinancialEventPhysicalPostingStatus(params: {
   collectionName: 'remitBills' | 'transactions' | 'refund_records' | 'cash_ledger';
   docId: string;
   status: PhysicalPostingStatus;
-  actorUid: string;
-  actorName: string;
+  actorUid?: string;
+  actorName?: string;
+  expectedStudentId?: string;
+  expectedRefNo?: string;
   physicalRegisterRef?: string;
   note?: string;
-}): Promise<void> {
-  const ref = doc(db, params.collectionName, params.docId);
-  const nowIso = new Date().toISOString();
+  idempotencyKey?: string;
+  idToken?: string;
+}): Promise<PhysicalPostingStatusUpdateResult> {
+  const token = params.idToken || (await auth.currentUser?.getIdToken());
+  if (!token) {
+    throw new Error('Authentication required to update physical posting status.');
+  }
 
-  await updateDoc(ref, {
-    physicalPostingStatus: params.status,
-    physicalPostedByUid: params.actorUid,
-    physicalPostedByName: params.actorName,
-    physicalPostedAtIso: nowIso,
-    ...(params.physicalRegisterRef ? { physicalRegisterRef: params.physicalRegisterRef } : {}),
-    ...(params.note ? { physicalPostingNote: params.note } : {}),
-    updatedAt: serverTimestamp()
+  const operationId =
+    params.idempotencyKey ||
+    `POSTING_${params.collectionName}_${params.docId}_${params.status}_${Date.now()}_${Math.random()
+      .toString(36)
+      .slice(2, 8)}`;
+
+  const res = await fetch('/api/fees/physical-register/posting-status', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+      'x-operation-id': operationId
+    },
+    body: JSON.stringify({
+      collectionName: params.collectionName,
+      docId: params.docId,
+      status: params.status,
+      expectedStudentId: params.expectedStudentId || undefined,
+      expectedRefNo: params.expectedRefNo || undefined,
+      physicalRegisterRef: params.physicalRegisterRef || undefined,
+      note: params.note || undefined,
+      idempotencyKey: operationId
+    })
   });
 
-  await recordLedgerAuditLog({
-    actionType: 'PHYSICAL_POSTING_STATUS_UPDATED',
-    category: 'physical_register',
-    targetType: params.collectionName,
-    targetId: params.docId,
-    newValue: params.status,
-    reason: params.note || `Marked ${params.collectionName}/${params.docId} physical ledger posting as ${params.status}`,
-    adminName: params.actorName
-  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data?.error || `Failed to update physical posting status (HTTP ${res.status}).`);
+  }
+
+  return data as PhysicalPostingStatusUpdateResult;
 }

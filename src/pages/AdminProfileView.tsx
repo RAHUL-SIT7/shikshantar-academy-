@@ -75,7 +75,7 @@ export default function AdminProfileView() {
   const [adminId, setAdminId] = useState('ADM000001');
   const [copiedId, setCopiedId] = useState(false);
   const [avatarUrl, setAvatarUrl] = useState('');
-  const [fullName, setFullName] = useState('Rahul Sah');
+  const [fullName, setFullName] = useState('School Administrator');
   const [email, setEmail] = useState('');
   const [phone, setPhone] = useState('');
   const [dob, setDob] = useState('');
@@ -131,7 +131,7 @@ export default function AdminProfileView() {
                 adminId: canonicalAdminId,
               }).catch(() => {});
             }
-            setFullName(data.fullName || data.name || 'Rahul Sah');
+            setFullName(data.fullName || data.name || auth.currentUser.displayName || 'School Administrator');
             setPhone(data.phone || '');
             setDob(data.dob || '');
             setAddress(data.address || '');
@@ -151,7 +151,7 @@ export default function AdminProfileView() {
               adminId: 'ADM000001',
               role: 'admin',
               email: auth.currentUser.email || '',
-              fullName: 'Rahul Sah',
+              fullName: auth.currentUser.displayName || 'School Administrator',
             }, { merge: true }).catch(() => {});
           }
         } catch (e) {

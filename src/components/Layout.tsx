@@ -6,6 +6,7 @@ import { Menu, X, Home, Building, Image, Calendar, User, FileText, LogOut, LogIn
 import { auth, db, handleFirestoreError, OperationType } from '../firebase';
 import { useNotices } from '../contexts/NoticeContext';
 import { useAuth } from '../contexts/AuthContext';
+import { useUnsavedWorkContext } from '../contexts/UnsavedWorkContext';
 import { onAuthStateChanged } from 'firebase/auth';
 import { collection, onSnapshot, query, orderBy, where, updateDoc, doc, getDoc, writeBatch, arrayUnion } from 'firebase/firestore';
 import { motion, AnimatePresence } from 'motion/react';
@@ -262,6 +263,7 @@ export default function Layout({
 
   const location = useLocation();
   const navigate = useNavigate();
+  const { guardedNavigate } = useUnsavedWorkContext();
   const mainRef = React.useRef<HTMLDivElement>(null);
 
   // Determine if current route is an internal portal/ERP page vs public guest page
@@ -939,11 +941,11 @@ export default function Layout({
 
     const safeLink = sanitizeAndValidateLink(rawLink);
     if (safeLink) {
-      navigate(safeLink);
+      void guardedNavigate(safeLink);
     } else if (role === 'student') {
-      navigate('/result');
+      void guardedNavigate('/result');
     } else if (role === 'teacher' || role === 'admin') {
-      navigate('/admin');
+      void guardedNavigate('/admin');
     }
   };
 
@@ -1195,7 +1197,7 @@ export default function Layout({
                     onClick={(e) => {
                       markAsRead(notice.id, 'notice', e, false);
                       setIsBellOpen(false);
-                      navigate('/notices');
+                      void guardedNavigate('/notices');
                     }}
                     className={`p-3.5 hover:bg-slate-50 dark:hover:bg-slate-800/60 transition-colors cursor-pointer group text-left ${
                       !isRead ? 'bg-amber-50/30 dark:bg-amber-950/20' : ''
@@ -1240,7 +1242,7 @@ export default function Layout({
                 onClick={(e) => {
                   markAsRead(adm.id, 'admission', e, false);
                   setIsBellOpen(false);
-                  navigate('/admin-admissions');
+                  void guardedNavigate('/admin-admissions');
                 }}
                 className="p-3.5 hover:bg-slate-50 dark:hover:bg-slate-800/60 transition-colors cursor-pointer group bg-emerald-50/30 dark:bg-emerald-950/20 text-left"
               >
@@ -1258,7 +1260,7 @@ export default function Layout({
           <button
             onClick={() => {
               setIsBellOpen(false);
-              navigate('/notices');
+              void guardedNavigate('/notices');
             }}
             className="py-3 px-4 text-center font-bold text-sm text-blue-600 hover:text-blue-700 dark:text-blue-400 dark:hover:text-blue-300 hover:bg-slate-50 dark:hover:bg-slate-800/60 transition-colors border-t border-slate-100 dark:border-slate-800 block w-full cursor-pointer"
           >
@@ -1380,8 +1382,8 @@ export default function Layout({
           <button
             onClick={() => {
               setIsBellOpen(false);
-              if (role === 'student') navigate('/result');
-              else navigate('/admin');
+              if (role === 'student') void guardedNavigate('/result');
+              else void guardedNavigate('/admin');
             }}
             className="py-3 px-4 text-center font-bold text-sm text-blue-600 hover:text-blue-700 dark:text-blue-400 dark:hover:text-blue-300 hover:bg-slate-50 dark:hover:bg-slate-800/60 transition-colors border-t border-slate-100 dark:border-slate-800 block w-full cursor-pointer"
           >
@@ -1523,9 +1525,9 @@ export default function Layout({
       )}
 
       {/* 1. Mobile & Tablet Header (Fixed Top) */}
-      <div className="lg:hidden bg-primary text-white px-2.5 sm:px-3.5 py-2 flex justify-between items-center gap-2 shrink-0 print:hidden shadow-md fixed top-0 left-0 right-0 z-50 h-[56px] w-full">
-        <Link to="/" className="flex items-center gap-2 min-w-0 flex-1 md:flex-initial mr-1 group">
-          <div className="w-11 h-11 sm:w-12 sm:h-12 flex items-center justify-center shrink-0">
+      <div className="lg:hidden bg-primary text-white pl-1.5 pr-1 sm:px-3.5 py-2 flex justify-between items-center gap-1 sm:gap-2 shrink-0 print:hidden shadow-md fixed top-0 left-0 right-0 z-50 h-[56px] w-full">
+        <Link to="/" className="flex items-center gap-1.5 sm:gap-2 min-w-0 flex-1 md:flex-initial group">
+          <div className="w-9 h-9 sm:w-12 sm:h-12 flex items-center justify-center shrink-0">
             <img 
               src={transparentLogoWebp} 
               alt="Shikshantar Academy Logo" 
@@ -1541,10 +1543,10 @@ export default function Layout({
             />
           </div>
           <div className="min-w-0 flex flex-col justify-center">
-            <div className="font-serif font-black tracking-wide text-[12.5px] sm:text-[15px] leading-none whitespace-nowrap text-transparent bg-clip-text bg-gradient-to-r from-white via-sky-50 to-amber-100 drop-shadow-[0_1px_2px_rgba(0,0,0,0.35)] truncate">
+            <div className="font-serif font-black tracking-normal sm:tracking-wide text-[11.5px] min-[390px]:text-[12.5px] sm:text-[15px] leading-none whitespace-nowrap text-transparent bg-clip-text bg-gradient-to-r from-white via-sky-50 to-amber-100 drop-shadow-[0_1px_2px_rgba(0,0,0,0.35)]">
               SHIKSHANTAR
             </div>
-            <div className="text-[9.5px] sm:text-[10.5px] font-black uppercase tracking-[0.12em] leading-none whitespace-nowrap text-transparent bg-clip-text bg-gradient-to-r from-[#FFE082] via-[#FFD166] to-[#F5B041] mt-1 drop-shadow-[0_1px_1px_rgba(0,0,0,0.3)] truncate">
+            <div className="text-[8.5px] min-[390px]:text-[9.5px] sm:text-[10.5px] font-black uppercase tracking-[0.08em] sm:tracking-[0.12em] leading-none whitespace-nowrap text-transparent bg-clip-text bg-gradient-to-r from-[#FFE082] via-[#FFD166] to-[#F5B041] mt-1 drop-shadow-[0_1px_1px_rgba(0,0,0,0.3)]">
               ACADEMY<span className="hidden sm:inline"> BASTIPUR</span>
             </div>
           </div>
@@ -1561,21 +1563,21 @@ export default function Layout({
           </div>
         )}
 
-        <div className="flex items-center gap-1.5 relative shrink-0">
-           <div className="flex flex-col text-right mr-0.5 sm:mr-1 shrink-0 justify-center leading-none border-r border-white/20 pr-1.5">
-              <span className="text-[0.6rem] sm:text-[0.65rem] font-bold text-white leading-none mb-0.5">
+        <div className="flex items-center gap-0.5 sm:gap-1.5 relative shrink-0">
+           <div className="flex flex-col text-right mr-0 sm:mr-1 shrink-0 justify-center leading-none border-r border-white/20 pr-1 sm:pr-1.5">
+              <span className="text-[0.56rem] min-[390px]:text-[0.6rem] sm:text-[0.65rem] font-bold text-white leading-none mb-0.5 whitespace-nowrap">
                  {currentTime.toLocaleTimeString('en-US', { hour: '2-digit', minute:'2-digit' })}
               </span>
-              <span className="text-[0.5rem] sm:text-[0.55rem] text-white/80 font-mono tracking-tight leading-none">
+              <span className="text-[0.46rem] min-[390px]:text-[0.5rem] sm:text-[0.55rem] text-white/80 font-mono tracking-tighter sm:tracking-tight leading-none whitespace-nowrap">
                  {formatBSDate(currentTime)}
               </span>
            </div>
            <button 
               onClick={toggleThemeMode} 
-              className="p-1 rounded-lg hover:bg-white/10 transition-colors flex items-center justify-center pointer-events-auto shrink-0"
+              className="p-1 sm:p-1.5 rounded-lg hover:bg-white/10 transition-colors flex items-center justify-center pointer-events-auto shrink-0"
               title={themeMode === 'dark' ? "Switch to Light Mode" : "Switch to Dark Mode"}
            >
-              {themeMode === 'dark' ? <Sun className="w-5 h-5 text-yellow-400" /> : <Moon className="w-5 h-5 text-gray-200" />}
+              {themeMode === 'dark' ? <Sun className="w-[18px] h-[18px] sm:w-5 sm:h-5 text-yellow-400" /> : <Moon className="w-[18px] h-[18px] sm:w-5 sm:h-5 text-gray-200" />}
            </button>
 
            {/* Bell Button (Mobile & Tablet) */}
@@ -1585,11 +1587,11 @@ export default function Layout({
                  setIsBellOpen(!isBellOpen);
                  setIsProfileOpen(false);
                }} 
-               className="erp-btn-icon relative p-1.5 rounded-lg hover:bg-amber-400/20 shrink-0"
+               className="erp-btn-icon relative p-1 sm:p-1.5 rounded-lg hover:bg-amber-400/20 shrink-0"
                aria-label="Notifications"
                title="Notifications"
              >
-                <Bell className="w-5 h-5" />
+                <Bell className="w-[18px] h-[18px] sm:w-5 sm:h-5" />
                 {unreadUrgentCount > 0 && (
                    <span className="absolute top-0 right-0 w-3.5 h-3.5 bg-red-500 rounded-full text-[9px] font-bold flex items-center justify-center border border-primary text-white">
                       {unreadUrgentCount}
@@ -1610,7 +1612,7 @@ export default function Layout({
                  setIsProfileOpen(!isProfileOpen);
                  setIsBellOpen(false);
                }} 
-               className="w-7.5 h-7.5 rounded-full bg-white/20 flex items-center justify-center border border-white/30 overflow-hidden hover:ring-2 hover:ring-white/50 transition-all shadow-sm shrink-0"
+               className="w-6.5 h-6.5 sm:w-7.5 sm:h-7.5 rounded-full bg-white/20 flex items-center justify-center border border-white/30 overflow-hidden hover:ring-2 hover:ring-white/50 transition-all shadow-sm shrink-0"
                aria-label="User Profile"
                title="User Profile"
              >
@@ -1633,7 +1635,7 @@ export default function Layout({
                setIsBellOpen(false);
                setIsProfileOpen(false);
              }} 
-             className="p-1 rounded-lg hover:bg-white/10 transition-colors shrink-0"
+             className="p-1 sm:p-1.5 rounded-lg hover:bg-white/10 transition-colors shrink-0"
              aria-label="Menu"
            >
              {isMenuOpen ? <X className="w-5 h-5"/> : <Menu className="w-5 h-5"/>}

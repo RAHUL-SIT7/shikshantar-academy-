@@ -15,7 +15,6 @@ import {
 import { db } from '../../firebase';
 import { 
   auditStudentFinancials, 
-  repairStudentFinancialRecords, 
   auditAllStudentsFinancials,
   StudentFinancialAuditResult 
 } from '../../lib/financialReconciliation';
@@ -45,7 +44,6 @@ export const FinancialAuditRepairModal: React.FC<FinancialAuditRepairModalProps>
   };
   const [activeTab, setActiveTab] = useState<'single' | 'batch'>(student ? 'single' : 'batch');
   const [loading, setLoading] = useState(false);
-  const [repairing, setRepairing] = useState(false);
   const [auditResult, setAuditResult] = useState<StudentFinancialAuditResult | null>(null);
   const [batchResults, setBatchResults] = useState<{
     totalAudited: number;
@@ -126,40 +124,6 @@ export const FinancialAuditRepairModal: React.FC<FinancialAuditRepairModalProps>
       });
     } finally {
       setLoading(false);
-    }
-  };
-
-  const handleRepairSingle = async () => {
-    if (!student && !auditResult) return;
-    const sId = student?.id || auditResult?.studentId;
-    if (!sId) return;
-
-    setRepairing(true);
-    setActionMessage(null);
-    try {
-      const repairRes = await repairStudentFinancialRecords(db, sId, operatorName);
-      if (repairRes.success) {
-        setActionMessage({
-          type: 'success',
-          text: repairRes.message
-        });
-        // Re-run audit to confirm health
-        await runSingleAudit(sId);
-        notifyComplete();
-      } else {
-        setActionMessage({
-          type: 'error',
-          text: repairRes.message
-        });
-      }
-    } catch (err: any) {
-      console.error('Failed to repair student ledger:', err);
-      setActionMessage({
-        type: 'error',
-        text: err.message || 'Failed to repair records. Check permissions or network.'
-      });
-    } finally {
-      setRepairing(false);
     }
   };
 
@@ -306,19 +270,9 @@ export const FinancialAuditRepairModal: React.FC<FinancialAuditRepairModalProps>
                     </div>
 
                     {!auditResult.isHealthy && (
-                      <button
-                        type="button"
-                        onClick={handleRepairSingle}
-                        disabled={repairing}
-                        className="bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2.5 rounded-xl text-xs font-black transition-all flex items-center gap-2 shrink-0 shadow-sm active:scale-95 disabled:opacity-50"
-                      >
-                        {repairing ? (
-                          <RefreshCw className="w-4 h-4 animate-spin" />
-                        ) : (
-                          <Wrench className="w-4 h-4" />
-                        )}
-                        <span>{repairing ? 'Repairing Records...' : 'Run Auto-Repair'}</span>
-                      </button>
+                      <div className="bg-amber-50 border border-amber-200 text-amber-900 px-3.5 py-2.5 rounded-xl text-[11px] font-semibold max-w-xs shrink-0">
+                        Read-Only Diagnostics: Direct ledger mutation is disabled. Resolve via approved Reversal, Refund, or Adjustment workflows.
+                      </div>
                     )}
                   </div>
 
@@ -383,8 +337,8 @@ export const FinancialAuditRepairModal: React.FC<FinancialAuditRepairModalProps>
                                 </span>
                               )}
                             </div>
-                            <span className="text-[10px] font-bold text-indigo-600 bg-indigo-50 border border-indigo-100 px-2 py-1 rounded-lg shrink-0">
-                              Auto-Fixable
+                            <span className="text-[10px] font-bold text-amber-700 bg-amber-50 border border-amber-200 px-2 py-1 rounded-lg shrink-0">
+                              Audit Diagnostic
                             </span>
                           </div>
                         ))}
@@ -506,25 +460,9 @@ export const FinancialAuditRepairModal: React.FC<FinancialAuditRepairModalProps>
                               </p>
                             </div>
 
-                            <button
-                              type="button"
-                              onClick={async () => {
-                                setRepairing(true);
-                                try {
-                                  await repairStudentFinancialRecords(db, p.studentId, operatorName);
-                                  await runBatchAudit();
-                                  notifyComplete();
-                                } catch (e: any) {
-                                  setActionMessage({ type: 'error', text: e.message || 'Repair failed.' });
-                                } finally {
-                                  setRepairing(false);
-                                }
-                              }}
-                              disabled={repairing}
-                              className="px-3 py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-lg text-xs font-bold transition-all active:scale-95 disabled:opacity-50 flex items-center gap-1 shrink-0"
-                            >
-                              <Wrench className="w-3 h-3" /> Repair
-                            </button>
+                            <span className="px-2.5 py-1 bg-amber-50 text-amber-800 border border-amber-200 rounded-lg text-[10px] font-bold shrink-0">
+                              Use Reversal / Adjustment Flow
+                            </span>
                           </div>
                         ))}
                       </div>

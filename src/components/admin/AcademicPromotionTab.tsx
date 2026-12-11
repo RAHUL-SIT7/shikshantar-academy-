@@ -22,6 +22,9 @@ import {
   CANONICAL_CLASS_ORDER,
   getAvailableAcademicYears,
   getNextAcademicClass,
+  getAllowedTargetClassesForSource,
+  getAllowedOutcomesForSourceClass,
+  validatePromotionTransition,
   getPromotionCandidates,
   validateTargetRollAssignments,
   executePromotionBatch
@@ -66,7 +69,17 @@ export function AcademicPromotionTab({
     return () => unsub();
   }, [userRole]);
 
-  // Build available Bikram Sambat years with a safe fallback and auto-included next progression year (e.g., 2084 BS)
+  // 1. Selector States
+  const [sourceYear, setSourceYear] = useState<string>('2083');
+  const [sourceClass, setSourceClass] = useState<string>('8');
+  const [sourceSection, setSourceSection] = useState<string>('All');
+
+  const [targetYear, setTargetYear] = useState<string>('2084');
+  const [targetClass, setTargetClass] = useState<string>('9');
+  const [targetSection, setTargetSection] = useState<string>('Keep');
+  const [initializedYears, setInitializedYears] = useState(false);
+
+  // Build available Bikram Sambat years with a safe fallback and auto-included next progression year (sourceYear + 1)
   const availableYears = useMemo(() => {
     const fromDb = getAvailableAcademicYears(managedYears);
     const list = fromDb.length > 0
@@ -74,18 +87,23 @@ export function AcademicPromotionTab({
       : [{ id: '2083', name: '2083 BS', bsYear: 2083, isCurrent: true, status: 'ACTIVE' as const }];
 
     const currentYr = list.find(y => y.isCurrent) || list[0];
-    const nextBsYear = (currentYr?.bsYear || 2083) + 1;
-    if (!list.some(y => y.bsYear === nextBsYear)) {
-      list.push({
-        id: String(nextBsYear),
-        name: `${nextBsYear} BS`,
-        bsYear: nextBsYear,
-        isCurrent: false,
-        status: 'INACTIVE' as const
-      });
+    const nextBsFromCurrent = (currentYr?.bsYear || 2083) + 1;
+    const selectedSourceBs = parseInt(String(sourceYear).match(/\b(20[4-9][0-9])\b/)?.[1] || '0', 10);
+    const nextBsFromSelected = selectedSourceBs ? selectedSourceBs + 1 : nextBsFromCurrent;
+
+    for (const candidateBs of [nextBsFromCurrent, nextBsFromSelected]) {
+      if (candidateBs && !list.some(y => y.bsYear === candidateBs)) {
+        list.push({
+          id: String(candidateBs),
+          name: `${candidateBs} BS`,
+          bsYear: candidateBs,
+          isCurrent: false,
+          status: 'INACTIVE' as const
+        });
+      }
     }
     return list.sort((a, b) => b.bsYear - a.bsYear);
-  }, [managedYears]);
+  }, [managedYears, sourceYear]);
 
   const currentYearObj = useMemo(
     () => availableYears.find(y => y.isCurrent) || availableYears.find(y => y.bsYear === 2083) || availableYears[0],
@@ -106,20 +124,15 @@ export function AcademicPromotionTab({
     return CANONICAL_CLASS_ORDER;
   }, [allClasses]);
 
-  // 1. Selector States
-  const [sourceYear, setSourceYear] = useState<string>('2083');
-  const [sourceClass, setSourceClass] = useState<string>('8');
-  const [sourceSection, setSourceSection] = useState<string>('All');
-
-  const [targetYear, setTargetYear] = useState<string>('2084');
-  const [targetClass, setTargetClass] = useState<string>('9');
-  const [targetSection, setTargetSection] = useState<string>('Keep');
-  const [initializedYears, setInitializedYears] = useState(false);
+  const allowedHeaderTargetClasses = useMemo(
+    () => getAllowedTargetClassesForSource(sourceClass, { includeRetained: false }),
+    [sourceClass]
+  );
 
   useEffect(() => {
     if (yearsLoaded && !initializedYears && currentYearObj && nextYearObj) {
       setSourceYear(currentYearObj.id);
-      setTargetYear(nextYearObj.id);
+      setTargetYear(String(currentYearObj.bsYear + 1));
       setInitializedYears(true);
     }
   }, [yearsLoaded, initializedYears, currentYearObj, nextYearObj]);
@@ -136,13 +149,59 @@ export function AcademicPromotionTab({
   const [isExecuting, setIsExecuting] = useState(false);
   const [batchResult, setBatchResult] = useState<PromotionBatchResult | null>(null);
 
-  const isSameYearSelected = Boolean(sourceYear && targetYear && sourceYear === targetYear);
+  const sourceBsYearNum = useMemo(
+    () => parseInt(String(sourceYear).match(/\b(20[4-9][0-9])\b/)?.[1] || '0', 10),
+    [sourceYear]
+  );
+  const targetBsYearNum = useMemo(
+    () => parseInt(String(targetYear).match(/\b(20[4-9][0-9])\b/)?.[1] || '0', 10),
+    [targetYear]
+  );
+  const expectedTargetBsYear = sourceBsYearNum ? sourceBsYearNum + 1 : 0;
+  const isSameYearSelected = Boolean(sourceBsYearNum && targetBsYearNum && sourceBsYearNum === targetBsYearNum);
+  const isInvalidYearTransition = Boolean(
+    !sourceBsYearNum || !targetBsYearNum || targetBsYearNum !== expectedTargetBsYear
+  );
+
+  // Sync target year strictly to sourceYear + 1 whenever sourceYear changes
+  const handleSourceYearChange = (newSourceYr: string) => {
+    setSourceYear(newSourceYr);
+    const parsedBs = parseInt(String(newSourceYr).match(/\b(20[4-9][0-9])\b/)?.[1] || '0', 10);
+    if (parsedBs > 0) {
+      setTargetYear(String(parsedBs + 1));
+    }
+    setCandidates([]);
+    setSelectedUids([]);
+    setHasLoadedOnce(false);
+  };
 
   // Sync target class automatically when source class changes
   useEffect(() => {
     const next = getNextAcademicClass(sourceClass);
     setTargetClass(next.isGraduated ? 'Graduated' : next.nextClass);
+    setCandidates([]);
+    setSelectedUids([]);
+    setHasLoadedOnce(false);
   }, [sourceClass]);
+
+  // Sync target class onto unlocked PROMOTED candidates when Admin changes the header Target Class
+  const handleTargetClassChange = (newTargetCls: string) => {
+    const allowed = getAllowedTargetClassesForSource(sourceClass, { includeRetained: false });
+    if (!allowed.includes(newTargetCls)) return;
+    setTargetClass(newTargetCls);
+    setCandidates(prev =>
+      prev.map(c => {
+        if (c.alreadyEnrolledInTargetYear) return c;
+        if (newTargetCls === 'Graduated' && String(c.currentClass).trim() === '10') {
+          return { ...c, targetClass: 'Graduated', proposedOutcome: 'GRADUATED', targetRoll: '' };
+        }
+        if (c.proposedOutcome === 'PROMOTED') {
+          return { ...c, targetClass: newTargetCls };
+        }
+        return c;
+      })
+    );
+  };
 
   // Sync target section onto unlocked candidates when Admin picks a specific destination section
   const handleTargetSectionChange = (newSec: string) => {
@@ -158,10 +217,12 @@ export function AcademicPromotionTab({
 
   // Load candidate students
   const handleLoadCandidates = async (preserveResult = false) => {
-    if (isSameYearSelected) {
+    if (isInvalidYearTransition) {
       setStatus?.({
         type: 'error',
-        message: 'Source Academic Year and Target Academic Year cannot be the same. Please select the next session (e.g., 2084 BS).'
+        message: isSameYearSelected
+          ? `Source Academic Year (${sourceBsYearNum} BS) and Target Academic Year (${targetBsYearNum} BS) cannot be the same.`
+          : `Academic promotion must advance by exactly +1 academic year (${sourceBsYearNum} BS → ${expectedTargetBsYear} BS).`
       });
       return;
     }
@@ -240,11 +301,30 @@ export function AcademicPromotionTab({
     setCandidates(prev =>
       prev.map(c => {
         if (!selectedUids.includes(c.studentUid)) return c;
+        const allowedForStudent = getAllowedOutcomesForSourceClass(c.currentClass);
+        const safeOutcome = allowedForStudent.includes(outcome)
+          ? outcome
+          : String(c.currentClass).trim() === '10'
+          ? 'GRADUATED'
+          : 'PROMOTED';
         let tClass = c.targetClass;
-        if (outcome === 'RETAINED') tClass = c.currentClass;
-        else if (outcome === 'GRADUATED') tClass = 'Graduated';
-        else if (outcome === 'PROMOTED') tClass = targetClass;
-        return { ...c, proposedOutcome: outcome, targetClass: tClass };
+        let tRoll = c.targetRoll;
+        if (safeOutcome === 'RETAINED') {
+          tClass = c.currentClass;
+          if (!tRoll) tRoll = c.currentRoll;
+        } else if (safeOutcome === 'GRADUATED') {
+          tClass = 'Graduated';
+          tRoll = '';
+        } else if (safeOutcome === 'PROMOTED') {
+          const allowedTargets = getAllowedTargetClassesForSource(c.currentClass, { includeRetained: false });
+          tClass = allowedTargets.includes(targetClass)
+            ? targetClass
+            : getNextAcademicClass(c.currentClass).nextClass;
+          if (!tRoll) tRoll = c.examRank ? String(c.examRank) : c.currentRoll;
+        } else {
+          tRoll = '';
+        }
+        return { ...c, proposedOutcome: safeOutcome, targetClass: tClass, targetRoll: tRoll };
       })
     );
   };
@@ -313,8 +393,13 @@ export function AcademicPromotionTab({
 
   // Execute Batch Promotion
   const handleExecutePromotion = async () => {
-    if (isSameYearSelected) {
-      setStatus?.({ type: 'error', message: 'Source and Target Academic Years cannot be identical.' });
+    if (isInvalidYearTransition) {
+      setStatus?.({
+        type: 'error',
+        message: isSameYearSelected
+          ? 'Source and Target Academic Years cannot be identical.'
+          : `Academic promotion must advance by exactly +1 academic year (${sourceBsYearNum} BS → ${expectedTargetBsYear} BS).`
+      });
       return;
     }
 
@@ -322,6 +407,23 @@ export function AcademicPromotionTab({
     if (selectedCandidates.length === 0) {
       setStatus?.({ type: 'error', message: 'Please select at least one student to promote.' });
       return;
+    }
+
+    for (const c of selectedCandidates) {
+      const check = validatePromotionTransition({
+        sourceBsYear: sourceBsYearNum,
+        targetBsYear: targetBsYearNum,
+        sourceClass: c.currentClass,
+        targetClass: c.targetClass,
+        proposedOutcome: c.proposedOutcome
+      });
+      if (!check.valid) {
+        setStatus?.({
+          type: 'error',
+          message: `${c.studentName} (${c.studentId}): ${check.error}`
+        });
+        return;
+      }
     }
 
     if (!rollValidation.valid) {
@@ -421,7 +523,7 @@ export function AcademicPromotionTab({
                 </label>
                 <select
                   value={sourceYear}
-                  onChange={e => setSourceYear(e.target.value)}
+                  onChange={e => handleSourceYearChange(e.target.value)}
                   className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-2 text-xs font-bold text-slate-800 dark:text-slate-100"
                 >
                   {availableYears.map(y => (
@@ -479,18 +581,20 @@ export function AcademicPromotionTab({
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div>
                 <label className="text-[10px] font-black text-emerald-700 dark:text-emerald-400 uppercase tracking-wider block mb-1">
-                  Target Academic Year
+                  Target Academic Year (+1 Yr)
                 </label>
                 <select
                   value={targetYear}
                   onChange={e => setTargetYear(e.target.value)}
                   className="w-full bg-white dark:bg-slate-900 border border-emerald-300 dark:border-emerald-700 rounded-lg px-2.5 py-2 text-xs font-bold text-slate-800 dark:text-slate-100"
                 >
-                  {availableYears.map(y => (
-                    <option key={y.id} value={y.id}>
-                      {y.name} {y.isCurrent ? '(Current)' : ''}
-                    </option>
-                  ))}
+                  {availableYears
+                    .filter(y => y.bsYear === expectedTargetBsYear)
+                    .map(y => (
+                      <option key={y.id} value={y.id}>
+                        {y.name} (Next Session)
+                      </option>
+                    ))}
                 </select>
               </div>
 
@@ -500,15 +604,18 @@ export function AcademicPromotionTab({
                 </label>
                 <select
                   value={targetClass}
-                  onChange={e => setTargetClass(e.target.value)}
+                  onChange={e => handleTargetClassChange(e.target.value)}
                   className="w-full bg-white dark:bg-slate-900 border border-emerald-300 dark:border-emerald-700 rounded-lg px-2.5 py-2 text-xs font-bold text-slate-800 dark:text-slate-100"
                 >
-                  {classOptions.map(cls => (
+                  {allowedHeaderTargetClasses.map((cls, idx) => (
                     <option key={cls} value={cls}>
-                      Class {cls}
+                      {cls === 'Graduated'
+                        ? 'Graduated / Alumni'
+                        : idx === 0
+                        ? `Class ${cls}`
+                        : `Class ${cls} (Class Jump)`}
                     </option>
                   ))}
-                  <option value="Graduated">Graduated / Alumni</option>
                 </select>
               </div>
 
@@ -531,12 +638,14 @@ export function AcademicPromotionTab({
           </div>
         </div>
 
-        {/* Same-year guard warning */}
-        {isSameYearSelected && (
+        {/* Academic Year +1 progression guard warning */}
+        {isInvalidYearTransition && (
           <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold flex items-center gap-2.5">
             <AlertCircle className="w-4 h-4 shrink-0 text-rose-600" />
             <span>
-              Source Year ({formatYearLabel(sourceYear)}) and Target Year ({formatYearLabel(targetYear)}) cannot be the same. Select a different Target Academic Year (e.g., {nextYearObj?.name || '2084 BS'}).
+              {isSameYearSelected
+                ? `Source Year (${formatYearLabel(sourceYear)}) and Target Year (${formatYearLabel(targetYear)}) cannot be the same.`
+                : `Academic promotion can only advance by +1 academic year (${sourceBsYearNum} BS → ${expectedTargetBsYear} BS). Multi-year jumps or backward years are not allowed.`}
             </span>
           </div>
         )}
@@ -546,21 +655,21 @@ export function AcademicPromotionTab({
           <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200 text-xs flex items-start gap-2.5">
             <AlertCircle className="w-4 h-4 shrink-0 text-amber-600 mt-0.5" />
             <div>
-              <span className="font-black">Class 8 (Basic Level Examination — BLE by Municipality):</span> Since Class 8 Final Exam is conducted by the Municipality, target roll numbers for Class 9 are auto-ordered by the school&apos;s <span className="font-bold underline">3rd Terminal Examination Rank</span> by default, and remain <span className="font-bold">100% manually editable</span> by Admin. Fee structure automatically updates to Class 9 upon promotion.
+              <span className="font-black">Class 8 (Basic Level Examination — BLE by Municipality):</span> Since Class 8 Final Exam is conducted by the Municipality, target roll numbers for Class 9 are auto-ordered by the school&apos;s <span className="font-bold underline">3rd Terminal Examination Rank</span> by default, and remain <span className="font-bold">100% manually editable</span> by Admin. Class 8 students can only promote to <span className="font-bold">Class 9</span> (cannot jump to Class 10 or Graduated/Alumni).
             </div>
           </div>
         ) : String(sourceClass).trim() === '10' ? (
           <div className="p-3.5 rounded-xl bg-indigo-50 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800 text-indigo-900 dark:text-indigo-200 text-xs flex items-start gap-2.5">
             <GraduationCap className="w-4 h-4 shrink-0 text-indigo-600 mt-0.5" />
             <div>
-              <span className="font-black">Class 10 (SEE — Conducted by NEB):</span> Final examination is conducted by the National Examinations Board (NEB). Students default to <span className="font-bold">GRADUATED (Passed Out / Alumni)</span> and are automatically excluded from future active monthly fee billing while preserving historical ledgers.
+              <span className="font-black">Class 10 (SEE — Conducted by NEB):</span> Final examination is conducted by the National Examinations Board (NEB). Only Class 10 students are eligible for <span className="font-bold">GRADUATED (Passed Out / Alumni)</span> and are automatically excluded from future active monthly fee billing while preserving historical ledgers.
             </div>
           </div>
         ) : (
           <div className="p-3.5 rounded-xl bg-blue-50/70 dark:bg-blue-950/20 border border-blue-200/80 dark:border-blue-800/60 text-blue-900 dark:text-blue-200 text-xs flex items-start gap-2.5">
             <ShieldCheck className="w-4 h-4 shrink-0 text-blue-600 mt-0.5" />
             <div>
-              <span className="font-black">Auto-Rank Roll Assignment &amp; Automatic Fee Structure Sync:</span> Target roll numbers (<span className="font-mono font-bold">1, 2, 3...</span>) are auto-filled from <span className="font-bold">Final Exam Rank</span> (with manual override support). You can also perform a <span className="font-bold">Class Jump</span> (e.g., Class 3 → Class 5) per student, and Fee Management will automatically switch to the new class&apos;s fee structure.
+              <span className="font-black">Auto-Rank Roll Assignment &amp; Governed Class Jump Rule:</span> Target roll numbers (<span className="font-mono font-bold">1, 2, 3...</span>) are auto-filled from <span className="font-bold">Final Exam Rank</span>. Students below Class 8 may jump forward up to <span className="font-bold">Class 8</span> (e.g., skipping Class 7 to enter Class 8), but <span className="font-bold underline">cannot jump into Class 9 or Class 10 without passing Class 8</span>, and cannot be marked Graduated/Alumni before Class 10.
             </div>
           </div>
         )}
@@ -575,7 +684,7 @@ export function AcademicPromotionTab({
           <button
             type="button"
             onClick={() => handleLoadCandidates(false)}
-            disabled={loadingCandidates || isSameYearSelected}
+            disabled={loadingCandidates || isInvalidYearTransition}
             className="px-5 py-2.5 bg-primary text-white font-black text-xs rounded-xl shadow-sm hover:opacity-90 transition-all flex items-center gap-2 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           >
             {loadingCandidates ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
@@ -681,20 +790,32 @@ export function AcademicPromotionTab({
               </h3>
               <p className="text-xs text-slate-500 mt-0.5">
                 {String(sourceClass).trim() === '8'
-                  ? 'Class 8 (BLE): Ordered by 3rd Terminal Exam Rank by default. Target Class & Target Roll are 100% manually editable.'
-                  : 'Ordered by Exam Rank by default. You can change any student’s Target Class (Class Jump), Outcome, or Target Roll.'}
+                  ? 'Class 8 (BLE): Ordered by 3rd Terminal Exam Rank by default. Promotes strictly to Class 9; Target Roll is 100% manually editable.'
+                  : String(sourceClass).trim() === '10'
+                  ? 'Class 10 (SEE): Eligible for Graduated (Alumni) or Retained in Class 10.'
+                  : 'Ordered by Exam Rank by default. Target Class (forward up to Class 8), Outcome, and Target Roll are editable.'}
               </p>
             </div>
 
             {/* Quick Bulk Action Buttons */}
             <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setAllOutcomes('PROMOTED')}
-                className="px-3 py-1.5 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 text-slate-700 dark:text-slate-200 rounded-lg text-xs font-bold transition-all cursor-pointer"
-              >
-                Set All Promoted
-              </button>
+              {String(sourceClass).trim() === '10' ? (
+                <button
+                  type="button"
+                  onClick={() => setAllOutcomes('GRADUATED')}
+                  className="px-3 py-1.5 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 text-slate-700 dark:text-slate-200 rounded-lg text-xs font-bold transition-all cursor-pointer"
+                >
+                  Set All Graduated
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setAllOutcomes('PROMOTED')}
+                  className="px-3 py-1.5 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 text-slate-700 dark:text-slate-200 rounded-lg text-xs font-bold transition-all cursor-pointer"
+                >
+                  Set All Promoted
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setAllOutcomes('RETAINED')}
@@ -729,7 +850,7 @@ export function AcademicPromotionTab({
               <button
                 type="button"
                 onClick={() => setShowReviewModal(true)}
-                disabled={summaryCounts.total === 0 || !rollValidation.valid || isSameYearSelected}
+                disabled={summaryCounts.total === 0 || !rollValidation.valid || isInvalidYearTransition}
                 className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs rounded-xl shadow-xs transition-all flex items-center gap-2 disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
               >
                 <CheckCircle2 className="w-4 h-4" /> Review &amp; Confirm ({summaryCounts.total})
@@ -781,6 +902,10 @@ export function AcademicPromotionTab({
                 {filteredCandidates.map(c => {
                   const isSelected = selectedUids.includes(c.studentUid);
                   const expectedNextClass = getNextAcademicClass(c.currentClass).nextClass;
+                  const allowedOutcomes = getAllowedOutcomesForSourceClass(c.currentClass);
+                  const allowedStudentTargetClasses = getAllowedTargetClassesForSource(c.currentClass, {
+                    includeRetained: true
+                  });
                   const isClassJump =
                     c.proposedOutcome === 'PROMOTED' &&
                     c.targetClass !== 'Graduated' &&
@@ -853,17 +978,24 @@ export function AcademicPromotionTab({
                           value={c.proposedOutcome}
                           onChange={e => {
                             const newOutcome = e.target.value as PromotionOutcome;
+                            if (!allowedOutcomes.includes(newOutcome)) return;
                             let newTClass = c.targetClass;
                             let newTRoll = c.targetRoll;
                             if (newOutcome === 'RETAINED') {
                               newTClass = c.currentClass;
+                              if (!newTRoll) newTRoll = c.currentRoll;
                             } else if (newOutcome === 'GRADUATED') {
                               newTClass = 'Graduated';
                               newTRoll = '';
                             } else if (newOutcome === 'TRANSFERRED' || newOutcome === 'INACTIVE') {
                               newTRoll = '';
                             } else if (newOutcome === 'PROMOTED') {
-                              newTClass = targetClass;
+                              const validPromoTargets = getAllowedTargetClassesForSource(c.currentClass, {
+                                includeRetained: false
+                              });
+                              newTClass = validPromoTargets.includes(targetClass)
+                                ? targetClass
+                                : expectedNextClass;
                               if (!newTRoll) newTRoll = c.examRank ? String(c.examRank) : c.currentRoll;
                             }
                             updateCandidate(c.studentUid, {
@@ -874,15 +1006,19 @@ export function AcademicPromotionTab({
                           }}
                           className="bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1 text-xs font-bold text-slate-800 dark:text-slate-100"
                         >
-                          <option value="PROMOTED">PROMOTED (Next / Jump Class)</option>
+                          {allowedOutcomes.includes('PROMOTED') && (
+                            <option value="PROMOTED">PROMOTED (Next / Jump Class)</option>
+                          )}
+                          {allowedOutcomes.includes('GRADUATED') && (
+                            <option value="GRADUATED">GRADUATED (Passed Out / Alumni)</option>
+                          )}
                           <option value="RETAINED">RETAINED (Same Class)</option>
                           <option value="TRANSFERRED">TRANSFERRED (TC / Leaving)</option>
-                          <option value="GRADUATED">GRADUATED (Passed Out)</option>
                           <option value="INACTIVE">INACTIVE / LEFT</option>
                         </select>
                       </td>
 
-                      {/* Target Class & Section (Supports Class Jump) */}
+                      {/* Target Class & Section (Supports Class Jump within Class 8 BLE Barrier) */}
                       <td className="py-3 px-4">
                         <div className="flex items-center gap-1.5">
                           <select
@@ -890,6 +1026,7 @@ export function AcademicPromotionTab({
                             disabled={c.proposedOutcome === 'GRADUATED' || c.proposedOutcome === 'TRANSFERRED' || c.proposedOutcome === 'INACTIVE'}
                             onChange={e => {
                               const chosenClass = e.target.value;
+                              if (!allowedStudentTargetClasses.includes(chosenClass)) return;
                               const nextOutcome: PromotionOutcome =
                                 chosenClass === 'Graduated'
                                   ? 'GRADUATED'
@@ -898,17 +1035,26 @@ export function AcademicPromotionTab({
                                   : 'PROMOTED';
                               updateCandidate(c.studentUid, {
                                 targetClass: chosenClass,
-                                proposedOutcome: nextOutcome
+                                proposedOutcome: nextOutcome,
+                                targetRoll:
+                                  nextOutcome === 'GRADUATED'
+                                    ? ''
+                                    : c.targetRoll || (c.examRank ? String(c.examRank) : c.currentRoll)
                               });
                             }}
-                            className="w-28 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg px-2 py-1 text-xs font-bold text-slate-800 dark:text-slate-100 disabled:opacity-50"
+                            className="w-32 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg px-2 py-1 text-xs font-bold text-slate-800 dark:text-slate-100 disabled:opacity-50"
                           >
-                            {classOptions.map(cls => (
+                            {allowedStudentTargetClasses.map(cls => (
                               <option key={cls} value={cls}>
-                                Class {cls}
+                                {cls === 'Graduated'
+                                  ? 'Graduated / Alumni'
+                                  : cls === c.currentClass
+                                  ? `Class ${cls} (Retained)`
+                                  : cls.toLowerCase() !== expectedNextClass.toLowerCase()
+                                  ? `Class ${cls} (Jump)`
+                                  : `Class ${cls}`}
                               </option>
                             ))}
-                            <option value="Graduated">Graduated</option>
                           </select>
                           <select
                             value={c.targetSection || 'A'}

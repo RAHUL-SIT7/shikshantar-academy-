@@ -21,14 +21,15 @@ export async function runPartJTests(): Promise<void> {
 
   // 1. Admin login creates tracked session in user_sessions
   try {
+    const sid1 = `sess_adm_${Date.now()}`;
     const res = await fetch('http://127.0.0.1:3000/api/auth/record-login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminCtx.token}` },
-      body: JSON.stringify({ deviceType: 'MacBook / macOS', browser: 'Safari' }),
+      body: JSON.stringify({ sessionId: sid1, deviceType: 'MacBook / macOS', browser: 'Safari' }),
     });
     const data = await res.json();
     const sessionDoc = await adminDb.collection('user_sessions').doc(data.sessionId || 'none').get();
-    const sessionRecorded = sessionDoc.exists && sessionDoc.data()?.userUid === adminCtx.uid;
+    const sessionRecorded = res.ok && sessionDoc.exists && sessionDoc.data()?.userUid === adminCtx.uid;
     recordTest({
       id: 'SESS-01',
       category: 'LOGIN SECURITY',
@@ -49,14 +50,15 @@ export async function runPartJTests(): Promise<void> {
 
   // 2. Teacher login creates tracked session
   try {
+    const sid2 = `sess_tch_${Date.now()}`;
     const res = await fetch('http://127.0.0.1:3000/api/auth/record-login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${teacherCtx.token}` },
-      body: JSON.stringify({ deviceType: 'Windows PC / Windows', browser: 'Chrome' }),
+      body: JSON.stringify({ sessionId: sid2, deviceType: 'Windows PC / Windows', browser: 'Chrome' }),
     });
     const data = await res.json();
     const sessionDoc = await adminDb.collection('user_sessions').doc(data.sessionId || 'none').get();
-    const sessionRecorded = sessionDoc.exists && sessionDoc.data()?.userUid === teacherCtx.uid;
+    const sessionRecorded = res.ok && sessionDoc.exists && sessionDoc.data()?.userUid === teacherCtx.uid;
     recordTest({
       id: 'SESS-02',
       category: 'LOGIN SECURITY',
@@ -76,15 +78,20 @@ export async function runPartJTests(): Promise<void> {
   }
 
   // 3. Student login creates tracked session
+  let studentTrustToken = '';
+  let studentPrimarySid = '';
   try {
+    const sid3 = `sess_std_${Date.now()}`;
+    studentPrimarySid = sid3;
     const res = await fetch('http://127.0.0.1:3000/api/auth/record-login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${studentCtx.token}` },
-      body: JSON.stringify({ deviceType: 'Android Phone', browser: 'Chrome Mobile' }),
+      body: JSON.stringify({ sessionId: sid3, deviceType: 'Android Phone', browser: 'Chrome Mobile' }),
     });
     const data = await res.json();
+    studentTrustToken = data.deviceTrustToken || '';
     const sessionDoc = await adminDb.collection('user_sessions').doc(data.sessionId || 'none').get();
-    const sessionRecorded = sessionDoc.exists && sessionDoc.data()?.userUid === studentCtx.uid;
+    const sessionRecorded = res.ok && sessionDoc.exists && sessionDoc.data()?.userUid === studentCtx.uid;
     recordTest({
       id: 'SESS-03',
       category: 'LOGIN SECURITY',
@@ -108,7 +115,7 @@ export async function runPartJTests(): Promise<void> {
     const res = await fetch('http://127.0.0.1:3000/api/auth/record-login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ deviceType: 'Guest Device' }),
+      body: JSON.stringify({ sessionId: `sess_guest_${Date.now()}`, deviceType: 'Guest Device' }),
     });
     const status = res.status;
     const passed = status === 401 || status === 403;
@@ -132,15 +139,16 @@ export async function runPartJTests(): Promise<void> {
 
   // 5. User sessions are append-only; client cannot delete session documents (allow delete: if false)
   try {
+    const sid5 = `sess_del_${Date.now()}`;
     const sRes = await fetch('http://127.0.0.1:3000/api/auth/record-login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${studentCtx.token}` },
-      body: JSON.stringify({ deviceType: 'iPhone / iOS' }),
+      body: JSON.stringify({ sessionId: sid5, deviceTrustToken: studentTrustToken, deviceType: 'iPhone / iOS' }),
     });
     const sData = await sRes.json();
     let deleteDenied = false;
     try {
-      await deleteDoc(doc(studentCtx.db, 'user_sessions', sData.sessionId));
+      await deleteDoc(doc(studentCtx.db, 'user_sessions', sData.sessionId || sid5));
     } catch {
       deleteDenied = true;
     }
@@ -164,20 +172,27 @@ export async function runPartJTests(): Promise<void> {
 
   // 6. Remote session revocation flow
   try {
+    const sid6 = `sess_rev_${Date.now()}`;
     const rRes = await fetch('http://127.0.0.1:3000/api/auth/record-login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${studentCtx.token}` },
-      body: JSON.stringify({ deviceType: 'Target Device to Revoke' }),
+      body: JSON.stringify({ sessionId: sid6, deviceTrustToken: studentTrustToken, deviceType: 'Target Device to Revoke' }),
     });
     const rData = await rRes.json();
 
     const revokeRes = await fetch('http://127.0.0.1:3000/api/auth/revoke-session', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${studentCtx.token}` },
-      body: JSON.stringify({ sessionId: rData.sessionId }),
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${studentCtx.token}`,
+        'x-shikshantar-session-id': studentPrimarySid,
+        'x-shikshantar-device-token': studentTrustToken
+      },
+      body: JSON.stringify({ sessionId: rData.sessionId, currentSessionId: studentPrimarySid }),
     });
     const revokeJson = await revokeRes.json();
-    const passed = revokeRes.ok && revokeJson.success === true;
+    const revokedDoc = await adminDb.collection('user_sessions').doc(rData.sessionId || sid6).get();
+    const passed = revokeRes.ok && revokeJson.success === true && revokedDoc.data()?.status === 'REVOKED';
     recordTest({
       id: 'SESS-06',
       category: 'LOGIN SECURITY',
@@ -186,7 +201,7 @@ export async function runPartJTests(): Promise<void> {
       input: { sessionId: rData.sessionId },
       operation: 'Remote session termination flow',
       expected: 'HTTP 200 with success: true and status: REVOKED',
-      actual: `HTTP ${revokeRes.status}, success=${revokeJson.success}`,
+      actual: `HTTP ${revokeRes.status}, success=${revokeJson.success}, docStatus=${revokedDoc.data()?.status}`,
       difference: passed ? 'None (Matched)' : 'Revocation failed',
       status: passed ? 'PASS-RUNTIME' : 'FAIL',
       rawOutput: JSON.stringify(revokeJson),

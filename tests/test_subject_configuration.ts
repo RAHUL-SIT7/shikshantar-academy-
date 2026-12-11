@@ -112,7 +112,7 @@ async function runSubjectConfigTestSuite() {
   // Class Teacher access (can access all subjects in primary class)
   assert(canTeacherAccessSubject('teacher', classTeacherProfile, '5', 'Science', 'A', '2083') === true, 'Class Teacher can access Science in primary class');
   assert(canTeacherAccessSubject('teacher', classTeacherProfile, '5', 'Mathematics', 'B', '2083') === false, 'Class Teacher cannot access mismatched section B');
-  assert(canPublishClassResult('teacher', classTeacherProfile, '5', '2083', 'A') === true, 'Class Teacher can publish primary class results');
+  assert(canPublishClassResult('teacher', classTeacherProfile, '5', '2083', 'A') === false, 'Class Teacher cannot publish results (Admin-only publication policy)');
 
   // Subject Teacher access (restricted strictly to assigned subject)
   assert(canTeacherAccessSubject('teacher', subjectTeacherProfile, '5', 'Mathematics', 'A', '2083') === true, 'Subject Teacher can access assigned Mathematics');
@@ -124,7 +124,7 @@ async function runSubjectConfigTestSuite() {
   const examIdPrep = buildCanonicalExamId('First Terminal', '5', 'A', '2083 BS');
   const examIdManual = buildCanonicalExamId('First Terminal', '5', 'A', '2083');
   assert(examIdPrep === examIdManual, 'Result Preparation and Manual Entry generate identical canonical exam ID');
-  assert(examIdPrep === 'First_Terminal_5_A_2083', 'Canonical exam ID follows 4-dimensional structure');
+  assert(examIdPrep === 'FIRST_TERMINAL_5_A_2083', 'Canonical exam ID follows 4-dimensional structure');
 
   console.log('\n================================================================');
   console.log(`SUMMARY: ${passedTests} / ${totalTests} TESTS PASSED`);
